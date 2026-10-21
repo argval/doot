@@ -1,0 +1,12 @@
+[package]
+name = "doot-cli"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+clap = { version = "4.6.7", features = ["derive", "env"] }
+doot-core = { version = "0.1.0", path = "../lib" }
+dotenvy = "0.15.7"
+hound = "3.5.1"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
