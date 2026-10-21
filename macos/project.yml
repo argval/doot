@@ -1,0 +1,58 @@
+name: Doot
+options:
+  deploymentTarget:
+    macOS: "14.2"
+  xcodeVersion: "15.0"
+packages:
+  DootCore:
+    path: DootCore
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    MACOSX_DEPLOYMENT_TARGET: "14.2"
+    ARCHS: arm64
+    CODE_SIGNING_ALLOWED: NO
+targets:
+  Doot:
+    type: application
+    platform: macOS
+    sources:
+      - Doot
+      - path: ../testdata/en.wav
+        buildPhase: resources
+    dependencies:
+      - package: DootCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.doot.phase2
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Doot
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
+        ENABLE_APP_SANDBOX: NO
+  DootSmoke:
+    type: tool
+    platform: macOS
+    sources:
+      - Smoke
+      - Doot/EngineSession.swift
+    dependencies:
+      - package: DootCore
+  DootTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - DootTests
+    dependencies:
+      - target: Doot
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  Doot:
+    build:
+      targets:
+        Doot: all
+        DootSmoke: all
+    test:
+      targets:
+        - DootTests
