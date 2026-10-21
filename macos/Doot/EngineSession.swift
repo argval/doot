@@ -33,9 +33,14 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
   private var firstSourceDelay: Double?
   private let start = Date()
   private let receive: @Sendable (String) -> Void
+  private let receiveEvent: (@Sendable (CaptionEvent) -> Void)?
 
-  init(receive: @escaping @Sendable (String) -> Void) {
+  init(
+    receiveEvent: (@Sendable (CaptionEvent) -> Void)? = nil,
+    receive: @escaping @Sendable (String) -> Void
+  ) {
     self.receive = receive
+    self.receiveEvent = receiveEvent
   }
 
   /// Formats events and checks segment and revision invariants in callback order.
@@ -97,6 +102,7 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
     }
     receive(
       String(format: "%04ld  [%6.2fs]  %@", sequence, Date().timeIntervalSince(start), description))
+    receiveEvent?(event)
   }
 
   /// Records the first sample above -40 dBFS. This is an audible-onset proxy, not a speech detector.

@@ -1,0 +1,94 @@
+import DootCore
+import Foundation
+
+enum CapturePhase: String {
+  case idle, starting, capturing, stopping, failed
+  var isActive: Bool { self == .starting || self == .capturing || self == .stopping }
+}
+
+struct CaptionFailure: Equatable {
+  let message: String
+}
+
+/// Keeps source and translation tracks separate so a source final cannot seal a translation early.
+struct CaptionLine: Identifiable, Equatable {
+  let id: UInt64
+  var sourceText = ""
+  var committed = ""
+  var tentative = ""
+  var sourceFinal = false
+  var translationFinal = false
+  var revision: UInt32?
+  var updatedAt = Date()
+  var faded = false
+  var hasTranslation: Bool { !committed.isEmpty || !tentative.isEmpty }
+  var text: String { hasTranslation ? committed + tentative : sourceText }
+  var isLive: Bool { !(translationFinal || (sourceFinal && !hasTranslation)) }
+}
+
+struct SessionSnapshot {
+  var phase: CapturePhase = .idle
+  var lines: [CaptionLine] = []
+  var failure: CaptionFailure?
+  var notice: String?
+}
+
+/// Reduces ordered UniFFI events into a bounded set of visible caption rows.
+struct CaptionStore {
+  private(set) var lines: [CaptionLine] = []
+  private var newestSegment: UInt64?
+
+  @discardableResult
+  mutating func accept(_ event: DootCore.CaptionEvent) -> Bool {
+    let segment: UInt64
+    switch event {
+    case .sourcePartial(let id, _), .sourceFinal(let id, _), .translation(let id, _, _, _, _):
+      segment = id
+    default: return false
+    }
+    var index = lines.firstIndex { $0.id == segment }
+    if index == nil {
+      // Evicted or expired segments must never reappear after a late callback.
+      if let newestSegment, segment <= newestSegment { return false }
+      newestSegment = segment
+      lines.append(CaptionLine(id: segment))
+      if lines.count > 3 { lines.removeFirst(lines.count - 3) }
+      index = lines.count - 1
+    }
+    guard let index else { return false }
+    switch event {
+    case .sourcePartial(_, let text):
+      guard !lines[index].sourceFinal, !lines[index].translationFinal else { return false }
+      lines[index].sourceText = text
+    case .sourceFinal(_, let text):
+      guard !lines[index].sourceFinal, !lines[index].translationFinal else { return false }
+      lines[index].sourceText = text
+      lines[index].sourceFinal = true
+    case .translation(_, let committed, let tentative, let status, let revision):
+      guard !lines[index].translationFinal,
+        lines[index].revision.map({ revision > $0 }) ?? true else { return false }
+      guard status == .final || committed.hasPrefix(lines[index].committed) else { return false }
+      lines[index].committed = committed
+      lines[index].tentative = tentative
+      lines[index].translationFinal = status == .final
+      lines[index].revision = revision
+    default: return false
+    }
+    lines[index].updatedAt = Date()
+    lines[index].faded = false
+    return true
+  }
+
+  /// Leaves pending translations visible for the engine's timeout, then retires stale text.
+  mutating func expire(now: Date, translating: Bool, running: Bool) {
+    for index in lines.indices {
+      let settled = lines[index].translationFinal || (lines[index].sourceFinal && !translating) || !running
+      let hold = settled ? 10.0 : 30.0
+      lines[index].faded = now.timeIntervalSince(lines[index].updatedAt) >= hold
+    }
+    lines.removeAll {
+      let settled = $0.translationFinal || ($0.sourceFinal && !translating) || !running
+      return now.timeIntervalSince($0.updatedAt) >= (settled ? 11 : 31)
+    }
+  }
+}

@@ -4,6 +4,7 @@
 
 use doot_core::{CaptionEvent, EngineConfig, Secret, TranslationStatus};
 use std::sync::Arc;
+use std::time::Duration;
 
 uniffi::setup_scaffolding!();
 
@@ -57,6 +58,8 @@ pub struct EngineSettings {
     pub llm_final_model: String,
     pub llm_reasoning_effort: Option<String>,
     pub translate_partials: bool,
+    pub glossary: String,
+    pub max_segment_ms: u32,
 }
 
 /// Messages name the bad field, never its value, so keys cannot leak into logs.
@@ -118,6 +121,12 @@ impl EngineSettings {
         if let Some(dst) = &dst_lang {
             check_lang("dst_lang", dst)?;
         }
+        if self.glossary.len() > 16_384 {
+            return Err(invalid("glossary must be at most 16384 UTF-8 bytes".into()));
+        }
+        if !(1_000..=60_000).contains(&self.max_segment_ms) {
+            return Err(invalid("max_segment_ms must be between 1000 and 60000 milliseconds".into()));
+        }
         check_token("asr_api_key", &self.asr_api_key)?;
         check_token("asr_model", &self.asr_model)?;
         if dst_lang.is_some() {
@@ -142,6 +151,8 @@ impl EngineSettings {
         cfg.llm_base_url = self.llm_base_url;
         cfg.llm_reasoning_effort = effort;
         cfg.translate_partials = self.translate_partials;
+        cfg.glossary = self.glossary;
+        cfg.max_segment = Duration::from_millis(u64::from(self.max_segment_ms));
         Ok(cfg)
     }
 }
@@ -222,6 +233,8 @@ mod tests {
             llm_final_model: "gpt-4.1-mini".into(),
             llm_reasoning_effort: Some(" ".into()),
             translate_partials: false,
+            glossary: String::new(),
+            max_segment_ms: 8_000,
         }
     }
 
