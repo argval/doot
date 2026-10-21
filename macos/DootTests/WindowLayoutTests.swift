@@ -12,9 +12,9 @@ final class WindowLayoutTests: XCTestCase {
       ("light", NSAppearance.Name.aqua, ColorScheme.light),
       ("dark", NSAppearance.Name.darkAqua, ColorScheme.dark),
     ] {
-      for size in [NSSize(width: 680, height: 650), NSSize(width: 1_000, height: 1_000)] {
+      for size in [NSSize(width: 800, height: 700), NSSize(width: 1_000, height: 1_000)] {
         let host = NSHostingView(
-          rootView: TestWindow().background(.background).environment(\.colorScheme, scheme))
+          rootView: DootSettingsView(model: AppModel(preview: true)).background(.background).environment(\.colorScheme, scheme))
         let window = NSWindow(
           contentRect: NSRect(origin: .zero, size: size),
           styleMask: [.titled, .resizable], backing: .buffered, defer: false)

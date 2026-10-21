@@ -28,7 +28,7 @@ final class LiveSystemAudioTests: XCTestCase {
     let settings = EngineSettings(
       srcLang: "en", dstLang: nil, asrApiKey: key, asrModel: "nova-3",
       llmApiKey: "", llmBaseUrl: "", llmTentativeModel: "", llmFinalModel: "",
-      llmReasoningEffort: nil, translatePartials: false)
+      llmReasoningEffort: nil, translatePartials: false, glossary: "", maxSegmentMs: 8_000)
     // Bound the check even if permission is denied or playback fails.
     let timeout = DispatchWorkItem { journal.cancel() }
     DispatchQueue.global().asyncAfter(deadline: .now() + 45, execute: timeout)

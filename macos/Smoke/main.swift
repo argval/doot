@@ -18,7 +18,9 @@ let settings = EngineSettings(
   llmBaseUrl: environment["LLM_BASE_URL"] ?? "https://api.openai.com/v1",
   llmTentativeModel: environment["LLM_TENTATIVE_MODEL"] ?? "",
   llmFinalModel: environment["LLM_FINAL_MODEL"] ?? "",
-  llmReasoningEffort: environment["LLM_REASONING_EFFORT"], translatePartials: true)
+  llmReasoningEffort: environment["LLM_REASONING_EFFORT"], translatePartials: true,
+  glossary: environment["SMOKE_GLOSSARY"] ?? "",
+  maxSegmentMs: environment["SMOKE_MAX_SEGMENT_MS"].flatMap { UInt32($0) } ?? 8_000)
 let journal = EventJournal { print($0) }
 do {
   try WAVSession.run(
