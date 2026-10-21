@@ -1,0 +1,9 @@
+# Separate package so the `cli` feature (clap, bindgen) stays out of libdoot_ffi.a.
+[package]
+name = "uniffi-bindgen"
+edition.workspace = true
+version.workspace = true
+publish = false
+
+[dependencies]
+uniffi = { version = "=0.32.2", features = ["cli"] }
