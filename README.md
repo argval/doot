@@ -1,8 +1,8 @@
 # doot-native
 
-Live captions and translation for whatever plays on your Mac. The core is Rust and has no OS code. The Swift app currently runs the pipeline on WAV files. Live system audio and the overlay come in later phases. See `PLAN.md` for the full plan and `.env.example` for the CLI settings.
+Live captions and translation for whatever plays on your Mac. The core is Rust and has no OS code. The Swift app captures system audio and shows source and translation events in its window. See `PLAN.md` for the full plan and `.env.example` for the CLI settings.
 
-**Status:** Phases 1 and 2 are implemented: Rust core and CLI, UniFFI, an XCFramework, and a SwiftUI WAV test app. Phases 3–5 (live capture, overlay, hardening) have not started.
+**Status:** Phases 1 and 2 passed their checks. Phase 3 live capture is implemented; its live acceptance check is pending a Deepgram key in the app's Keychain and macOS audio permission. Phase 4 overlay and Phase 5 hardening have not started.
 
 ## Setup
 
@@ -39,9 +39,15 @@ open macos/build/DerivedData/Build/Products/Debug/Doot.app
 
 This builds `doot-ffi`, generates the Swift bindings, packages `DootFFI.xcframework`, generates the Xcode project from `macos/project.yml`, and builds the app. The local Swift package in `macos/DootCore` connects the generated bindings to the XCFramework. Binaries, bindings, and the Xcode project are generated and git-ignored. After the first build, `./scripts/build-macos.sh --skip-core` rebuilds only the Swift app. Rebuild the core after changing Rust code.
 
-In the window, enter your Deepgram key and use the bundled `en.wav`, or choose another WAV. Leave the target language empty for transcription only. For translation, enter a target language code, LLM key, base URL, and both model names. The Phase 1 choice is `gpt-6-luna` for both passes with reasoning effort `low`. Start saves keys to the login Keychain before running. Keys are never stored in preferences; the normal app does not load `.env`. Other settings persist in app preferences. No microphone or system-audio permission is needed for WAV input.
+In the window, enter your Deepgram key. Leave the target language empty for transcription only. For translation, enter a target language code, LLM key, base URL, and both model names. The Phase 1 choice is `gpt-6-luna` for both passes with reasoning effort `low`. Start saves keys to the login Keychain before running. Keys are never stored in preferences; the normal app does not load `.env`. Other settings persist in app preferences.
 
-Start waits for the ASR connection, reads Float32 audio with AVFoundation, down-mixes channels, and sends 50 ms chunks at real-time speed. Two seconds of silence close the VAD gate. It then waits up to 45 seconds for final events. Stop cancels feeding, then shuts the engine down on a worker thread. Event callbacks enter the main queue in order. The log shows callback numbers, segment IDs and translation revisions, and keeps the latest 1,000 events. Any engine error or event-order violation makes this test run fail, even if a reconnect later recovers.
+Select Start, allow Doot to record system audio when macOS asks, then play speech in another app. Capture uses a private Core Audio process tap, excludes Doot's own process, and does not record the microphone. The tap down-mixes to mono without muting playback. A C IOProc copies Float32 samples and hardware timestamps into a preallocated ring using lock-free atomics. A worker drains it and sends 50 ms chunks at the tap's actual sample rate through the existing `Engine.pushAudio` bridge. No Swift, Rust, allocation, locks, or logging run in the audio callback. No new library is required.
+
+The capture ring has 64 slots of up to 4,096 frames, about 1 MiB. Overflow evicts the oldest ready audio. If the worker has already claimed the slot, the callback cannot wait; it drops the incoming chunk after two attempts. The worker also discards blocks older than 250 ms. The log reports dropped frames on Stop. Every 250 ms the worker checks the default output device and tap format; a changed device or sample rate rebuilds capture and clears pending audio. A missing device, unsupported format, or five seconds without callbacks ends the session with an explanation. Stop cancels feeding and releases the tap before stopping the engine. It does not wait for pending transcript or translation finals.
+
+Event callbacks enter the main queue in order. The log shows callback numbers, segment IDs and translation revisions, and keeps the latest 1,000 events. The first source partial also logs its delay from the first captured sample with absolute amplitude at least `0.01`, or -40 dBFS. The measurement uses the hardware host timestamp, including any offset within the callback. This is an audible-onset proxy, not speech detection; music or other audio before speech makes the number unsuitable as a speech-latency measurement. Play isolated speech after the status says Listening for a useful check.
+
+macOS requires `NSAudioCaptureUsageDescription`, which is included in the app's explicit `Info.plist`. If no audible audio arrives within eight seconds, the window suggests checking permission and playback. Silence alone cannot prove that permission was denied: Apple provides no public audio-tap permission preflight API. Use **Open audio permissions** to open Privacy & Security, then find **Screen & System Audio Recording** and enable Doot. Restart Doot after changing access. The button opens the Privacy & Security root; the exact pane title can differ across macOS versions.
 
 The build scripts disable bundle code signing for local checks and do not set a development team. Distribution assumes personal, development-signed use. Notarization is untested.
 
@@ -56,6 +62,22 @@ SMOKE_DST_LANG=de LLM_TENTATIVE_MODEL=gpt-6-luna LLM_FINAL_MODEL=gpt-6-luna \
 ```
 
 The development-only `DootSmoke` executable shares the app's WAV feeder and listener. Its live check requires source finals for every opened segment, final translations when enabled, increasing revisions, preserved committed text, no updates after final, and no engine errors. Provider calls cost money. Only this development executable loads credentials from the test script's environment.
+
+## Test live system capture
+
+First save your Deepgram key in Doot's window. The live test uses that Keychain item; it does not read `.env` or need an LLM key. Then run:
+
+```sh
+./scripts/test-live-capture.sh
+```
+
+This opt-in test runs in the Doot app, starts capture, plays `testdata/en.wav` with a separate `afplay` process, and requires a real source partial and measured delay through Deepgram. Allow Doot's system audio access if macOS asks. It ends after 45 seconds and makes no translation calls. Other system audio can also be captured during this check, so pause unrelated playback. It fails if the key is absent, capture fails, no source partial arrives, or the engine reports an error.
+
+The normal `./scripts/test-macos.sh` runs the C buffer tests and nine Swift tests without provider calls. C tests cover FIFO order, timestamps, split callbacks, invalid buffers, overflow, and concurrent reading and writing. Swift tests cover format validation and onset timing as well as the existing event-order, Keychain, and window-layout checks. The WAV smoke test remains available through `./scripts/test-macos.sh --live`.
+
+Phase 3 offline checks on 2026-10-21: the app built, all nine Swift tests passed, and the capture buffer passed normal and ThreadSanitizer checks. Window renderings were checked at 680×650 and 1000×1000 points in light and dark mode. The first live attempt stopped before capture or provider calls because no Deepgram key was saved in Keychain. No measured live delay is available yet. A video run, permission grant/revocation, headphone changes, and behavior on macOS 14.2 still need live checks. Signing settings and the existing bundle identifier are unchanged; repeated permission prompts across unsigned rebuilds remain unverified.
+
+The capture implementation follows Apple's [Core Audio tap documentation](https://developer.apple.com/documentation/coreaudio/capturing-system-audio-with-core-audio-taps), [mono global tap initializer](https://developer.apple.com/documentation/coreaudio/catapdescription/init(monoglobaltapbutexcludeprocesses:)), and [audio permission guidance](https://developer.apple.com/forums/thread/756783), checked against the installed Core Audio headers. The tap functions are available from macOS 14.2; newer tap properties such as bundle-ID exclusions are not used.
 
 Phase 2 checks on 2026-10-21: Rust Clippy and 47 unit tests passed. All 6 Swift tests passed, including a Keychain round trip and native layout renderings in light and dark mode at 680×650 and 1000×1000 points. The app built and launched with Xcode 27.1 and Swift 6.4 in Swift 5.9 mode. A build from a separate source copy without existing build output also passed. A real English-to-German WAV run returned 19 ordered events across two segments, including partial, committed and final translations. ONNX Runtime's `OrtGetApiBase` is defined inside the XCFramework's static library, and the live run exercised Silero successfully. No VAD replacement was needed. Synthetic speech gives optimistic accuracy and latency results.
 
