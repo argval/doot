@@ -1,4 +1,5 @@
 import AVFoundation
+import AudioToolbox
 import DootCore
 import Foundation
 
@@ -28,6 +29,8 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
   private var problems: [String] = []
   private var errors = 0
   private var stopped = false
+  private var firstAudibleNanoseconds: UInt64?
+  private var firstSourceDelay: Double?
   private let start = Date()
   private let receive: @Sendable (String) -> Void
 
@@ -46,7 +49,16 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
     case .sourcePartial(let segment, let text):
       if finals.contains(segment) { problems.append("Partial after source final for #\(segment)") }
       opened.insert(segment)
-      description = "SourcePartial #\(segment)  \(text)"
+      var delay = ""
+      if firstSourceDelay == nil, !text.isEmpty, let onset = firstAudibleNanoseconds {
+        let now = AudioConvertHostTimeToNanos(AudioGetCurrentHostTime())
+        if now >= onset {
+          let milliseconds = Double(now - onset) / 1_000_000
+          firstSourceDelay = milliseconds
+          delay = String(format: "  [first source delay %.0f ms from captured audio onset]", milliseconds)
+        }
+      }
+      description = "SourcePartial #\(segment)  \(text)\(delay)"
     case .sourceFinal(let segment, let text):
       if finals.contains(segment) { problems.append("Duplicate source final for #\(segment)") }
       opened.insert(segment)
@@ -85,6 +97,27 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
     }
     receive(
       String(format: "%04ld  [%6.2fs]  %@", sequence, Date().timeIntervalSince(start), description))
+  }
+
+  /// Records the first sample above -40 dBFS. This is an audible-onset proxy, not a speech detector.
+  func recordCapturedAudio(_ samples: [Float], nanoseconds: UInt64, sampleRate: UInt32) {
+    guard sampleRate > 0, let first = samples.firstIndex(where: { abs($0) >= 0.01 }) else { return }
+    lock.lock()
+    defer { lock.unlock() }
+    if firstAudibleNanoseconds == nil {
+      firstAudibleNanoseconds = nanoseconds
+        + UInt64(Double(first) / Double(sampleRate) * 1_000_000_000)
+    }
+  }
+
+  var firstSourceDelayMilliseconds: Double? {
+    lock.lock()
+    defer { lock.unlock() }
+    return firstSourceDelay
+  }
+
+  func captureStatus(_ message: String) {
+    onEvent(event: .status(message: message))
   }
 
   func cancel() {

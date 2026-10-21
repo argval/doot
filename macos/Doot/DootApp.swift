@@ -1,6 +1,6 @@
 import DootCore
+import AppKit
 import SwiftUI
-import UniformTypeIdentifiers
 
 @main
 struct DootApp: App {
@@ -12,17 +12,17 @@ struct DootApp: App {
   }
 }
 
-/// Owns one WAV run and forwards the serial Rust callbacks to the main queue.
+/// Owns one live run and forwards the serial Rust callbacks to the main queue.
 @MainActor
 final class TestSession: ObservableObject {
   @Published var lines: [String] = []
-  @Published var status = "Ready. Choose a WAV file or use the bundled English sample."
+  @Published var status = "Ready. Start capture, then play a video or other speech."
   @Published var running = false
   @Published var stopping = false
   private var journal: EventJournal?
   private var sessionID = UUID()
 
-  func start(url: URL, settings: EngineSettings) {
+  func start(settings: EngineSettings) {
     guard !running else { return }
     let id = UUID()
     sessionID = id
@@ -42,13 +42,13 @@ final class TestSession: ObservableObject {
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       let result: String
       do {
-        try WAVSession.run(url: url, settings: settings, journal: listener) { message in
+        try LiveSession.run(settings: settings, journal: listener) { message in
           DispatchQueue.main.async {
             guard let self, self.sessionID == id, !self.stopping else { return }
             self.status = message
           }
         }
-        result = "Complete. Swift received the final events in order."
+        result = "Capture complete."
       } catch {
         result = error.localizedDescription
       }
@@ -70,11 +70,9 @@ final class TestSession: ObservableObject {
   }
 }
 
-/// Uses platform controls for the Phase 2 WAV and FFI verification window.
+/// Uses the existing platform controls for live capture and provider configuration.
 struct TestWindow: View {
   @StateObject private var session = TestSession()
-  @State private var wavURL = Bundle.main.url(forResource: "en", withExtension: "wav")
-  @State private var selectingFile = false
   @State private var deepgramKey = ""
   @State private var llmKey = ""
   @State private var keyStatus = ""
@@ -94,7 +92,7 @@ struct TestWindow: View {
   }
   private var translating: Bool { !trimmed(targetLanguage).isEmpty }
   private var canStart: Bool {
-    keysLoaded && wavURL != nil && !trimmed(deepgramKey).isEmpty && !trimmed(sourceLanguage).isEmpty
+    keysLoaded && !trimmed(deepgramKey).isEmpty && !trimmed(sourceLanguage).isEmpty
       && !trimmed(asrModel).isEmpty
       && (!translating
         || (!trimmed(llmKey).isEmpty && !trimmed(tentativeModel).isEmpty
@@ -104,22 +102,22 @@ struct TestWindow: View {
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: gap) {
-        Text("WAV caption test").font(.title2).bold()
-        Text("Phase 2 · Swift → Rust → Swift").foregroundStyle(.secondary)
+        Text("Live system captions").font(.title2).bold()
+        Text("Phase 3 · Audio playing on this Mac").foregroundStyle(.secondary)
         GroupBox("Audio") {
-          HStack(spacing: gap) {
-            Label(wavURL?.lastPathComponent ?? "No WAV selected", systemImage: "waveform")
-              .lineLimit(1).truncationMode(.middle)
-            Spacer()
-            Button("Choose WAV…") { selectingFile = true }.frame(minHeight: 44)
-            Button("Use sample") {
-              wavURL = Bundle.main.url(forResource: "en", withExtension: "wav")
+          VStack(alignment: .leading, spacing: gap) {
+            Label("System audio · Doot's own audio excluded", systemImage: "waveform")
+            Text("Allow system audio recording when macOS asks. The microphone is not used. If no audio arrives, check Doot's access in Privacy & Security → Screen & System Audio Recording, then restart Doot.")
+              .font(.callout).foregroundStyle(.secondary)
+            Button("Open audio permissions…") {
+              if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy") {
+                NSWorkspace.shared.open(url)
+              }
             }
             .frame(minHeight: 44)
           }
-          .padding(.horizontal, gap)
+          .padding(gap)
         }
-        .disabled(session.running)
         GroupBox("Provider configuration") {
           Form {
             SecureField("Deepgram key", text: $deepgramKey)
@@ -174,7 +172,7 @@ struct TestWindow: View {
         .accessibilityLabel("Caption event log")
         .frame(height: 200)
         Text(
-          "WAV audio is sent to Deepgram. Translation sends transcript text to the configured LLM service. The log keeps the latest 1,000 events."
+          "System audio is sent to Deepgram while capture runs. Translation sends transcript text to the configured LLM service. The first source delay starts at the first audible captured sample. The log keeps the latest 1,000 events."
         )
         .font(.caption).foregroundStyle(.secondary)
       }
@@ -182,12 +180,6 @@ struct TestWindow: View {
       .frame(maxWidth: .infinity, alignment: .leading)
     }
     .frame(minWidth: 680, minHeight: 650)
-    .fileImporter(isPresented: $selectingFile, allowedContentTypes: [.wav]) { result in
-      switch result {
-      case .success(let url): wavURL = url
-      case .failure(let error): keyStatus = error.localizedDescription
-      }
-    }
     .onAppear {
       do {
         let savedDeepgram = try Keychain.read("deepgram")
@@ -223,7 +215,7 @@ struct TestWindow: View {
   }
 
   private func start() {
-    guard let wavURL, saveKeys() else { return }
+    guard saveKeys() else { return }
     let settings = EngineSettings(
       srcLang: trimmed(sourceLanguage), dstLang: translating ? trimmed(targetLanguage) : nil,
       asrApiKey: deepgramKey, asrModel: trimmed(asrModel), llmApiKey: llmKey,
@@ -231,6 +223,6 @@ struct TestWindow: View {
       llmFinalModel: trimmed(finalModel),
       llmReasoningEffort: trimmed(reasoningEffort).isEmpty ? nil : trimmed(reasoningEffort),
       translatePartials: translatePartials)
-    session.start(url: wavURL, settings: settings)
+    session.start(settings: settings)
   }
 }

@@ -17,9 +17,10 @@ targets:
     type: application
     platform: macOS
     sources:
-      - Doot
-      - path: ../testdata/en.wav
-        buildPhase: resources
+      - path: Doot
+        excludes:
+          - Info.plist
+      - AudioCaptureBuffer
     dependencies:
       - package: DootCore
     settings:
@@ -28,6 +29,8 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: Doot
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
+        INFOPLIST_FILE: Doot/Info.plist
+        SWIFT_OBJC_BRIDGING_HEADER: Doot/Doot-Bridging-Header.h
         ENABLE_APP_SANDBOX: NO
   DootSmoke:
     type: tool
@@ -47,6 +50,18 @@ targets:
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
+  DootLiveTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - LiveTests
+      - path: ../testdata/en.wav
+        buildPhase: resources
+    dependencies:
+      - target: Doot
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
 schemes:
   Doot:
     build:
@@ -56,3 +71,10 @@ schemes:
     test:
       targets:
         - DootTests
+  DootLiveCapture:
+    build:
+      targets:
+        Doot: all
+    test:
+      targets:
+        - DootLiveTests

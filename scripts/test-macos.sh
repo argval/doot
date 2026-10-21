@@ -6,6 +6,11 @@ case "${1:-}" in
   ""|--live) ;;
   *) echo "Usage: $0 [--live]" >&2; exit 2 ;;
 esac
+mkdir -p "$ROOT/macos/build"
+xcrun clang -std=c11 -Wall -Wextra -Werror -O2 -framework CoreAudio \
+  "$ROOT/macos/AudioCaptureBuffer/CaptureBuffer.c" \
+  "$ROOT/macos/AudioCaptureBufferTests/main.c" -o "$ROOT/macos/build/capture-buffer-tests"
+"$ROOT/macos/build/capture-buffer-tests"
 "$ROOT/scripts/build-macos.sh"
 xcodebuild -quiet -project "$ROOT/macos/Doot.xcodeproj" -scheme Doot \
   -configuration Debug -destination 'platform=macOS,arch=arm64' \
