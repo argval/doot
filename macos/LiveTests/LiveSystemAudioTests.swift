@@ -44,6 +44,11 @@ final class LiveSystemAudioTests: XCTestCase {
     let delay = try XCTUnwrap(
       journal.firstSourceDelayMilliseconds,
       "No source partial arrived. Allow Doot's system audio access, play speech, and retry.")
-    print(String(format: "PASS: real system capture → Deepgram → Swift. First source delay %.0f ms.", delay))
+    let result = String(format: "PASS: real system capture → Deepgram → Swift. First source delay %.0f ms.", delay)
+    print(result)
+    let attachment = XCTAttachment(string: result)
+    attachment.name = "Live capture delay"
+    attachment.lifetime = .keepAlways
+    add(attachment)
   }
 }

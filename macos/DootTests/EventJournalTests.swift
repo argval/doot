@@ -55,3 +55,47 @@ final class EventJournalTests: XCTestCase {
     XCTAssertEqual(try Keychain.read(account), "")
   }
 }
+
+/// Long sessions must not grow the journal's state or message list without bound.
+final class EventJournalBoundsTests: XCTestCase {
+  private func complete(_ journal: EventJournal, _ id: UInt64) {
+    journal.onEvent(event: .sourcePartial(segment: id, text: "hi"))
+    journal.onEvent(event: .sourceFinal(segment: id, text: "hi there"))
+    journal.onEvent(
+      event: .translation(segment: id, committed: "Hallo", tentative: "", status: .final, revision: 1))
+  }
+
+  func testStateStaysBoundedAndChecksStillPass() throws {
+    let journal = EventJournal { _ in }
+    for id in 1...3_000 { complete(journal, UInt64(id)) }
+    XCTAssertLessThanOrEqual(journal.trackedSegmentCount, EventJournal.trackedSegments)
+    try journal.verify()
+    XCTAssertTrue(journal.isComplete(translating: true, quiet: 0))
+  }
+
+  func testEvictedSegmentThatNeverFinishedKeepsCompletionFalse() {
+    let journal = EventJournal { _ in }
+    journal.onEvent(event: .sourcePartial(segment: 1, text: "stuck"))
+    for id in 2...700 { complete(journal, UInt64(id)) }
+    XCTAssertFalse(journal.isComplete(translating: true, quiet: 0))
+    XCTAssertFalse(journal.isComplete(translating: false, quiet: 0))
+  }
+
+  func testLateEventForEvictedSegmentIsIgnored() throws {
+    let journal = EventJournal { _ in }
+    for id in 1...700 { complete(journal, UInt64(id)) }
+    journal.onEvent(event: .sourcePartial(segment: 1, text: "late"))
+    XCTAssertLessThanOrEqual(journal.trackedSegmentCount, EventJournal.trackedSegments)
+    try journal.verify()
+  }
+
+  func testProblemListIsCapped() {
+    let journal = EventJournal { _ in }
+    for _ in 0..<101 { journal.onEvent(event: .sourceFinal(segment: 1, text: "x")) }
+    XCTAssertThrowsError(try journal.verify()) { error in
+      let text = error.localizedDescription
+      XCTAssertEqual(text.components(separatedBy: "; ").count, EventJournal.maxProblems + 1)
+      XCTAssertTrue(text.hasSuffix("and 80 more"))
+    }
+  }
+}

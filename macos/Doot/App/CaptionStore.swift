@@ -6,8 +6,14 @@ enum CapturePhase: String {
   var isActive: Bool { self == .starting || self == .capturing || self == .stopping }
 }
 
+/// What the user can do about a failure. The UI shows a matching button.
+enum FailureRecovery: Equatable {
+  case audioPermissions, retry
+}
+
 struct CaptionFailure: Equatable {
   let message: String
+  var recovery: FailureRecovery?
 }
 
 /// Keeps source and translation tracks separate so a source final cannot seal a translation early.
@@ -30,7 +36,11 @@ struct SessionSnapshot {
   var phase: CapturePhase = .idle
   var lines: [CaptionLine] = []
   var failure: CaptionFailure?
+  /// Capture runs but only digital silence arrives. Nothing may be playing, or access may be denied.
+  var audioWarning: CaptionFailure?
   var notice: String?
+  /// A failure ends the session, so it wins over a warning about a running one.
+  var banner: CaptionFailure? { failure ?? audioWarning }
 }
 
 /// Reduces ordered UniFFI events into a bounded set of visible caption rows.

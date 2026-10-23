@@ -2,7 +2,7 @@
 
 Live captions and translation for whatever plays on your Mac. The core is Rust and has no OS code. The Swift app captures system audio and shows captions in a floating overlay. See `PLAN.md` for the full plan and `.env.example` for the CLI settings.
 
-**Status:** Phases 1 and 2 passed their checks. Phase 3 live capture and Phase 4 overlay, menu bar, and Settings are implemented. Their live acceptance checks remain pending. Phase 4 proceeded at the user's request with tests deferred. Phase 5 hardening has not started.
+**Status:** Phases 1 and 2 passed their checks. Phase 3 live capture and Phase 4 overlay, menu bar, and Settings are implemented. Phase 5 hardening is in progress, authorized on 2026-10-21 before the remaining Phase 3 and 4 acceptance checks. A short real system-capture test passed in this phase. Full-screen video translation and the other live checks listed below remain pending.
 
 ## Setup
 
@@ -82,6 +82,22 @@ First save your Deepgram key in **Settings → Setup**. The live test uses that 
 This opt-in test runs in the Doot app, starts capture, plays `testdata/en.wav` with a separate `afplay` process, and requires a real source partial and measured delay through Deepgram. Allow Doot's system audio access if macOS asks. It ends after 45 seconds and makes no translation calls. Other system audio can also be captured during this check, so pause unrelated playback. It fails if the key is absent, capture fails, no source partial arrives, or the engine reports an error.
 
 The normal `./scripts/test-macos.sh` runs the C buffer tests and nine Swift tests without provider calls. C tests cover FIFO order, timestamps, split callbacks, invalid buffers, overflow, and concurrent reading and writing. Swift tests cover format validation and onset timing as well as the existing event-order, Keychain, and window-layout checks. The WAV smoke test remains available through `./scripts/test-macos.sh --live`.
+
+## Run the 30-minute hardening test
+
+Set `DEEPGRAM_API_KEY` and `LLM_API_KEY` or `OPENAI_API_KEY` in the repo-root `.env`. This development test always enables translation. It uses English source audio, the saved target language and partial-translation settings, and the `.env` provider options. Both models default to `gpt-6-luna` with reasoning effort `low`, as selected in Phase 1. Pause other playback first. All system audio can reach Deepgram during this check, and transcripts reach the configured LLM. Provider usage may incur charges.
+
+```sh
+./scripts/test-soak.sh
+# Reuse the existing Rust XCFramework after a Swift-only change:
+./scripts/test-soak.sh --skip-core
+```
+
+The separate `DootSoak` scheme captures repeated external playback of `testdata/en.wav` for 30 minutes. Normal tests do not run it. It requires source partials and finals throughout the run, plus final translations. A gap of 45 seconds in source events, a gap of 60 seconds in final translations, an engine error, or an early stop fails the test. It uses real providers. Only this development test sources `.env`, through a private pipe. It does not change Keychain or saved preferences. The normal app continues to read provider keys from Keychain.
+
+Every 30 seconds the test samples its host process's resident memory with `ps` and CPU time with `getrusage`. The report gives MiB of resident memory and average CPU as a percentage of one core. It includes the Swift capture worker, the event checker, and Rust threads. It excludes the external audio player and Xcode. The peak is the largest sampled value, so it can miss shorter spikes. Samples are retained as a text attachment in the Xcode result bundle under `macos/build/DerivedData/Logs/Test/`.
+
+This exercises the capture and provider pipeline inside the app test host. It does not exercise the live overlay reducer, prove absence of memory leaks, or replace a full-screen video check. The test speech is synthetic and repeats, so accuracy and latency results are optimistic. Permission grant and revocation, physical headphones, sleep and wake, and macOS 14.2 still need separate live checks.
 
 Phase 4 implementation on 2026-10-21: the Rust XCFramework, regenerated UniFFI bindings, macOS app, and smoke executable built successfully. The native overlay, Settings, and language search were opened and visually inspected. The port retains the donor's dark appearance and macOS 26 glass with an older HUD-material fallback. No new dependency was added. No tests were added or run in this phase at the user's request. Existing test call sites were adjusted for the new view and bridge fields only. Full-screen live translation, caption-state regressions, light/dark and window-size coverage, accessibility behavior, and macOS 14.2 runtime checks remain pending. No capture or provider session was started during the UI inspection. Signing settings, bundle identifier, and Keychain service are unchanged.
 

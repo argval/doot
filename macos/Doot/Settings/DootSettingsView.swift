@@ -228,7 +228,7 @@ struct DootSettingsView: View {
                 LabeledContent("First source delay", value: firstSourceDelay)
                 Text("The delay starts at the first audible captured sample and ends when the first source text arrives.")
                     .font(.caption).foregroundStyle(.secondary)
-                if let failure = model.snapshot.failure {
+                if let failure = model.snapshot.banner {
                     Label(failure.message, systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(DootStyle.warning).textSelection(.enabled)
                 }
@@ -239,7 +239,7 @@ struct DootSettingsView: View {
                     .disabled(model.snapshot.phase == .stopping || model.quitting)
             }
             Section("Audio access") {
-                Text("macOS requests system audio recording access when capture starts. The microphone is not used. If audio does not arrive, check Doot in Privacy & Security, then restart Doot.")
+                Text("macOS requests system audio recording access when capture starts. The microphone is not used. Silence alone does not prove access is denied: nothing may be playing. If speech is playing and only silence arrives, check Doot under Screen & System Audio Recording, then start again.")
                     .foregroundStyle(.secondary)
                 Button("Open Audio Permissions", action: model.openAudioPermissions)
             }

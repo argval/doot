@@ -16,6 +16,9 @@ pub struct Chunk {
     pub sample_rate: u32,
 }
 
+/// Gated 16 kHz audio with the time it left the gate, so stale audio can be skipped.
+pub type Gated = (Instant, Vec<f32>);
+
 /// What the VAD gate tells the segmenter, with wall-clock time for metrics.
 #[derive(Debug, Clone, Copy)]
 pub enum GateEvent {
@@ -95,7 +98,7 @@ impl To16k {
 /// to the ASR queue. Ends (and closes the ASR queue) when `ingest` closes.
 pub async fn run_audio<V: Vad>(
     ingest: Arc<DropOldest<Chunk>>,
-    asr_audio: Arc<DropOldest<Vec<f32>>>,
+    asr_audio: Arc<DropOldest<Gated>>,
     gate_tx: mpsc::Sender<GateEvent>,
     mut gate: VadGate<V>,
 ) {
@@ -111,7 +114,7 @@ pub async fn run_audio<V: Vad>(
             for out in gate.push_frame(frame) {
                 let event = match out {
                     GateOut::Audio(a) => {
-                        asr_audio.push(a);
+                        asr_audio.push((Instant::now(), a));
                         continue;
                     }
                     GateOut::Opened => GateEvent::Opened(Instant::now()),

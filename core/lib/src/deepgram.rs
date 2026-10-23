@@ -9,8 +9,10 @@ use crate::traits::{AsrCommand, AsrConnection, AsrError, AsrEvent, AsrProvider};
 use crate::util::join;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
+use std::time::Duration;
 use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite::Message;
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 
@@ -47,9 +49,7 @@ impl AsrProvider for DeepgramAsr {
         let auth = HeaderValue::from_str(&format!("Token {}", self.api_key.expose()))
             .map_err(|_| AsrError::Connect("API key contains invalid characters".into()))?;
         request.headers_mut().insert("Authorization", auth);
-        let (ws, _) = tokio_tungstenite::connect_async(request)
-            .await
-            .map_err(|e| AsrError::Connect(e.to_string()))?; // tungstenite errors never include headers
+        let (ws, _) = tokio_tungstenite::connect_async(request).await.map_err(handshake_error)?;
         let (commands, cmd_rx) = mpsc::channel(64);
         let (event_tx, events) = mpsc::channel(32);
         tokio::spawn(run_session(ws, cmd_rx, event_tx));
@@ -57,16 +57,48 @@ impl AsrProvider for DeepgramAsr {
     }
 }
 
+/// Sorts a failed handshake into permanent or transient. Deepgram's error docs list
+/// 400/401/402/403 as setup errors and 408/429/5xx as "may succeed if retried".
+/// The message uses only the status code: the `dg-error` header and body are
+/// untrusted server text and are never shown or logged.
+fn handshake_error(e: tungstenite::Error) -> AsrError {
+    let tungstenite::Error::Http(resp) = &e else { return AsrError::Connect(e.to_string()) };
+    let code = resp.status().as_u16();
+    let hint = match code {
+        400 => "check the ASR model and language",
+        401 | 403 => "check the Deepgram API key and its model access",
+        402 => "the Deepgram project has no credits left",
+        404 => "check the ASR endpoint",
+        _ => return AsrError::Connect(format!("HTTP {code}")),
+    };
+    AsrError::Rejected(format!("HTTP {code}: {hint}"))
+}
+
+/// The socket counts as dead (network change, sleep/wake) when this much audio
+/// went out with no server frame in between. Deepgram answers streamed speech
+/// about once a second. It counts audio, not wall time: an idle stream sends only
+/// KeepAlive (no reply expected), so a quiet but healthy stream never trips it.
+const NO_RESPONSE_SAMPLES: usize = 10 * 16_000;
+/// A send that cannot finish in this time means the socket is stuck.
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 async fn run_session(ws: Ws, mut cmds: mpsc::Receiver<AsrCommand>, events: mpsc::Sender<AsrEvent>) {
     let (mut sink, mut stream) = ws.split();
     let mut state = DgState::default();
+    let mut unanswered = 0usize; // audio samples sent since the last server frame
     let reason = loop {
         tokio::select! {
             cmd = cmds.recv() => {
                 let message = match cmd {
-                    Some(AsrCommand::Audio(samples)) => Message::Binary(to_pcm16(&samples).into()),
+                    Some(AsrCommand::Audio(samples)) => {
+                        unanswered += samples.len();
+                        if unanswered > NO_RESPONSE_SAMPLES {
+                            break Some("no response to 10 s of audio".into());
+                        }
+                        Message::Binary(to_pcm16(&samples).into())
+                    }
                     Some(AsrCommand::Finalize) => Message::Text(r#"{"type":"Finalize"}"#.into()),
                     Some(AsrCommand::KeepAlive) => Message::Text(r#"{"type":"KeepAlive"}"#.into()),
                     None => {
@@ -76,12 +108,15 @@ async fn run_session(ws: Ws, mut cmds: mpsc::Receiver<AsrCommand>, events: mpsc:
                         return;
                     }
                 };
-                if let Err(e) = sink.send(message).await {
-                    break Some(e.to_string());
+                match timeout(SEND_TIMEOUT, sink.send(message)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => break Some(e.to_string()),
+                    Err(_) => break Some("send timed out".into()),
                 }
             }
             msg = stream.next() => match msg {
                 Some(Ok(Message::Text(text))) => {
+                    unanswered = 0;
                     for event in state.on_message(&text) {
                         if events.send(event).await.is_err() {
                             return;
@@ -89,7 +124,7 @@ async fn run_session(ws: Ws, mut cmds: mpsc::Receiver<AsrCommand>, events: mpsc:
                     }
                 }
                 Some(Ok(Message::Close(frame))) => break frame.map(|f| format!("{} {}", f.code, f.reason)),
-                Some(Ok(_)) => {}
+                Some(Ok(_)) => unanswered = 0, // Ping, Pong, Binary: the socket is alive
                 Some(Err(e)) => break Some(e.to_string()),
                 None => break None,
             }
@@ -218,6 +253,73 @@ mod tests {
         let mut s = DgState::default();
         assert!(s.on_message(r#"{"type":"Metadata","request_id":"x"}"#).is_empty());
         assert!(s.on_message("not json").is_empty());
+    }
+
+    fn http_error(status: u16) -> AsrError {
+        let resp = tungstenite::http::Response::builder()
+            .status(status)
+            .header("dg-error", "reflected secret-key")
+            .body(None)
+            .unwrap();
+        handshake_error(tungstenite::Error::Http(Box::new(resp)))
+    }
+
+    #[test]
+    fn setup_errors_are_permanent_and_server_errors_are_transient() {
+        let e = http_error(401);
+        assert!(matches!(&e, AsrError::Rejected(m) if m == "HTTP 401: check the Deepgram API key and its model access"));
+        assert!(!e.to_string().contains("secret"), "server header text is never shown");
+        assert!(matches!(http_error(402), AsrError::Rejected(_)));
+        assert!(matches!(http_error(400), AsrError::Rejected(_)));
+        assert!(matches!(http_error(429), AsrError::Connect(m) if m == "HTTP 429"));
+        assert!(matches!(http_error(503), AsrError::Connect(_)));
+        assert!(matches!(handshake_error(tungstenite::Error::ConnectionClosed), AsrError::Connect(_)));
+    }
+
+    /// Loopback server that completes the handshake and then never answers.
+    /// Returns the client side running `run_session`.
+    async fn silent_server() -> (mpsc::Sender<AsrCommand>, mpsc::Receiver<AsrEvent>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            while ws.next().await.is_some() {} // read (so sends never block), never reply
+        });
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}")).await.unwrap();
+        let (cmd_tx, cmd_rx) = mpsc::channel(4);
+        let (ev_tx, ev_rx) = mpsc::channel(4);
+        tokio::spawn(run_session(ws, cmd_rx, ev_tx));
+        (cmd_tx, ev_rx, server)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quiet_healthy_stream_is_not_dropped() {
+        // Hangover silence after the last result, then only KeepAlive for a minute.
+        let (cmd_tx, mut ev_rx, server) = silent_server().await;
+        for _ in 0..22 {
+            cmd_tx.send(AsrCommand::Audio(vec![0.0; 512])).await.unwrap(); // ~0.7 s
+        }
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            cmd_tx.send(AsrCommand::KeepAlive).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(ev_rx.try_recv().is_err(), "no Closed for a quiet stream");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn dead_socket_during_speech_is_detected() {
+        let (cmd_tx, mut ev_rx, server) = silent_server().await;
+        for _ in 0..=NO_RESPONSE_SAMPLES / 512 {
+            if cmd_tx.send(AsrCommand::Audio(vec![0.0; 512])).await.is_err() {
+                break;
+            }
+        }
+        let ev = timeout(Duration::from_secs(5), ev_rx.recv()).await.expect("watchdog must fire, not hang");
+        assert_eq!(ev, Some(AsrEvent::Closed(Some("no response to 10 s of audio".into()))));
+        server.abort();
     }
 
     #[test]

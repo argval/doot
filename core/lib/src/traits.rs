@@ -21,7 +21,8 @@ pub enum AsrEvent {
     Partial(String),
     /// The utterance is finished. The provider joins its own chunks into one text.
     Final(String),
-    /// The connection ended. The pipeline reconnects with backoff.
+    /// The connection ended. The pipeline reconnects with backoff. The provider
+    /// sends nothing for this connection after it.
     Closed(Option<String>),
 }
 
@@ -43,8 +44,12 @@ pub struct AsrConnection {
 
 #[derive(Debug, thiserror::Error)]
 pub enum AsrError {
+    /// Transient (network, timeout, rate limit, server error): the pipeline retries with backoff.
     #[error("ASR connect failed: {0}")]
     Connect(String),
+    /// Permanent (bad key, no credits, bad settings): retrying with the same config cannot help.
+    #[error("ASR rejected the connection: {0}")]
+    Rejected(String),
 }
 
 pub trait AsrProvider: Send + Sync + 'static {
