@@ -229,7 +229,7 @@ struct CaptionOverlayView: View {
 
     private var primaryIdleLine: some View {
         ZStack(alignment: .leading) {
-            if let failure = model.snapshot.failure {
+            if let failure = model.snapshot.banner {
                 failureRow(failure)
             } else if let status {
                 statusRow(status)
@@ -237,28 +237,46 @@ struct CaptionOverlayView: View {
                 emptyState
             }
         }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: model.snapshot.failure)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: model.snapshot.banner)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: status != nil)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: model.snapshot.phase)
     }
 
     private func captionStatus(lineLimit: Int) -> some View {
         ZStack(alignment: .leading) {
-            if let failure = model.snapshot.failure {
+            if let failure = model.snapshot.banner {
                 failureRow(failure, lineLimit: lineLimit).padding(.top, 8)
             } else if let status {
                 statusRow(status, lineLimit: lineLimit).padding(.top, 8)
             }
         }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: model.snapshot.failure)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: model.snapshot.banner)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: status != nil)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: model.snapshot.phase)
     }
 
     private func failureRow(_ failure: CaptionFailure, lineLimit: Int = 2) -> some View {
         OverlayStatusRow(message: failure.message, symbol: "exclamationmark.triangle.fill",
-                         warning: true, lineLimit: lineLimit, onSettings: model.showSettings)
+                         warning: true, lineLimit: lineLimit, actions: actions(for: failure))
             .padding(.trailing, OverlayMetrics.resizeHandle)
+    }
+
+    /// Buttons that match what the user can do: permission problems open Privacy settings.
+    private func actions(for failure: CaptionFailure) -> [OverlayStatusAction] {
+        switch failure.recovery {
+        case .audioPermissions:
+            var list = [OverlayStatusAction(title: "Privacy Settings", label: "Open Privacy Settings",
+                                            run: { model.recover(.audioPermissions) })]
+            if model.snapshot.failure != nil {
+                list.append(OverlayStatusAction(title: "Retry", label: "Start capture again", run: { model.recover(.retry) }))
+            }
+            return list
+        case .retry:
+            return [OverlayStatusAction(title: "Retry", label: "Start capture again", run: { model.recover(.retry) }),
+                    OverlayStatusAction(title: "Settings", label: "Open Settings", run: { model.recover(nil) })]
+        case nil:
+            return [OverlayStatusAction(title: "Settings", label: "Open Settings", run: { model.recover(nil) })]
+        }
     }
 
     private func statusRow(_ message: String, lineLimit: Int = 2) -> some View {
@@ -366,6 +384,13 @@ struct CaptionOverlayView: View {
     }
 }
 
+/// One button beside a status message; `label` is the VoiceOver text.
+struct OverlayStatusAction {
+    let title: String
+    let label: String
+    let run: () -> Void
+}
+
 /// Status stays in the layout, so it cannot cover the newest caption.
 struct OverlayStatusRow: View {
     let message: String
@@ -373,7 +398,7 @@ struct OverlayStatusRow: View {
     var busy = false
     var warning = false
     var lineLimit = 2
-    var onSettings: (() -> Void)? = nil
+    var actions: [OverlayStatusAction] = []
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -393,15 +418,15 @@ struct OverlayStatusRow: View {
                 .contentTransition(.opacity)
                 .allowsHitTesting(false)
                 .background(OverlayDragRegion(help: message))
-            if let onSettings {
-                Button("Settings", action: onSettings)
+            ForEach(actions, id: \.title) { action in
+                Button(action.title, action: action.run)
                     .buttonStyle(.plain)
                     .foregroundStyle(DootStyle.ink)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 2)
                     .background(DootStyle.ink.opacity(0.1), in: Capsule())
                     .contentShape(Capsule())
-                    .accessibilityLabel("Open Settings")
+                    .accessibilityLabel(action.label)
             }
         }
         .font(.system(size: 12, weight: .medium))

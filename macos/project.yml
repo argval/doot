@@ -64,6 +64,18 @@ targets:
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
+  DootSoakTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - SoakTests
+      - path: ../testdata/en.wav
+        buildPhase: resources
+    dependencies:
+      - target: Doot
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
 schemes:
   Doot:
     build:
@@ -80,3 +92,10 @@ schemes:
     test:
       targets:
         - DootLiveTests
+  DootSoak:
+    build:
+      targets:
+        Doot: all
+    test:
+      targets:
+        - DootSoakTests

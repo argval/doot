@@ -234,9 +234,7 @@ impl<T: Translator> Captions<T> {
 
     /// Spend cap: tentative calls pause above `max_llm_calls_per_min`.
     fn within_budget(&mut self, now: Instant) -> bool {
-        while self.call_times.front().is_some_and(|t| now.duration_since(*t) > Duration::from_secs(60)) {
-            self.call_times.pop_front();
-        }
+        self.prune_calls(now);
         if self.call_times.len() >= self.cfg.max_llm_calls_per_min {
             if self.last_cap_notice_at.is_none_or(|t| now.duration_since(t) > Duration::from_secs(60)) {
                 self.last_cap_notice_at = Some(now);
@@ -247,6 +245,14 @@ impl<T: Translator> Captions<T> {
             return false;
         }
         true
+    }
+
+    /// Keeps only the last minute of call times. Called on every call, so the
+    /// window stays bounded even when no tentative pass runs.
+    fn prune_calls(&mut self, now: Instant) {
+        while self.call_times.front().is_some_and(|t| now.duration_since(*t) > Duration::from_secs(60)) {
+            self.call_times.pop_front();
+        }
     }
 
     fn start_tentative(&mut self, tr: &mut Tr, covers: usize, now: Instant) {
@@ -288,6 +294,7 @@ impl<T: Translator> Captions<T> {
         let abort = self.spawn(tr.id, tr.version, 0, req, now);
         tr.in_flight = Some(InFlight { abort });
         tr.calls += 1;
+        self.prune_calls(now);
         self.call_times.push_back(now); // final calls count toward the cap but are never blocked by it
     }
 

@@ -63,11 +63,15 @@ impl Segmenter {
 
     /// The ASR revised or inserted a word inside the committed region. Pick the
     /// hypothesis prefix (within +-4 words) that is closest to what we committed.
+    /// A shared leading run does not change the edit distance, so it is skipped:
+    /// cost depends on how far back the ASR revised, not on the utterance length
+    /// (one ASR utterance can run for minutes of nonstop speech).
     fn best_prefix_len(&self, hyp: &[String]) -> usize {
         let m = self.consumed.len();
         let (lo, hi) = (m.saturating_sub(4), (m + 4).min(hyp.len()));
+        let same = self.consumed.iter().zip(hyp).take_while(|(a, b)| a == b).count().min(lo);
         (lo..=hi)
-            .min_by_key(|&k| (word_distance(&self.consumed, &hyp[..k]), k.abs_diff(m)))
+            .min_by_key(|&k| (word_distance(&self.consumed[same..], &hyp[same..k]), k.abs_diff(m)))
             .unwrap_or(hyp.len())
     }
 

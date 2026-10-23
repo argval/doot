@@ -14,10 +14,14 @@ final class SystemAudioCapture {
 
   var droppedFrames: UInt64 { buffer.map(doot_capture_buffer_dropped_frames) ?? 0 }
   var callbackCount: UInt64 { buffer.map(doot_capture_buffer_callback_count) ?? 0 }
+  var isRunning: Bool { buffer != nil }
 
   /// Creates a private, unmuted mono tap of every process except Doot.
   func start() throws {
-    precondition(buffer == nil)
+    // A failed stop() keeps HAL objects. Starting over them would leak their IDs.
+    guard buffer == nil, tap == 0, device == 0, ioProc == nil else {
+      throw SessionError.failed("The previous capture could not be released.")
+    }
     do {
       outputDevice = try Self.defaultOutputDevice()
       var pid = getpid()
@@ -36,7 +40,7 @@ final class SystemAudioCapture {
       description.name = "Doot system audio"
       description.isPrivate = true
       description.muteBehavior = .unmuted
-      try Self.check(AudioHardwareCreateProcessTap(description, &tap), "Create system audio tap")
+      try Self.check(AudioHardwareCreateProcessTap(description, &tap), "Create system audio tap", access: true)
       var format = AudioStreamBasicDescription()
       address = Self.address(kAudioTapPropertyFormat)
       size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
@@ -59,15 +63,15 @@ final class SystemAudioCapture {
       ]
       try Self.check(
         AudioHardwareCreateAggregateDevice(composition as CFDictionary, &device),
-        "Create capture device")
+        "Create capture device", access: true)
       guard let storage = doot_capture_buffer_create() else {
         throw SessionError.failed("Cannot allocate the system audio buffer.")
       }
       buffer = storage
       try Self.check(
         doot_capture_buffer_register(storage, device, &ioProc),
-        "Create capture callback")
-      try Self.check(AudioDeviceStart(device, ioProc), "Start system audio capture")
+        "Create capture callback", access: true)
+      try Self.check(AudioDeviceStart(device, ioProc), "Start system audio capture", access: true)
     } catch {
       stop()
       throw error
@@ -112,11 +116,9 @@ final class SystemAudioCapture {
   deinit { stop() }
 
   /// Copies one captured block on the worker and retains the hardware timestamp for delay checks.
+  /// An invalid-format callback enqueues nothing; `routeChanged()` reports it and the loop restarts.
   func read(into samples: inout [Float]) throws -> (count: Int, nanoseconds: UInt64)? {
     guard let buffer else { return nil }
-    guard !doot_capture_buffer_invalid_format(buffer) else {
-      throw SessionError.failed("The capture format changed. Stop and start capture again.")
-    }
     var hostTime: UInt64 = 0
     var offset: UInt32 = 0
     let count = samples.withUnsafeMutableBufferPointer {
@@ -132,8 +134,10 @@ final class SystemAudioCapture {
   }
 
   /// Checks the tap's current format so device changes never feed audio at an obsolete rate.
+  /// A callback with an unsupported format counts as a change, because a restart renegotiates it.
   func routeChanged() throws -> Bool {
     if try Self.defaultOutputDevice() != outputDevice { return true }
+    if let buffer, doot_capture_buffer_invalid_format(buffer) { return true }
     var format = AudioStreamBasicDescription()
     var address = Self.address(kAudioTapPropertyFormat)
     var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
@@ -176,16 +180,25 @@ final class SystemAudioCapture {
       mElement: kAudioObjectPropertyElementMain)
   }
 
-  private static func check(_ status: OSStatus, _ operation: String) throws {
+  /// `access` marks calls that fail when macOS denies System Audio Recording access. The text
+  /// stays hedged because Core Audio does not name the cause.
+  private static func check(_ status: OSStatus, _ operation: String, access: Bool = false) throws {
     guard status == noErr else {
-      throw SessionError.failed(
-        "\(operation) failed (Core Audio \(status)). If access was denied, enable Doot in System Settings → Privacy & Security → Screen & System Audio Recording, then restart Doot.")
+      let text = "\(operation) failed (Core Audio \(status))."
+      guard access else { throw SessionError.failed(text) }
+      throw SessionError.audioAccess(
+        "\(text) macOS may have denied Doot's System Audio Recording access. Allow Doot in System Settings → Privacy & Security → Screen & System Audio Recording, then try again.")
     }
   }
 }
 
-/// Batches capture into 50 ms pushes. All FFI work runs on the session worker.
+/// Batches capture into 50 ms pushes. All FFI work runs on the session worker. The loop restarts
+/// the tap after output changes or callback stalls (see `CaptureSupervisor`) and keeps the
+/// engine connected meanwhile.
 enum LiveSession {
+  /// Seconds without a non-zero sample before the silence warning appears.
+  static let silenceWarningDelay: TimeInterval = 8
+
   static func run(
     settings: EngineSettings, journal: EventJournal,
     onReady: @Sendable () throws -> Void = {},
@@ -225,33 +238,46 @@ enum LiveSession {
     var pending = [Float]()
     var pendingStart: UInt64 = 0
     var lastRouteCheck = Date()
-    var lastCallback = Date()
-    var callbacks = capture.callbackCount
-    var receivedAudio = false
-    var warnedSilent = false
+    var supervisor = CaptureSupervisor(now: Date(), callbacks: capture.callbackCount)
+    var activity = AudioActivity()
+    var warnedNoSignal = false
+    var warnedQuiet = false
     let started = Date()
     while true {
       try journal.checkCancellation()
       let now = Date()
-      if now.timeIntervalSince(lastRouteCheck) >= 0.25 {
+      var changed = false
+      if capture.isRunning, now.timeIntervalSince(lastRouteCheck) >= 0.25 {
         lastRouteCheck = now
-        if try capture.routeChanged() {
-          dropped += capture.droppedFrames
-          if let warning = capture.stop() { throw SessionError.failed(warning) }
-          dropped += UInt64(pending.count)
-          pending.removeAll(keepingCapacity: true)
-          try capture.start()
-          callbacks = capture.callbackCount
-          lastCallback = now
-          journal.captureStatus("Audio output changed. Capture restarted at \(capture.sampleRate) Hz.")
-        }
+        // An unreadable route (device just removed) is treated as a change; restart will say why.
+        changed = (try? capture.routeChanged()) ?? true
       }
-      if capture.callbackCount != callbacks {
-        callbacks = capture.callbackCount
-        lastCallback = now
-      } else if now.timeIntervalSince(lastCallback) > 5 {
-        throw SessionError.failed(
-          "No system audio callbacks for 5 seconds. Check audio access and the output device, then start again.")
+      switch supervisor.tick(now: now, callbacks: capture.callbackCount, routeChanged: changed) {
+      case .none: break
+      case .fail(let message): throw SessionError.failed(message)
+      case .restart(let reason):
+        switch reason {
+        case .routeChanged: journal.captureStatus("Audio output changed. Restarting capture…")
+        case .stalled: journal.captureStatus("System audio stopped arriving. Restarting capture…")
+        case .retry: break
+        }
+        dropped += capture.droppedFrames
+        if let warning = capture.stop() { throw SessionError.failed(warning) }
+        dropped += UInt64(pending.count)
+        pending.removeAll(keepingCapacity: true)
+        do {
+          try capture.start()
+          supervisor.restarted(now: Date(), callbacks: capture.callbackCount)
+          journal.captureStatus("Capture restarted at \(capture.sampleRate) Hz.")
+          progress("Listening to system audio.")
+        } catch {
+          if case .fail(let message) = supervisor.restartFailed(
+            now: Date(), error: error.localizedDescription)
+          {
+            throw SessionError.failed(message)
+          }
+          progress("Waiting for an audio output device. Captions resume when one is available.")
+        }
       }
       while let block = try capture.read(into: &scratch) {
         // Old data is discarded on this worker as well as on ring overflow.
@@ -272,18 +298,28 @@ enum LiveSession {
         while pending.count >= chunkSize {
           let chunk = Array(pending.prefix(chunkSize))
           journal.recordCapturedAudio(chunk, nanoseconds: pendingStart, sampleRate: capture.sampleRate)
-          if !receivedAudio && chunk.contains(where: { abs($0) >= 0.01 }) {
-            receivedAudio = true
-            if warnedSilent { progress("Listening to system audio.") }
+          let hadAudible = activity.receivedAudible
+          if activity.observe(chunk[...]) && warnedNoSignal {
+            journal.reportNoSignal(false)
+            progress("Listening to system audio.")
           }
+          if !hadAudible && activity.receivedAudible && warnedQuiet { progress("Listening to system audio.") }
           try engine.pushAudio(samples: chunk, sampleRate: capture.sampleRate)
           pending.removeFirst(chunkSize)
           pendingStart += UInt64(Double(chunkSize) / Double(capture.sampleRate) * 1_000_000_000)
         }
       }
-      if !receivedAudio && !warnedSilent && now.timeIntervalSince(started) >= 8 {
-        warnedSilent = true
-        progress("No audible system audio. Play speech. If it is already playing, check Doot's audio permission in System Settings and restart Doot.")
+      if !activity.receivedAudible && now.timeIntervalSince(started) >= silenceWarningDelay {
+        if !activity.receivedSignal, !warnedNoSignal {
+          // Exact zeros: nothing is playing, or macOS is withholding the audio.
+          warnedNoSignal = true
+          journal.reportNoSignal(true)
+          progress("Only silence has arrived. Nothing may be playing, or macOS may be withholding audio. If speech is playing, check Doot under Privacy & Security → Screen & System Audio Recording.")
+        } else if activity.receivedSignal, !warnedQuiet {
+          // Non-zero samples prove access works; the audio is just too quiet to caption.
+          warnedQuiet = true
+          progress("Audio is arriving but it is very quiet. Play speech to see captions.")
+        }
       }
       Thread.sleep(forTimeInterval: 0.005)
     }

@@ -2,9 +2,23 @@ import AppKit
 import DootCore
 import SwiftUI
 
+/// Runs one blocking capture session on a worker thread. Tests inject a fake for the hardware.
+typealias SessionRunner = @Sendable (
+  EngineSettings, EventJournal, @escaping @Sendable () throws -> Void,
+  @escaping @Sendable (String) -> Void
+) throws -> Void
+
 /// Owns recording and presentation for the lifetime of the menu bar app.
 @MainActor
 final class AppModel: ObservableObject {
+  /// System Settings pane for System Audio Recording, then the general Privacy pane as fallback.
+  /// Apple does not document these anchors. `Privacy_AudioCapture` was found in this Mac's Settings
+  /// search index ("Allow applications to record your system audio"); it is unchecked on 14.x.
+  static let audioPermissionURLs = [
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture",
+    "x-apple.systempreferences:com.apple.preference.security?Privacy",
+  ].compactMap(URL.init(string:))
+
   @Published private(set) var preferences: CaptionPreferences
   @Published private(set) var snapshot = SessionSnapshot()
   @Published var deepgramKey = ""
@@ -27,9 +41,13 @@ final class AppModel: ObservableObject {
   private var shortcut: CaptureShortcut?
   private var eventTask: Task<Void, Never>?
   private var logTask: Task<Void, Never>?
+  private let runner: SessionRunner
+  /// How long a stop may take before the UI says what it is waiting for.
+  var stopNoticeDelay = Duration.seconds(4)
 
-  init(preview: Bool = false) {
+  init(preview: Bool = false, runner: @escaping SessionRunner = AppModel.liveRunner) {
     self.preview = preview
+    self.runner = runner
     preferences = preview ? CaptionPreferences() : CaptionPreferences.load()
   }
 
@@ -41,6 +59,10 @@ final class AppModel: ObservableObject {
     case .capturing: return "Stop Capturing"
     case .stopping: return "Stopping…"
     }
+  }
+
+  nonisolated static let liveRunner: SessionRunner = { settings, journal, onReady, progress in
+    try LiveSession.run(settings: settings, journal: journal, onReady: onReady, progress: progress)
   }
 
   func launch() {
@@ -123,7 +145,9 @@ final class AppModel: ObservableObject {
   }
 
   /// Uses the existing capture worker and preserves the serial callback order on the main queue.
-  private func start() {
+  func start() {
+    // A second session would orphan the first worker and its capture.
+    guard !snapshot.phase.isActive else { return }
     let id = UUID()
     sessionID = id
     store = CaptionStore()
@@ -161,35 +185,56 @@ final class AppModel: ObservableObject {
         if self.eventLog.count > 1_000 { self.eventLog.removeFirst(self.eventLog.count - 1_000) }
       }
     }
+    listener.setNoSignalHandler { [weak self] suspected in
+      DispatchQueue.main.async {
+        guard let self, self.sessionID == id, self.snapshot.phase != .stopping else { return }
+        self.snapshot.audioWarning = suspected
+          ? CaptionFailure(
+            message: "Only silence is arriving. Nothing may be playing, or Doot may lack System Audio Recording access.",
+            recovery: .audioPermissions)
+          : nil
+      }
+    }
     journal = listener
+    let runner = runner
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       defer {
         events.continuation.finish()
         logs.continuation.finish()
       }
-      var failure: String?
+      var failure: CaptionFailure?
       do {
-        try LiveSession.run(settings: settings, journal: listener, onReady: {
+        try runner(settings, listener, {
           DispatchQueue.main.async {
             guard let self, self.sessionID == id, self.snapshot.phase == .starting else { return }
             self.snapshot.phase = .capturing
             self.snapshot.notice = nil
           }
-        }) { text in
+        }, { text in
           DispatchQueue.main.async {
             guard let self, self.sessionID == id, self.snapshot.phase != .stopping else { return }
             self.snapshot.notice = text.hasPrefix("Listening") ? nil : text
           }
-        }
+        })
       } catch SessionError.cancelled {
         // Stop releases capture and the engine on this worker before the UI becomes idle.
-      } catch { failure = error.localizedDescription }
+      } catch {
+        if listener.isCancelled {
+          // After a user stop, a banner would only confuse; the bounded event log keeps the error.
+          listener.captureStatus("Stopped with error: \(error.localizedDescription)")
+        } else if case SessionError.audioAccess(let message) = error {
+          failure = CaptionFailure(message: message, recovery: .audioPermissions)
+        } else {
+          failure = CaptionFailure(message: error.localizedDescription, recovery: .retry)
+        }
+      }
       let completedFailure = failure
       DispatchQueue.main.async {
         guard let self, self.sessionID == id else { return }
         self.snapshot.phase = completedFailure == nil ? .idle : .failed
         self.snapshot.notice = nil
-        if let completedFailure { self.snapshot.failure = CaptionFailure(message: completedFailure) }
+        self.snapshot.audioWarning = nil
+        if let completedFailure { self.snapshot.failure = completedFailure }
         self.journal = nil
       }
     }
@@ -211,11 +256,18 @@ final class AppModel: ObservableObject {
     }
   }
 
-  private func stop() {
+  func stop() {
     guard snapshot.phase.isActive, snapshot.phase != .stopping else { return }
     snapshot.phase = .stopping
     snapshot.notice = "Stopping…"
     journal?.cancel()
+    // The worker can block in Core Audio or the engine, for example behind a permission prompt.
+    let id = sessionID
+    Task { [delay = stopNoticeDelay] in
+      try? await Task.sleep(for: delay)
+      guard sessionID == id, snapshot.phase == .stopping else { return }
+      snapshot.notice = "Still stopping. macOS may be waiting on an audio permission prompt or device."
+    }
   }
 
   func toggleOverlay() {
@@ -231,8 +283,15 @@ final class AppModel: ObservableObject {
   func resetOverlay() { overlay?.resetPosition() }
 
   func openAudioPermissions() {
-    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy") {
-      NSWorkspace.shared.open(url)
+    for url in Self.audioPermissionURLs where NSWorkspace.shared.open(url) { return }
+  }
+
+  /// Runs the button for a failure's recovery; `nil` opens Settings.
+  func recover(_ recovery: FailureRecovery?) {
+    switch recovery {
+    case .audioPermissions: openAudioPermissions()
+    case .retry: toggleCapture()
+    case nil: showSettings()
     }
   }
 
@@ -258,10 +317,15 @@ final class AppModel: ObservableObject {
     NSApp.activate(ignoringOtherApps: true)
   }
 
-  func shutdown() async {
+  /// Waits up to `timeout` for the worker. A hung worker must not block quit; exiting the
+  /// process releases the private tap and aggregate device.
+  func shutdown(timeout: Duration = .seconds(5)) async {
     quitting = true
     stop()
-    while snapshot.phase.isActive { try? await Task.sleep(for: .milliseconds(50)) }
+    let deadline = ContinuousClock.now.advanced(by: timeout)
+    while snapshot.phase.isActive, ContinuousClock.now < deadline {
+      try? await Task.sleep(for: .milliseconds(50))
+    }
     expiryTimer?.invalidate()
     shortcut = nil
     overlay?.hide()

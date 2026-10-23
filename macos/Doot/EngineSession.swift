@@ -6,29 +6,48 @@ import Foundation
 enum SessionError: LocalizedError {
   case cancelled
   case failed(String)
+  /// Core Audio refused to create the capture. macOS may report a denied permission this way.
+  case audioAccess(String)
 
   var errorDescription: String? {
     switch self {
     case .cancelled: return "Stopped."
-    case .failed(let message): return message
+    case .failed(let message), .audioAccess(let message): return message
     }
   }
 }
 
 /// Tracks callback order on the Rust dispatcher thread before the UI receives events.
+/// Order checks cover the newest `trackedSegments` segments and keep only `maxProblems`
+/// messages, so memory stays bounded over multi-hour sessions. Events for a segment that
+/// was already evicted are not checked.
 final class EventJournal: CaptionListener, @unchecked Sendable {
+  static let trackedSegments = 512
+  static let maxProblems = 20
+
+  private struct Segment {
+    var opened = false
+    var sourceFinal = false
+    var translationFinal = false
+    var revision: UInt32 = 0
+    var committed = ""
+  }
+
   private let lock = NSLock()
   private var sequence = 0
   private var connected = false
-  private var opened = Set<UInt64>()
-  private var finals = Set<UInt64>()
-  private var translations = Set<UInt64>()
-  private var revisions: [UInt64: UInt32] = [:]
-  private var committed: [UInt64: String] = [:]
+  private var segments: [UInt64: Segment] = [:]
+  private var evictedThrough: UInt64 = 0
+  // Evicted segments that never reached their final events keep completion honest.
+  private var evictedWithoutSourceFinal = 0
+  private var evictedWithoutTranslationFinal = 0
+  private var sawSourceFinal = false
   private var lastEvent = Date()
   private var problems: [String] = []
+  private var droppedProblems = 0
   private var errors = 0
   private var stopped = false
+  private var noSignalHandler: (@Sendable (Bool) -> Void)?
   private var firstAudibleNanoseconds: UInt64?
   private var firstSourceDelay: Double?
   private let start = Date()
@@ -52,8 +71,10 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
     let description: String
     switch event {
     case .sourcePartial(let segment, let text):
-      if finals.contains(segment) { problems.append("Partial after source final for #\(segment)") }
-      opened.insert(segment)
+      update(segment) { state in
+        if state.sourceFinal { addProblem("Partial after source final for #\(segment)") }
+        state.opened = true
+      }
       var delay = ""
       if firstSourceDelay == nil, !text.isEmpty, let onset = firstAudibleNanoseconds {
         let now = AudioConvertHostTimeToNanos(AudioGetCurrentHostTime())
@@ -65,31 +86,28 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
       }
       description = "SourcePartial #\(segment)  \(text)\(delay)"
     case .sourceFinal(let segment, let text):
-      if finals.contains(segment) { problems.append("Duplicate source final for #\(segment)") }
-      opened.insert(segment)
-      finals.insert(segment)
+      update(segment) { state in
+        if state.sourceFinal { addProblem("Duplicate source final for #\(segment)") }
+        state.opened = true
+        state.sourceFinal = true
+      }
+      sawSourceFinal = true
       description = "SourceFinal #\(segment)  \(text)"
     case .translation(let segment, let head, let tail, let status, let revision):
-      if translations.contains(segment) {
-        problems.append("Translation after final for #\(segment)")
-      }
-      if revision != (revisions[segment] ?? 0) + 1 {
-        problems.append("Translation revision out of order for #\(segment)")
-      }
-      revisions[segment] = revision
-      if status == .final {
-        if !finals.contains(segment) {
-          problems.append("Translation before source final for #\(segment)")
+      update(segment) { state in
+        if state.translationFinal { addProblem("Translation after final for #\(segment)") }
+        if revision != state.revision + 1 {
+          addProblem("Translation revision out of order for #\(segment)")
         }
-        if !tail.isEmpty || head.isEmpty {
-          problems.append("Invalid final translation for #\(segment)")
+        state.revision = revision
+        if status == .final {
+          if !state.sourceFinal { addProblem("Translation before source final for #\(segment)") }
+          if !tail.isEmpty || head.isEmpty { addProblem("Invalid final translation for #\(segment)") }
+          state.translationFinal = true
+        } else {
+          if !head.hasPrefix(state.committed) { addProblem("Committed text changed for #\(segment)") }
+          state.committed = head
         }
-        translations.insert(segment)
-      } else {
-        if !head.hasPrefix(committed[segment] ?? "") {
-          problems.append("Committed text changed for #\(segment)")
-        }
-        committed[segment] = head
       }
       description =
         "Translation #\(segment) r\(revision) \(status)  \(head)\(tail.isEmpty ? "" : " ⟨\(tail)⟩")"
@@ -103,6 +121,31 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
     receive(
       String(format: "%04ld  [%6.2fs]  %@", sequence, Date().timeIntervalSince(start), description))
     receiveEvent?(event)
+  }
+
+  /// Runs `body` on the segment's state. Must hold `lock`. Evicted segments are skipped.
+  private func update(_ id: UInt64, _ body: (inout Segment) -> Void) {
+    guard id > evictedThrough || segments[id] != nil else { return }
+    var state = segments[id] ?? Segment()
+    body(&state)
+    segments[id] = state
+    while segments.count > Self.trackedSegments, let oldest = segments.keys.min() {
+      let gone = segments.removeValue(forKey: oldest)
+      evictedThrough = max(evictedThrough, oldest)
+      if gone?.opened == true && gone?.sourceFinal == false { evictedWithoutSourceFinal += 1 }
+      if gone?.sourceFinal != gone?.translationFinal { evictedWithoutTranslationFinal += 1 }
+    }
+  }
+
+  private func addProblem(_ text: String) {
+    if problems.count < Self.maxProblems { problems.append(text) } else { droppedProblems += 1 }
+  }
+
+  /// Number of segments with live order state. Tests use it to check the bound.
+  var trackedSegmentCount: Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return segments.count
   }
 
   /// Records the first sample above -40 dBFS. This is an audible-onset proxy, not a speech detector.
@@ -126,17 +169,35 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
     onEvent(event: .status(message: message))
   }
 
+  /// Called from the capture worker when only digital silence has arrived for a while (true)
+  /// or a non-zero sample finally arrives (false).
+  func setNoSignalHandler(_ handler: @escaping @Sendable (Bool) -> Void) {
+    lock.lock()
+    noSignalHandler = handler
+    lock.unlock()
+  }
+
+  func reportNoSignal(_ suspected: Bool) {
+    lock.lock()
+    let handler = noSignalHandler
+    lock.unlock()
+    handler?(suspected)
+  }
+
   func cancel() {
     lock.lock()
     stopped = true
     lock.unlock()
   }
 
-  func checkCancellation() throws {
+  var isCancelled: Bool {
     lock.lock()
-    let cancelled = stopped
-    lock.unlock()
-    if cancelled { throw SessionError.cancelled }
+    defer { lock.unlock() }
+    return stopped
+  }
+
+  func checkCancellation() throws {
+    if isCancelled { throw SessionError.cancelled }
   }
 
   var isConnected: Bool {
@@ -146,17 +207,26 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
   }
 
   /// Waits for all opened segments and a quiet interval, including final translations.
-  func isComplete(translating: Bool) -> Bool {
+  /// Segments evicted before their finals count as incomplete.
+  func isComplete(translating: Bool, quiet: TimeInterval = 3) -> Bool {
     lock.lock()
     defer { lock.unlock() }
-    return !finals.isEmpty && opened == finals && (!translating || translations == finals)
-      && Date().timeIntervalSince(lastEvent) >= 3
+    guard sawSourceFinal, evictedWithoutSourceFinal == 0,
+      !translating || evictedWithoutTranslationFinal == 0
+    else { return false }
+    let pending = segments.values.contains {
+      ($0.opened && !$0.sourceFinal) || (translating && $0.sourceFinal != $0.translationFinal)
+    }
+    return !pending && Date().timeIntervalSince(lastEvent) >= quiet
   }
 
   func verify() throws {
     lock.lock()
     defer { lock.unlock() }
-    guard problems.isEmpty else { throw SessionError.failed(problems.joined(separator: "; ")) }
+    guard problems.isEmpty else {
+      let more = droppedProblems > 0 ? "; and \(droppedProblems) more" : ""
+      throw SessionError.failed(problems.joined(separator: "; ") + more)
+    }
     guard errors == 0 else {
       throw SessionError.failed("The engine reported \(errors) error event(s). See the event log.")
     }

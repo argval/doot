@@ -24,6 +24,9 @@ final class WindowLayoutTests: XCTestCase {
         window.orderFront(nil)
         // SwiftUI renders after attachment to a window, on the next run-loop turn.
         RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        // NavigationSplitView installs a toolbar on attachment, which changes the content size.
+        window.setContentSize(size)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
         window.layoutIfNeeded()
         host.layoutSubtreeIfNeeded()
         XCTAssertEqual(host.bounds.size, size)
