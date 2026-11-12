@@ -583,8 +583,11 @@ impl Turn {
         let translating = self.target.is_some();
         let Some((done, rest)) = split_sentence(if translating { &self.translated } else { &self.source }) else { return };
         if translating {
-            // The whole source so far goes with the finished sentence: the two streams are not aligned.
-            let source = take(&mut self.source);
+            // The two streams are not aligned, and the source runs ahead. One translated
+            // sentence finished, so the line gets one source sentence; the rest moves on
+            // with the next line. A source with no finished sentence goes whole.
+            let (source, source_rest) = split_sentence(&self.source).unwrap_or_else(|| (take(&mut self.source), String::new()));
+            self.source = source_rest;
             self.committed_translated = append_committed(&self.committed_translated, &done);
             self.committed_source = append_committed(&self.committed_source, &source);
             self.translated = rest;
@@ -668,6 +671,36 @@ mod tests {
         assert_eq!(finals(&rest), vec![("", "He scores")]);
         let ProviderEvent::Final { start: next, .. } = rest[0] else { panic!("{rest:?}") };
         assert_eq!(next, end, "the next caption starts where the split one ended");
+    }
+
+    /// Real session, 2026-11-12: the source ran ahead, so each original line ended
+    /// with the first words of the next sentence.
+    #[test]
+    fn a_split_keeps_the_next_sentences_source_for_the_next_line() {
+        let mut turn = Turn::new("fr", Some("en"));
+        let t0 = Instant::now();
+        turn.on_audio(t0, 2 * SAMPLE_RATE as usize);
+        turn.on_content(&json!({
+            "inputTranscription": {"text": "mais le gouvernement cherche à inverser la tendance. Alors la centrale fait que"},
+            "outputTranscription": {"text": "but the government is trying to reverse the trend. So the plant"},
+        }));
+        let events = turn.on_audio(t0 + Duration::from_secs(2), 3 * SAMPLE_RATE as usize);
+        assert_eq!(finals(&events), vec![("mais le gouvernement cherche à inverser la tendance.", "but the government is trying to reverse the trend.")]);
+        assert_eq!(events.last(), Some(&partial("Alors la centrale fait que", "So the plant")));
+        // The next source piece continues the carried-over words.
+        let next = turn.on_content(&json!({"inputTranscription": {"text": " cela est la première"}}));
+        assert_eq!(next, vec![partial("Alors la centrale fait que cela est la première", "So the plant")]);
+
+        // A second finished source sentence also waits for its own translation.
+        let mut turn = Turn::new("es", Some("en"));
+        turn.on_audio(t0, 2 * SAMPLE_RATE as usize);
+        turn.on_content(&json!({
+            "inputTranscription": {"text": "Es muy interesante. Gracias por escuchar."},
+            "outputTranscription": {"text": "It is very interesting. Thanks"},
+        }));
+        let events = turn.on_audio(t0 + Duration::from_secs(2), 3 * SAMPLE_RATE as usize);
+        assert_eq!(finals(&events), vec![("Es muy interesante.", "It is very interesting.")]);
+        assert_eq!(events.last(), Some(&partial("Gracias por escuchar.", "Thanks")));
     }
 
     #[test]
