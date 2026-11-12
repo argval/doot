@@ -33,7 +33,7 @@ private enum SettingsPage: String, CaseIterable, Identifiable {
     /// Matches page names and the controls that appear on each page.
     func matches(_ query: String) -> Bool {
         let terms: String = switch self {
-        case .setup: "Gemini API key Keychain language auto detect translate translation target audio permission privacy billing"
+        case .setup: "Gemini API key Keychain language auto detect translate translation target what's playing hint show match names spelling audio permission privacy billing"
         case .general: "overlay show hide click-through position size reset"
         case .captions: "appearance preview transparency opacity font text size original speech"
         case .history: "saved sessions transcript captions save search rename copy export txt srt json delete"
@@ -332,6 +332,15 @@ private struct SetupView: View {
                 }
                 Text("Language changes apply to the next capture. Auto detect lets the service pick the spoken language.")
                     .font(.caption).foregroundStyle(.secondary)
+            }
+            .disabled(model.languagesLocked)
+
+            Section {
+                TextField("What's playing?", text: preference(\.contextHint), prompt: Text("Real Madrid vs Barcelona"))
+            } header: {
+                Text("Spelling help")
+            } footer: {
+                Text("A show, film, or match name helps Gemini spell names. Applies to the next capture.")
             }
             .disabled(model.languagesLocked)
 

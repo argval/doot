@@ -93,6 +93,9 @@ pub struct EngineSettings {
     pub api_key: String,
     /// Folder for saved sessions. `None` = do not save this session.
     pub history_dir: Option<String>,
+    /// "What's playing?": a show, film, or match name. Helps Gemini spell names.
+    #[uniffi(default)]
+    pub context_hint: Option<String>,
 }
 
 /// Messages name the bad field, never its value, so keys cannot leak into logs.
@@ -116,6 +119,9 @@ fn check_lang(field: &str, value: &str) -> Result<(), EngineError> {
     if ok { Ok(()) } else { Err(invalid(format!("{field} must be a language code like \"en\" or \"auto\""))) }
 }
 
+/// Longest hint accepted before it is cut to the core's 80 characters (doot's limit).
+const MAX_HINT_CHARS: usize = 200;
+
 /// History lives in a folder the app names with an absolute path.
 fn check_dir(dir: &str) -> Option<&Path> {
     Some(Path::new(dir)).filter(|path| path.is_absolute() && !dir.contains('\0'))
@@ -137,8 +143,13 @@ impl EngineSettings {
             Some(dir) => Some(check_dir(dir).map(PathBuf::from).ok_or_else(|| invalid("history_dir must be an absolute path".into()))?),
             None => None,
         };
+        let hint = self.context_hint.unwrap_or_default();
+        if hint.chars().count() > MAX_HINT_CHARS || hint.chars().any(|c| c.is_control() && !c.is_whitespace()) {
+            return Err(invalid(format!("context_hint must be at most {MAX_HINT_CHARS} characters of text")));
+        }
         let mut config = EngineConfig::new(src_lang, dst_lang, Secret::new(self.api_key));
         config.history_dir = history_dir;
+        config.context_hint = doot_core::config::normalize_hint(&hint);
         Ok(config)
     }
 }
@@ -262,7 +273,7 @@ mod tests {
     use std::sync::Mutex;
 
     fn settings() -> EngineSettings {
-        EngineSettings { src_lang: " es ".into(), dst_lang: Some("en".into()), api_key: "gemini-secret-key".into(), history_dir: Some("/tmp/doot-history".into()) }
+        EngineSettings { src_lang: " es ".into(), dst_lang: Some("en".into()), api_key: "gemini-secret-key".into(), history_dir: Some("/tmp/doot-history".into()), context_hint: Some(" El\n Clásico ".into()) }
     }
 
     #[test]
@@ -272,6 +283,7 @@ mod tests {
         assert_eq!(config.api_key.expose(), "gemini-secret-key");
         assert_eq!(config.history_dir.as_deref(), Some(Path::new("/tmp/doot-history")));
         assert_eq!(config.model, None, "the provider default model is kept");
+        assert_eq!(config.context_hint, "El Clásico");
 
         let plain = EngineSettings { dst_lang: Some("  ".into()), history_dir: None, ..settings() }.into_config().unwrap();
         assert_eq!((plain.dst_lang, plain.history_dir), (None, None), "a blank target means transcription only");
@@ -279,12 +291,14 @@ mod tests {
 
     #[test]
     fn bad_settings_are_rejected_without_leaking_the_key() {
-        let cases: [fn(&mut EngineSettings); 5] = [
+        let cases: [fn(&mut EngineSettings); 7] = [
             |s| s.api_key = "gemini-secret key".into(),
             |s| s.api_key = "gemini-secret-key\n".into(),
             |s| s.src_lang = "".into(),
             |s| s.dst_lang = Some("en/../x".into()),
             |s| s.history_dir = Some("relative/gemini-secret-key".into()),
+            |s| s.context_hint = Some("gemini-secret\u{0}".into()),
+            |s| s.context_hint = Some("gemini-secret".repeat(20)),
         ];
         for edit in cases {
             let mut s = settings();

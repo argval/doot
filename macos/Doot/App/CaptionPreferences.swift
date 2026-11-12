@@ -9,6 +9,11 @@ struct CaptionPreferences: Codable, Equatable {
   var fontSize = 28.0
   var idleOpacity = 0.42
   var saveHistory = true
+  /// "What's playing?": helps Gemini spell names. Empty means no hint.
+  var contextHint = ""
+
+  /// The engine keeps this many characters of the hint.
+  static let contextHintLimit = 80
 
   init() {}
 
@@ -23,6 +28,7 @@ struct CaptionPreferences: Codable, Equatable {
     fontSize = try values.decodeIfPresent(Double.self, forKey: .fontSize) ?? fontSize
     idleOpacity = try values.decodeIfPresent(Double.self, forKey: .idleOpacity) ?? idleOpacity
     saveHistory = try values.decodeIfPresent(Bool.self, forKey: .saveHistory) ?? saveHistory
+    contextHint = try values.decodeIfPresent(String.self, forKey: .contextHint) ?? contextHint
   }
 
   /// Clamps numbers and replaces a language that Gemini Live does not offer with a default.
@@ -33,9 +39,14 @@ struct CaptionPreferences: Codable, Equatable {
     targetLanguage = targetLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
     if !CaptionLanguage.codes.contains(sourceLanguage) { sourceLanguage = "en" }
     if !CaptionLanguage.targetCodes.contains(targetLanguage) { targetLanguage = "de" }
+    // Not trimmed here: this runs on every keystroke, and the engine trims the hint.
+    if contextHint.count > Self.contextHintLimit { contextHint = String(contextHint.prefix(Self.contextHintLimit)) }
   }
 
   mutating func toggleTranslation() { translateEnabled.toggle() }
+
+  /// Translation into the spoken language is only transcription; the engine uses Transcribe Live for it.
+  var translates: Bool { translateEnabled && targetLanguage != sourceLanguage }
 
   static func load() -> Self {
     let defaults = UserDefaults.standard
