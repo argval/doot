@@ -218,7 +218,7 @@ enum LiveSession {
     }
     try capture.start()
     try journal.checkCancellation()
-    progress("Starting voice detector and connecting…")
+    progress("Connecting to Gemini Live…")
     let engine = try Engine(settings: settings, listener: journal)
     activeEngine = engine
     var scratch = [Float](repeating: 0, count: Int(DOOT_CAPTURE_CHUNK_FRAMES))
@@ -227,7 +227,7 @@ enum LiveSession {
       try journal.checkCancellation()
       while try capture.read(into: &scratch) != nil {}
       guard Date() < connectionDeadline else {
-        throw SessionError.failed("ASR did not connect within 15 seconds. Check the key and network.")
+        throw SessionError.failed("Gemini Live did not connect within 15 seconds. Check the key and network.")
       }
       Thread.sleep(forTimeInterval: 0.01)
     }

@@ -1,6 +1,6 @@
 import Foundation
 
-/// Stores appearance and engine options. Provider keys stay in the existing Keychain service.
+/// Stores appearance and engine options. The Gemini key stays in the Keychain.
 struct CaptionPreferences: Codable, Equatable {
   var sourceLanguage = "en"
   var targetLanguage = "de"
@@ -8,23 +8,31 @@ struct CaptionPreferences: Codable, Equatable {
   var showOriginalText = true
   var fontSize = 28.0
   var idleOpacity = 0.42
-  var asrModel = "nova-3"
-  var llmBaseURL = "https://api.openai.com/v1"
-  var tentativeModel = ""
-  var finalModel = ""
-  var reasoningEffort = "low"
-  var translatePartials = true
-  var glossary = ""
-  var maxSegmentMs: UInt32 = 8_000
+  var saveHistory = true
 
+  init() {}
+
+  /// Reads each key on its own. A missing key keeps its default and an unknown key is ignored,
+  /// so preferences saved by an older build still load.
+  init(from decoder: Decoder) throws {
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    sourceLanguage = try values.decodeIfPresent(String.self, forKey: .sourceLanguage) ?? sourceLanguage
+    targetLanguage = try values.decodeIfPresent(String.self, forKey: .targetLanguage) ?? targetLanguage
+    translateEnabled = try values.decodeIfPresent(Bool.self, forKey: .translateEnabled) ?? translateEnabled
+    showOriginalText = try values.decodeIfPresent(Bool.self, forKey: .showOriginalText) ?? showOriginalText
+    fontSize = try values.decodeIfPresent(Double.self, forKey: .fontSize) ?? fontSize
+    idleOpacity = try values.decodeIfPresent(Double.self, forKey: .idleOpacity) ?? idleOpacity
+    saveHistory = try values.decodeIfPresent(Bool.self, forKey: .saveHistory) ?? saveHistory
+  }
+
+  /// Clamps numbers and replaces a language that Gemini Live does not offer with a default.
   mutating func normalize() {
     fontSize = fontSize.isFinite ? min(40, max(18, fontSize.rounded())) : 28
     idleOpacity = idleOpacity.isFinite ? min(1, max(0, idleOpacity)) : 0.42
-    maxSegmentMs = min(60_000, max(1_000, maxSegmentMs))
     sourceLanguage = sourceLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
     targetLanguage = targetLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
-    if sourceLanguage.isEmpty { sourceLanguage = "en" }
-    if targetLanguage.isEmpty || targetLanguage == "auto" { targetLanguage = "de" }
+    if !CaptionLanguage.codes.contains(sourceLanguage) { sourceLanguage = "en" }
+    if !CaptionLanguage.targetCodes.contains(targetLanguage) { targetLanguage = "de" }
   }
 
   mutating func toggleTranslation() { translateEnabled.toggle() }
@@ -42,14 +50,6 @@ struct CaptionPreferences: Codable, Equatable {
     let target = defaults.string(forKey: "targetLanguage") ?? ""
     value.translateEnabled = !target.isEmpty
     value.targetLanguage = target.isEmpty ? value.targetLanguage : target
-    value.asrModel = defaults.string(forKey: "asrModel") ?? value.asrModel
-    value.llmBaseURL = defaults.string(forKey: "llmBaseURL") ?? value.llmBaseURL
-    value.tentativeModel = defaults.string(forKey: "tentativeModel") ?? ""
-    value.finalModel = defaults.string(forKey: "finalModel") ?? ""
-    value.reasoningEffort = defaults.string(forKey: "reasoningEffort") ?? value.reasoningEffort
-    if defaults.object(forKey: "translatePartials") != nil {
-      value.translatePartials = defaults.bool(forKey: "translatePartials")
-    }
     value.normalize()
     return value
   }
@@ -59,8 +59,7 @@ struct CaptionPreferences: Codable, Equatable {
 struct CaptionLanguage: Identifiable, Sendable {
   let id: String
   var label: String {
-    if id == "auto" { return "Multilingual" }
-    if id == "od" { return "Odia" }
+    if id == "auto" { return "Auto detect" }
     return Locale(identifier: "en").localizedString(forIdentifier: id)?.capitalized ?? id
   }
 
@@ -73,20 +72,18 @@ struct CaptionLanguage: Identifiable, Sendable {
   }
 
   static func choices(allowingAuto: Bool) -> [Self] {
-    (allowingAuto ? codes : codes.filter { $0 != "auto" }).map { Self(id: $0) }
+    (allowingAuto ? codes : targetCodes).map { Self(id: $0) }
   }
 
-  // Nova-3 base languages, checked against Deepgram's model/language documentation.
-  static let sourceCodes = [
-    "auto", "en", "es", "fr", "de", "it", "pt", "ja", "ko", "zh", "zh-HK", "ar", "ru",
-    "nl", "pl", "tr", "vi", "th", "id", "af", "hy", "as", "be", "bn", "bs", "bg", "ca",
-    "hr", "cs", "da", "et", "fi", "ka", "el", "gu", "he", "hi", "hu", "kn", "kk", "lv",
-    "lt", "mk", "ms", "mr", "mn", "ne", "no", "ps", "fa", "pa", "ro", "sr", "sk", "sl",
-    "sv", "tl", "ta", "te", "uk", "ur",
+  // Languages that Gemini Live accepts. Source and target use the same list.
+  static let targetCodes = [
+    "en", "es", "fr", "de", "it", "pt", "ja", "ko", "zh", "ar", "ru", "nl", "pl", "tr", "vi",
+    "th", "id", "af", "ak", "sq", "am", "hy", "az", "eu", "be", "bg", "my", "ca", "hr", "cs",
+    "da", "et", "fil", "fi", "gl", "ka", "el", "ha", "he", "hu", "is", "jv", "kk", "km", "rw",
+    "lo", "lv", "lt", "mk", "ms", "mn", "no", "fa", "ro", "sr", "si", "sk", "sl", "su", "sw",
+    "sv", "uk", "uz", "zu", "hi", "bn", "gu", "kn", "ml", "mr", "pa", "ta", "te", "ur", "ne",
+    "sd",
   ]
-  static let codes = sourceCodes + [
-    "ml", "od", "sw", "is", "ga", "cy", "zu", "ak", "sq", "am", "az", "eu", "my", "fil",
-    "gl", "ha", "jv", "km", "rw", "lo", "si", "su", "uz", "kok", "ks", "sd", "sa", "sat",
-    "mni", "brx", "mai", "doi",
-  ]
+  /// The source list adds automatic detection.
+  static let codes = ["auto"] + targetCodes
 }

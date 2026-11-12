@@ -1,0 +1,755 @@
+//! Gemini Live over WebSocket (`BidiGenerateContent`). With a target language
+//! it runs Live Translate: one session returns the source transcript and the
+//! translated caption. Without one it runs Transcribe Live.
+//! Ported from doot's gateway (`services/gateway/src/speech/gemini/live.ts`),
+//! whose use of the protocol was checked against the live service. This port
+//! is checked against a local fake server; the live test needs a key.
+
+use crate::audio::SAMPLE_RATE;
+use crate::config::{EngineConfig, Secret};
+use crate::provider::{ProviderConnection, ProviderError, ProviderEvent, SpeechProvider, Timed};
+use crate::text::{append_committed, drop_source_leaks, merge_streaming, normalize, split_sentence, text_after_committed};
+use data_encoding::BASE64;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use std::mem::take;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio::time::{Instant, sleep_until, timeout};
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::{self, Message};
+
+const ENDPOINT: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+const TRANSLATE_MODEL: &str = "gemini-3.5-live-translate-preview";
+const TRANSCRIBE_MODEL: &str = "gemini-3.5-transcribe-live";
+
+/// Silence that ends an utterance. Brief hesitations stay in one utterance.
+const SILENCE_MS: u32 = 700;
+/// Continuous speech never reaches that silence. Once a caption is this long,
+/// a finished sentence is split off as its own line.
+const SOFT_SPLIT_MIN: Duration = Duration::from_millis(2_500);
+/// Caption text trails its audio by about this much (doot's estimate, not measured here).
+const CAPTION_LAG: Duration = Duration::from_millis(1_500);
+/// Reconnect this long before the time the service announced it will disconnect.
+const GO_AWAY_LEAD: Duration = Duration::from_secs(1);
+/// Live Translate answers at least every ~2 s while it gets audio. This much
+/// audible audio with no server message means the session is stuck.
+const SERVER_SILENCE: Duration = Duration::from_secs(4);
+/// This much audible audio with no new caption means the session is stuck.
+const NO_CAPTION: Duration = Duration::from_secs(15);
+const AUDIBLE_RMS: f32 = 0.01;
+/// A send that cannot finish in this time means the socket is stuck.
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub struct GeminiLive {
+    api_key: Secret,
+    endpoint: String,
+    source: String,
+    /// `None` = Transcribe Live.
+    target: Option<String>,
+    model: String,
+    /// Live Translate session handle. A reconnect with it continues the same session.
+    resume: Arc<Mutex<Option<String>>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Gemini's codes for the two app language ids that differ.
+fn language_code(language: &str) -> &str {
+    match language {
+        "zh" => "zh-Hans",
+        "pt" => "pt-BR",
+        other => other,
+    }
+}
+
+impl GeminiLive {
+    pub fn new(config: &EngineConfig) -> Self {
+        let default = if config.dst_lang.is_some() { TRANSLATE_MODEL } else { TRANSCRIBE_MODEL };
+        Self {
+            api_key: config.api_key.clone(),
+            endpoint: ENDPOINT.into(),
+            source: config.src_lang.clone(),
+            target: config.dst_lang.clone(),
+            model: config.model.clone().unwrap_or_else(|| default.into()),
+            resume: Arc::default(),
+        }
+    }
+
+    /// The first message of a session. Transcription and voice detection are
+    /// fields of `setup` itself; the service rejects them inside `generationConfig`.
+    fn setup(&self, handle: Option<&str>) -> Value {
+        let model = format!("models/{}", self.model);
+        let voice_detection = json!({"automaticActivityDetection": {
+            "disabled": false,
+            "startOfSpeechSensitivity": "START_SENSITIVITY_LOW",
+            "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH",
+            "prefixPaddingMs": 20,
+            "silenceDurationMs": SILENCE_MS,
+        }});
+        let Some(target) = &self.target else {
+            // An empty `languageCodes` list allows no language, so "auto" leaves it out.
+            let mut transcription = json!({"mode": "smart"});
+            if self.source != "auto" {
+                transcription["languageCodes"] = json!([language_code(&self.source)]);
+            }
+            return json!({"setup": {
+                "model": model,
+                "generationConfig": {"responseModalities": ["TEXT"]},
+                "inputAudioTranscription": transcription,
+                "realtimeInputConfig": voice_detection,
+            }});
+        };
+        json!({"setup": {
+            "model": model,
+            "inputAudioTranscription": {},
+            "outputAudioTranscription": {},
+            "sessionResumption": handle.map_or_else(|| json!({}), |h| json!({"handle": h})),
+            "contextWindowCompression": {"slidingWindow": {}},
+            "realtimeInputConfig": voice_detection,
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "translationConfig": {"targetLanguageCode": language_code(target), "echoTargetLanguage": true},
+            },
+        }})
+    }
+
+    /// Server and library text can repeat the request URL, which holds the key.
+    fn redact(&self, text: impl ToString) -> String {
+        let key = self.api_key.expose();
+        if key.is_empty() { text.to_string() } else { text.to_string().replace(key, "***") }
+    }
+
+    /// Opens the socket, sends `setup`, and waits for `setupComplete`.
+    async fn open(&self, handle: Option<&str>) -> Result<ProviderConnection, ProviderError> {
+        let key: String = self.api_key.expose().bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { char::from(b).to_string() } else { format!("%{b:02X}") }).collect();
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("{}?key={key}", self.endpoint)).await.map_err(|e| self.handshake_error(e))?;
+        let transient = |e: tungstenite::Error| ProviderError::Connect(self.redact(e));
+        ws.send(Message::Text(self.setup(handle).to_string().into())).await.map_err(transient)?;
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Close(frame))) => return Err(self.close_error(frame)),
+                Some(Ok(message)) => {
+                    let Some(message) = json_of(&message) else { continue };
+                    if message.get("setupComplete").is_some() {
+                        break;
+                    }
+                    if let Some(error) = message.get("error") {
+                        return Err(ProviderError::Rejected(self.redact(error["message"].as_str().unwrap_or("setup failed"))));
+                    }
+                }
+                Some(Err(e)) => return Err(transient(e)),
+                None => return Err(ProviderError::Connect("closed during setup".into())),
+            }
+        }
+        let (audio, audio_rx) = mpsc::channel(64);
+        let (event_tx, events) = mpsc::channel(32);
+        let turn = Turn::new(&self.source, self.target.as_deref());
+        tokio::spawn(run_session(ws, audio_rx, event_tx, turn, self.resume.clone()));
+        Ok(ProviderConnection { audio, events })
+    }
+
+    /// Sorts a failed handshake into permanent or transient by its status code.
+    fn handshake_error(&self, e: tungstenite::Error) -> ProviderError {
+        let tungstenite::Error::Http(response) = &e else { return ProviderError::Connect(self.redact(e)) };
+        let code = response.status().as_u16();
+        let hint = match code {
+            400 | 404 => "check the Gemini model and settings",
+            401 | 403 => "check the Gemini API key and its model access",
+            _ => return ProviderError::Connect(format!("HTTP {code}")),
+        };
+        ProviderError::Rejected(format!("HTTP {code}: {hint}"))
+    }
+
+    /// The service answers a bad key, model, or setup with close code 1007 or
+    /// 1008 and a reason. Other codes (1011 server error, overload) can pass.
+    fn close_error(&self, frame: Option<CloseFrame>) -> ProviderError {
+        let Some(frame) = frame else { return ProviderError::Connect("closed during setup".into()) };
+        let code = u16::from(frame.code);
+        let message = self.redact(format!("{code} {}", frame.reason));
+        if matches!(code, 1007 | 1008) { ProviderError::Rejected(message) } else { ProviderError::Connect(message) }
+    }
+}
+
+impl SpeechProvider for GeminiLive {
+    async fn connect(&self) -> Result<ProviderConnection, ProviderError> {
+        let handle = lock(&self.resume).clone();
+        let result = self.open(handle.as_deref()).await;
+        match result {
+            // The service may no longer accept the handle, and it would fail on
+            // every attempt. Drop it and let the engine retry with a new session.
+            Err(ProviderError::Rejected(message) | ProviderError::Connect(message)) if handle.is_some() => {
+                *lock(&self.resume) = None;
+                Err(ProviderError::Connect(message))
+            }
+            result => result,
+        }
+    }
+}
+
+/// The service sends its JSON in text frames or in binary frames.
+fn json_of(message: &Message) -> Option<Value> {
+    match message {
+        Message::Text(text) => serde_json::from_str(text.as_str()).ok(),
+        Message::Binary(bytes) => serde_json::from_slice(bytes).ok(),
+        _ => None,
+    }
+}
+
+fn audio_message(samples: &[f32]) -> String {
+    let pcm: Vec<u8> = samples.iter().flat_map(|s| ((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes()).collect();
+    format!(r#"{{"realtimeInput":{{"audio":{{"data":"{}","mimeType":"audio/pcm;rate={SAMPLE_RATE}"}}}}}}"#, BASE64.encode(&pcm))
+}
+
+/// A protobuf duration: "9.5s", or an object with `seconds` and `nanos`.
+fn duration(value: &Value) -> Option<Duration> {
+    let seconds = match value {
+        Value::String(text) => text.trim_end_matches(['s', 'S']).parse::<f64>().ok()?,
+        Value::Object(_) => value["seconds"].as_f64()? + value["nanos"].as_f64().unwrap_or(0.0) / 1e9,
+        _ => return None,
+    };
+    seconds.is_finite().then(|| Duration::from_secs_f64(seconds.clamp(0.0, 86_400.0)))
+}
+
+type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// How a session ended.
+enum End {
+    /// The host dropped the audio side.
+    Stopped,
+    /// Ask the engine for a fresh connection at once.
+    Renew,
+    Lost(Option<String>),
+}
+
+/// What one server message asks the session to do.
+enum Server {
+    Events(Vec<ProviderEvent>),
+    /// The service will disconnect after this long.
+    GoAway(Duration),
+    Failed(String),
+}
+
+fn on_server(message: &Value, turn: &mut Turn, resume: &Mutex<Option<String>>) -> Server {
+    turn.stall.on_server_message();
+    if let Some(update) = message.get("sessionResumptionUpdate") {
+        let handle = update["newHandle"].as_str().filter(|_| turn.target.is_some() && update["resumable"] == true);
+        *lock(resume) = handle.map(str::to_owned);
+    } else if let Some(error) = message.get("error").filter(|e| e.is_object()) {
+        return Server::Failed(error["message"].as_str().unwrap_or("Gemini returned an error").to_owned());
+    } else if let Some(left) = message.get("goAway").and_then(|g| duration(&g["timeLeft"])) {
+        return Server::GoAway(left);
+    } else if let Some(content) = message.get("serverContent") {
+        return Server::Events(turn.on_content(content));
+    }
+    Server::Events(Vec::new())
+}
+
+/// Sends audio and reads captions until the host stops, the service asks for
+/// a new connection, or the socket fails. Always finishes the open caption first.
+async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sender<ProviderEvent>, mut turn: Turn, resume: Arc<Mutex<Option<String>>>) {
+    let (mut sink, mut stream) = ws.split();
+    let mut renew_at: Option<Instant> = None;
+    let end = loop {
+        let out = tokio::select! {
+            frame = audio.recv() => {
+                let Some((at, samples)) = frame else { break End::Stopped };
+                if let Some(problem) = turn.stall.on_audio(&samples) {
+                    // The same stalled session state can stall again: start a new one.
+                    *lock(&resume) = None;
+                    let _ = events.send(ProviderEvent::Warning(format!("Gemini {problem}; reconnecting"))).await;
+                    break End::Renew;
+                }
+                match timeout(SEND_TIMEOUT, sink.send(Message::Text(audio_message(&samples).into()))).await {
+                    Ok(Ok(())) => turn.on_audio(at, samples.len()),
+                    Ok(Err(e)) => break End::Lost(Some(e.to_string())),
+                    Err(_) => break End::Lost(Some("send timed out".into())),
+                }
+            }
+            message = stream.next() => match message {
+                Some(Ok(Message::Close(frame))) => break End::Lost(frame.map(|f| format!("{} {}", u16::from(f.code), f.reason))),
+                Some(Ok(message)) => match json_of(&message).map(|m| on_server(&m, &mut turn, &resume)) {
+                    Some(Server::Events(out)) => out,
+                    Some(Server::Failed(message)) => break End::Lost(Some(message)),
+                    Some(Server::GoAway(left)) => {
+                        tracing::info!(?left, "Gemini announced a disconnect");
+                        renew_at.get_or_insert(Instant::now() + left.saturating_sub(GO_AWAY_LEAD));
+                        continue;
+                    }
+                    None => continue,
+                },
+                Some(Err(e)) => break End::Lost(Some(e.to_string())),
+                None => break End::Lost(None),
+            },
+            _ = sleep_until(renew_at.unwrap_or_else(Instant::now)), if renew_at.is_some() => break End::Renew,
+        };
+        for event in out {
+            if events.send(event).await.is_err() {
+                return;
+            }
+        }
+    };
+    for event in turn.finish() {
+        if events.send(event).await.is_err() {
+            return;
+        }
+    }
+    match end {
+        End::Stopped => {
+            drop(events); // the engine waits for this before it shuts down
+            let _ = timeout(Duration::from_secs(1), sink.close()).await;
+        }
+        End::Renew => _ = events.send(ProviderEvent::Reconnect).await,
+        End::Lost(reason) => _ = events.send(ProviderEvent::Closed(reason)).await,
+    }
+}
+
+/// Detects a session that stays connected but stops answering.
+#[derive(Default)]
+struct Stall {
+    translating: bool,
+    /// Live Translate has answered on this connection. The wait for the first answer is normal.
+    replying: bool,
+    since_server: Duration,
+    without_caption: Duration,
+    /// Live Translate transcribed speech that it has not translated yet.
+    untranslated: bool,
+}
+
+impl Stall {
+    /// Counts audible audio. Returns the problem when the session looks stuck.
+    fn on_audio(&mut self, samples: &[f32]) -> Option<&'static str> {
+        let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32).sqrt();
+        if rms < AUDIBLE_RMS {
+            return None;
+        }
+        let length = Duration::from_secs_f64(samples.len() as f64 / f64::from(SAMPLE_RATE));
+        if self.replying {
+            self.since_server += length;
+            if self.since_server >= SERVER_SILENCE {
+                return Some("stopped responding");
+            }
+            // Its own source transcript is the speech signal now, so music and
+            // crowd noise do not count as unanswered audio.
+            if !self.untranslated {
+                return None;
+            }
+        }
+        // ponytail: before the first answer, and in Transcribe Live, loudness
+        // stands in for speech, so music can trigger a reconnect. Use a local
+        // voice detector if that matters.
+        self.without_caption += length;
+        (self.without_caption >= NO_CAPTION).then_some("stopped returning captions")
+    }
+
+    fn on_server_message(&mut self) {
+        if self.translating {
+            self.replying = true;
+            self.since_server = Duration::ZERO;
+        }
+    }
+
+    fn on_caption(&mut self) {
+        self.without_caption = Duration::ZERO;
+        self.untranslated = false;
+    }
+}
+
+/// Caption state of one connection: merges the streamed pieces of the open
+/// utterance and decides where it ends.
+struct Turn {
+    source_lang: String,
+    /// `None` = Transcribe Live.
+    target: Option<String>,
+    source: String,
+    translated: String,
+    /// Text that soft splits already finished in the current Gemini turn.
+    committed_source: String,
+    committed_translated: String,
+    /// The last `Partial` sent, so unchanged text is not sent again.
+    emitted: (String, String),
+    /// Audio time of the open caption's first text.
+    start: Option<Instant>,
+    last_audio: Option<Instant>,
+    stall: Stall,
+}
+
+impl Turn {
+    fn new(source_lang: &str, target: Option<&str>) -> Self {
+        Self {
+            source_lang: source_lang.to_owned(),
+            target: target.map(str::to_owned),
+            source: String::new(),
+            translated: String::new(),
+            committed_source: String::new(),
+            committed_translated: String::new(),
+            emitted: Default::default(),
+            start: None,
+            last_audio: None,
+            stall: Stall { translating: target.is_some(), ..Stall::default() },
+        }
+    }
+
+    fn on_audio(&mut self, at: Instant, samples: usize) -> Vec<ProviderEvent> {
+        let end = at + Duration::from_secs_f64(samples as f64 / f64::from(SAMPLE_RATE));
+        self.last_audio = Some(self.last_audio.map_or(end, |last| last.max(end)));
+        let mut out = Vec::new();
+        self.split_long(&mut out);
+        out
+    }
+
+    fn on_content(&mut self, content: &Value) -> Vec<ProviderEvent> {
+        let text = |key: &str| content[key]["text"].as_str().map(normalize).filter(|t| !t.is_empty());
+        let mut out = Vec::new();
+        if self.target.is_some() {
+            if let Some(text) = text("inputTranscription") {
+                self.on_input(&text, false, &mut out);
+            }
+            if let Some(text) = text("outputTranscription") {
+                self.on_output(&text, &mut out);
+            }
+        } else {
+            if let Some(text) = text("interimInputTranscription") {
+                self.on_input(&text, false, &mut out);
+            }
+            if let Some(text) = text("inputTranscription") {
+                self.on_input(&text, true, &mut out);
+            }
+        }
+        if content["turnComplete"] == true {
+            out.extend(self.finish());
+        }
+        out
+    }
+
+    /// Source transcript. `is_final` (Transcribe Live only) ends the utterance.
+    fn on_input(&mut self, text: &str, is_final: bool, out: &mut Vec<ProviderEvent>) {
+        let relative = text_after_committed(text, &self.committed_source);
+        let merged = if is_final || relative.is_empty() { relative } else { merge_streaming(&self.source, &relative, true, false) };
+        if !merged.is_empty() && merged != self.source {
+            if self.target.is_some() { self.stall.untranslated = true } else { self.stall.on_caption() }
+            self.source = merged;
+            self.show(out);
+        }
+        if is_final {
+            out.extend(self.finish());
+        }
+    }
+
+    /// Translated caption (Live Translate only). The stream sends new pieces.
+    fn on_output(&mut self, text: &str, out: &mut Vec<ProviderEvent>) {
+        let target = self.target.clone().unwrap_or_default();
+        let incoming = drop_source_leaks(text, &target, &self.source_lang);
+        let relative = text_after_committed(&incoming, &self.committed_translated);
+        if relative.is_empty() {
+            return;
+        }
+        // The pieces are already translated: an emphatic repeat in the first one is real.
+        let merged = drop_source_leaks(&merge_streaming(&self.translated, &relative, false, true), &target, &self.source_lang);
+        if merged.is_empty() || merged == self.translated {
+            return;
+        }
+        self.stall.on_caption();
+        self.translated = merged;
+        self.show(out);
+    }
+
+    /// Sends the changed text, then splits off a finished sentence if the caption is long.
+    fn show(&mut self, out: &mut Vec<ProviderEvent>) {
+        let now = self.lagged_now();
+        self.start.get_or_insert(now);
+        let text = (self.source.clone(), self.translated.clone());
+        if text != self.emitted {
+            self.emitted = text.clone();
+            out.push(ProviderEvent::Partial { source: text.0, translation: text.1 });
+        }
+        self.split_long(out);
+    }
+
+    /// End of the audio sent so far, moved back by the caption lag.
+    fn lagged_now(&self) -> Instant {
+        let last = self.last_audio.unwrap_or_else(Instant::now);
+        last.checked_sub(CAPTION_LAG).unwrap_or(last)
+    }
+
+    /// Splits only at a sentence end, so elapsed time never cuts a sentence in half.
+    fn split_long(&mut self, out: &mut Vec<ProviderEvent>) {
+        let Some(start) = self.start else { return };
+        let end = self.lagged_now().max(start);
+        if end - start < SOFT_SPLIT_MIN {
+            return;
+        }
+        let translating = self.target.is_some();
+        let Some((done, rest)) = split_sentence(if translating { &self.translated } else { &self.source }) else { return };
+        if translating {
+            // The whole source so far goes with the finished sentence: the two streams are not aligned.
+            let source = take(&mut self.source);
+            self.committed_translated = append_committed(&self.committed_translated, &done);
+            self.committed_source = append_committed(&self.committed_source, &source);
+            self.translated = rest;
+            out.push(ProviderEvent::Final { source, translation: done, start, end });
+        } else {
+            self.committed_source = append_committed(&self.committed_source, &done);
+            self.source = rest;
+            out.push(ProviderEvent::Final { source: done, translation: String::new(), start, end });
+        }
+        self.start = Some(end);
+        self.emitted = (self.source.clone(), self.translated.clone());
+        out.push(ProviderEvent::Partial { source: self.source.clone(), translation: self.translated.clone() });
+    }
+
+    /// Ends the open caption (Gemini's `turnComplete`, or the end of the connection).
+    fn finish(&mut self) -> Vec<ProviderEvent> {
+        let end = self.lagged_now();
+        let start = self.start.take().unwrap_or(end);
+        let (source, translation) = (take(&mut self.source), take(&mut self.translated));
+        self.committed_source.clear();
+        self.committed_translated.clear();
+        self.emitted = Default::default();
+        if source.is_empty() && translation.is_empty() {
+            return Vec::new();
+        }
+        vec![ProviderEvent::Final { source, translation, start, end: end.max(start) }]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    fn partial(source: &str, translation: &str) -> ProviderEvent {
+        ProviderEvent::Partial { source: source.into(), translation: translation.into() }
+    }
+
+    /// `Final` texts, without the times.
+    fn finals(events: &[ProviderEvent]) -> Vec<(&str, &str)> {
+        events.iter().filter_map(|e| if let ProviderEvent::Final { source, translation, .. } = e { Some((source.as_str(), translation.as_str())) } else { None }).collect()
+    }
+
+    fn output(text: &str) -> Value {
+        json!({"outputTranscription": {"text": text}})
+    }
+
+    #[test]
+    fn live_translate_merges_pieces_and_ends_on_turn_complete() {
+        let mut turn = Turn::new("es", Some("en"));
+        assert_eq!(turn.on_content(&output("It is an incredible")), vec![partial("", "It is an incredible")]);
+        assert_eq!(turn.on_content(&json!({"inputTranscription": {"text": "Es una oportunidad increíble"}})), vec![partial("Es una oportunidad increíble", "It is an incredible")]);
+        assert_eq!(turn.on_content(&output(" opportunity ")), vec![partial("Es una oportunidad increíble", "It is an incredible opportunity")]);
+        // Source-language speech in the translated stream is dropped.
+        assert!(turn.on_content(&output("Esta ley aun vigente permite arrestar y deportar a migrantes")).is_empty());
+        let end = turn.on_content(&json!({"turnComplete": true}));
+        assert_eq!(finals(&end), vec![("Es una oportunidad increíble", "It is an incredible opportunity")]);
+        assert!(turn.on_content(&json!({"turnComplete": true})).is_empty(), "an empty turn sends nothing");
+        // The next turn starts clean.
+        assert_eq!(turn.on_content(&output("Goodbye")), vec![partial("", "Goodbye")]);
+    }
+
+    #[test]
+    fn long_caption_splits_at_a_sentence_end() {
+        let mut turn = Turn::new("es", Some("en"));
+        let second = SAMPLE_RATE as usize;
+        let t0 = Instant::now();
+        turn.on_audio(t0, 2 * second);
+        assert_eq!(turn.on_content(&output("He shoots. He scores")), vec![partial("", "He shoots. He scores")], "too short to split");
+        let events = turn.on_audio(t0 + Duration::from_secs(2), 3 * second);
+        assert_eq!(finals(&events), vec![("", "He shoots.")]);
+        assert_eq!(events.last(), Some(&partial("", "He scores")), "the rest opens the next caption");
+        let ProviderEvent::Final { start, end, .. } = events[0] else { panic!("{events:?}") };
+        assert_eq!(end - start, Duration::from_secs(3), "the caption spans its audio");
+        assert!(turn.on_audio(t0 + Duration::from_secs(5), second).is_empty(), "the rest is too short to split again");
+        let rest = turn.on_content(&json!({"turnComplete": true}));
+        assert_eq!(finals(&rest), vec![("", "He scores")]);
+        let ProviderEvent::Final { start: next, .. } = rest[0] else { panic!("{rest:?}") };
+        assert_eq!(next, end, "the next caption starts where the split one ended");
+    }
+
+    #[test]
+    fn transcribe_live_uses_interim_and_final_transcripts() {
+        let mut turn = Turn::new("en", None);
+        assert_eq!(turn.on_content(&json!({"interimInputTranscription": {"text": "Hello wor"}})), vec![partial("Hello wor", "")]);
+        let end = turn.on_content(&json!({"inputTranscription": {"text": "Hello world."}}));
+        assert_eq!(finals(&end), vec![("Hello world.", "")]);
+        assert!(turn.on_content(&output("ignored")).is_empty());
+    }
+
+    #[test]
+    fn stuck_sessions_are_detected_from_audible_audio() {
+        let loud = vec![0.5; SAMPLE_RATE as usize]; // 1 s
+        let mut stall = Stall { translating: true, ..Stall::default() };
+        assert_eq!(stall.on_audio(&vec![0.0; 100 * SAMPLE_RATE as usize]), None, "silence never counts");
+        for _ in 0..14 {
+            assert_eq!(stall.on_audio(&loud), None);
+        }
+        assert_eq!(stall.on_audio(&loud), Some("stopped returning captions"), "15 s before the first answer");
+
+        let mut stall = Stall { translating: true, ..Stall::default() };
+        stall.on_server_message();
+        for _ in 0..3 {
+            assert_eq!(stall.on_audio(&loud), None);
+        }
+        assert_eq!(stall.on_audio(&loud), Some("stopped responding"), "4 s with no server message");
+
+        // Music while the service keeps answering is fine until it hears speech it does not translate.
+        let mut stall = Stall { translating: true, ..Stall::default() };
+        for _ in 0..40 {
+            stall.on_server_message();
+            assert_eq!(stall.on_audio(&loud), None);
+        }
+        stall.untranslated = true;
+        let stuck = (0..15).filter_map(|_| {
+            stall.on_server_message();
+            stall.on_audio(&loud)
+        });
+        assert_eq!(stuck.collect::<Vec<_>>(), vec!["stopped returning captions"]);
+    }
+
+    #[test]
+    fn durations_and_setup_follow_the_protocol() {
+        assert_eq!(duration(&json!("9.5s")), Some(Duration::from_millis(9_500)));
+        assert_eq!(duration(&json!({"seconds": 2, "nanos": 500_000_000})), Some(Duration::from_millis(2_500)));
+        assert_eq!(duration(&json!(null)), None);
+
+        let config = |src: &str, dst: Option<&str>| EngineConfig::new(src, dst.map(String::from), Secret::new("k"));
+        let transcribe = GeminiLive::new(&config("pt", None)).setup(None);
+        assert_eq!(transcribe["setup"]["model"], "models/gemini-3.5-transcribe-live");
+        assert_eq!(transcribe["setup"]["inputAudioTranscription"], json!({"mode": "smart", "languageCodes": ["pt-BR"]}));
+        let auto = GeminiLive::new(&config("auto", None)).setup(None);
+        assert_eq!(auto["setup"]["inputAudioTranscription"], json!({"mode": "smart"}));
+        let translate = GeminiLive::new(&config("auto", Some("zh"))).setup(None);
+        assert_eq!(translate["setup"]["generationConfig"]["translationConfig"]["targetLanguageCode"], "zh-Hans");
+    }
+
+    type ServerWs = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+    /// Loopback stand-in for the service. The test drives each accepted socket by hand.
+    async fn fake_service() -> (String, mpsc::Receiver<ServerWs>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}/live", listener.local_addr().unwrap());
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                if tx.send(ws).await.is_err() {
+                    return;
+                }
+            }
+        });
+        (endpoint, rx)
+    }
+
+    async fn next_json(server: &mut ServerWs) -> Value {
+        json_of(&server.next().await.unwrap().unwrap()).unwrap()
+    }
+
+    async fn say(server: &mut ServerWs, message: Value) {
+        server.send(Message::Text(message.to_string().into())).await.unwrap();
+    }
+
+    fn provider(endpoint: String) -> Arc<GeminiLive> {
+        let config = EngineConfig::new("es", Some("en".into()), Secret::new("secret-key"));
+        Arc::new(GeminiLive { endpoint, ..GeminiLive::new(&config) })
+    }
+
+    #[tokio::test]
+    async fn session_streams_audio_and_captions_then_resumes_after_go_away() {
+        let (endpoint, mut sockets) = fake_service().await;
+        let gemini = provider(endpoint);
+        let connecting = tokio::spawn({
+            let gemini = gemini.clone();
+            async move { gemini.connect().await }
+        });
+        let mut server = sockets.recv().await.unwrap();
+        let setup = next_json(&mut server).await;
+        assert_eq!(setup["setup"]["model"], "models/gemini-3.5-live-translate-preview");
+        assert_eq!(setup["setup"]["generationConfig"]["translationConfig"], json!({"targetLanguageCode": "en", "echoTargetLanguage": true}));
+        assert_eq!(setup["setup"]["sessionResumption"], json!({}));
+        assert_eq!(setup["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["silenceDurationMs"], 700);
+        // The real service sends JSON in binary frames.
+        server.send(Message::Binary(br#"{"setupComplete":{}}"#.to_vec().into())).await.unwrap();
+        let mut session = connecting.await.unwrap().expect("setup completes");
+
+        session.audio.send((Instant::now(), vec![0.5, -0.5, 2.0])).await.unwrap();
+        let audio = next_json(&mut server).await;
+        assert_eq!(audio["realtimeInput"]["audio"]["mimeType"], "audio/pcm;rate=16000");
+        let pcm = BASE64.decode(audio["realtimeInput"]["audio"]["data"].as_str().unwrap().as_bytes()).unwrap();
+        assert_eq!(pcm, [0xFF, 0x3F, 0x01, 0xC0, 0xFF, 0x7F], "16-bit little-endian PCM, clamped");
+
+        say(&mut server, json!({"sessionResumptionUpdate": {"resumable": true, "newHandle": "handle-1"}})).await;
+        say(&mut server, json!({"serverContent": {"inputTranscription": {"text": "Hola"}, "outputTranscription": {"text": "Hello"}}})).await;
+        say(&mut server, json!({"serverContent": {"turnComplete": true}})).await;
+        assert_eq!(session.events.recv().await, Some(partial("Hola", "")));
+        assert_eq!(session.events.recv().await, Some(partial("Hola", "Hello")));
+        let done = session.events.recv().await.unwrap();
+        assert_eq!(finals(std::slice::from_ref(&done)), vec![("Hola", "Hello")]);
+
+        say(&mut server, json!({"serverContent": {"outputTranscription": {"text": "cut off"}}})).await;
+        assert_eq!(session.events.recv().await, Some(partial("", "cut off")));
+        say(&mut server, json!({"goAway": {"timeLeft": "1s"}})).await;
+        let done = session.events.recv().await.unwrap();
+        assert_eq!(finals(std::slice::from_ref(&done)), vec![("", "cut off")], "the open caption is finished before the reconnect");
+        assert_eq!(session.events.recv().await, Some(ProviderEvent::Reconnect));
+        assert_eq!(session.events.recv().await, None);
+
+        // The reconnect offers the handle. A refused handle is dropped and the failure is transient.
+        let connecting = tokio::spawn({
+            let gemini = gemini.clone();
+            async move { gemini.connect().await }
+        });
+        let mut server = sockets.recv().await.unwrap();
+        assert_eq!(next_json(&mut server).await["setup"]["sessionResumption"], json!({"handle": "handle-1"}));
+        server.close(Some(CloseFrame { code: CloseCode::Policy, reason: "handle expired".into() })).await.unwrap();
+        assert!(matches!(connecting.await.unwrap(), Err(ProviderError::Connect(m)) if m == "1008 handle expired"));
+
+        // Without a handle, the same close code is a permanent rejection, and the key is never shown.
+        let connecting = tokio::spawn(async move { gemini.connect().await });
+        let mut server = sockets.recv().await.unwrap();
+        assert_eq!(next_json(&mut server).await["setup"]["sessionResumption"], json!({}));
+        server.close(Some(CloseFrame { code: CloseCode::Policy, reason: "bad key secret-key".into() })).await.unwrap();
+        assert!(matches!(connecting.await.unwrap(), Err(ProviderError::Rejected(m)) if m == "1008 bad key ***"));
+    }
+
+    /// A wss:// connection must reach the TLS handshake. Without a crypto provider it panics first.
+    #[tokio::test]
+    async fn tls_connections_have_a_crypto_provider() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            drop(tcp); // not a TLS server: the handshake fails
+        });
+        let result = tokio::spawn(tokio_tungstenite::connect_async(format!("wss://{address}/live"))).await;
+        assert!(matches!(result, Ok(Err(_))), "expected a TLS error, not a panic");
+    }
+
+    #[tokio::test]
+    async fn stop_finishes_the_open_caption_and_lost_sockets_are_reported() {
+        let (endpoint, mut sockets) = fake_service().await;
+        let gemini = provider(endpoint);
+        for stop in [true, false] {
+            let connecting = tokio::spawn({
+                let gemini = gemini.clone();
+                async move { gemini.connect().await }
+            });
+            let mut server = sockets.recv().await.unwrap();
+            next_json(&mut server).await;
+            say(&mut server, json!({"setupComplete": {}})).await;
+            let ProviderConnection { audio, mut events } = connecting.await.unwrap().unwrap();
+            say(&mut server, json!({"serverContent": {"outputTranscription": {"text": "Hello there"}}})).await;
+            assert_eq!(events.recv().await, Some(partial("", "Hello there")));
+            if stop {
+                drop(audio);
+            } else {
+                server.close(Some(CloseFrame { code: CloseCode::Error, reason: "overloaded".into() })).await.unwrap();
+            }
+            let done = events.recv().await.unwrap();
+            assert_eq!(finals(std::slice::from_ref(&done)), vec![("", "Hello there")]);
+            let closed = events.recv().await;
+            assert_eq!(closed, if stop { None } else { Some(ProviderEvent::Closed(Some("1011 overloaded".into()))) });
+        }
+    }
+}

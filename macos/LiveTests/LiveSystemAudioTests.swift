@@ -4,12 +4,12 @@ import XCTest
 
 @testable import Doot
 
-/// Opt-in integration check. Captures an external player's output and calls real Deepgram.
+/// Opt-in integration check. Captures an external player's output and calls real Gemini Live.
 final class LiveSystemAudioTests: XCTestCase {
   func testExternalPlaybackProducesSourceText() throws {
-    let key = try Keychain.read("deepgram")
+    let key = try Keychain.read("gemini")
     guard !key.isEmpty else {
-      XCTFail("Save a Deepgram key in Doot's window, then run scripts/test-live-capture.sh again.")
+      XCTFail("Save a Gemini API key in Doot's window, then run scripts/test-live-capture.sh again.")
       return
     }
     let clip = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "en", withExtension: "wav"))
@@ -20,15 +20,12 @@ final class LiveSystemAudioTests: XCTestCase {
     let journal = EventJournal { print($0) }
     playback.terminationHandler = { _ in
       let deadline = Date().addingTimeInterval(10)
-      while Date() < deadline && !journal.isComplete(translating: false) {
+      while Date() < deadline && !journal.isComplete() {
         Thread.sleep(forTimeInterval: 0.05)
       }
       journal.cancel()
     }
-    let settings = EngineSettings(
-      srcLang: "en", dstLang: nil, asrApiKey: key, asrModel: "nova-3",
-      llmApiKey: "", llmBaseUrl: "", llmTentativeModel: "", llmFinalModel: "",
-      llmReasoningEffort: nil, translatePartials: false, glossary: "", maxSegmentMs: 8_000)
+    let settings = EngineSettings(srcLang: "en", dstLang: nil, apiKey: key, historyDir: nil)
     // Bound the check even if permission is denied or playback fails.
     let timeout = DispatchWorkItem { journal.cancel() }
     DispatchQueue.global().asyncAfter(deadline: .now() + 45, execute: timeout)
@@ -44,7 +41,7 @@ final class LiveSystemAudioTests: XCTestCase {
     let delay = try XCTUnwrap(
       journal.firstSourceDelayMilliseconds,
       "No source partial arrived. Allow Doot's system audio access, play speech, and retry.")
-    let result = String(format: "PASS: real system capture → Deepgram → Swift. First source delay %.0f ms.", delay)
+    let result = String(format: "PASS: real system capture → Gemini Live → Swift. First source delay %.0f ms.", delay)
     print(result)
     let attachment = XCTAttachment(string: result)
     attachment.name = "Live capture delay"

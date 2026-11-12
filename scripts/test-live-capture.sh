@@ -1,6 +1,6 @@
 #!/bin/sh
-# Opt-in live capture check: plays synthetic speech and sends system audio to Deepgram.
-# Save the Deepgram key in Doot first, and grant system audio access when macOS asks.
+# Opt-in live capture check: plays synthetic speech and sends system audio to Gemini Live.
+# Save the Gemini API key in Doot first, and grant system audio access when macOS asks.
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 "$ROOT/scripts/build-macos.sh"

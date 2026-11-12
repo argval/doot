@@ -12,7 +12,7 @@ final class EventJournalTests: XCTestCase {
     XCTAssertThrowsError(try journal.verify())
   }
 
-  func testOrderedRevisionsPreserveCommittedText() throws {
+  func testLiveRevisionsThenFinalTranslationPass() throws {
     let journal = EventJournal { _ in }
     journal.onEvent(event: .sourcePartial(segment: 7, text: "hello"))
     journal.onEvent(
@@ -20,12 +20,46 @@ final class EventJournalTests: XCTestCase {
         segment: 7, committed: "", tentative: "Hallo", status: .tentative, revision: 1))
     journal.onEvent(
       event: .translation(
-        segment: 7, committed: "Hallo", tentative: "", status: .committed, revision: 2))
+        segment: 7, committed: "", tentative: "Hallo Wel", status: .tentative, revision: 2))
     journal.onEvent(event: .sourceFinal(segment: 7, text: "Hello world"))
     journal.onEvent(
       event: .translation(
         segment: 7, committed: "Hallo Welt", tentative: "", status: .final, revision: 3))
     try journal.verify()
+  }
+
+  func testEmptySourceFinalBeforeFinalTranslationIsValid() throws {
+    let journal = EventJournal { _ in }
+    journal.onEvent(event: .sourceFinal(segment: 1, text: ""))
+    journal.onEvent(
+      event: .translation(
+        segment: 1, committed: "Hallo", tentative: "", status: .final, revision: 1))
+    try journal.verify()
+  }
+
+  func testConnectedStatusMarksTheJournalConnected() {
+    let journal = EventJournal { _ in }
+    journal.onEvent(event: .status(message: "something else"))
+    XCTAssertFalse(journal.isConnected)
+    journal.onEvent(event: .status(message: connectedStatus()))
+    XCTAssertTrue(journal.isConnected)
+  }
+
+  /// A segment may end with a source final and no translation. The quiet interval ends the wait.
+  func testSegmentWithSourceFinalAndNoTranslationCompletesAfterQuiet() {
+    let journal = EventJournal { _ in }
+    journal.onEvent(event: .sourcePartial(segment: 1, text: "hello"))
+    journal.onEvent(event: .sourceFinal(segment: 1, text: "hello there"))
+    XCTAssertTrue(journal.isComplete(quiet: 0))
+    XCTAssertFalse(journal.isComplete(quiet: 60))
+  }
+
+  func testSegmentWithoutSourceFinalIsNeverComplete() {
+    let journal = EventJournal { _ in }
+    journal.onEvent(event: .sourcePartial(segment: 1, text: "hello"))
+    XCTAssertFalse(journal.isComplete(quiet: 0))
+    journal.onEvent(event: .sourceFinal(segment: 2, text: "other"))
+    XCTAssertFalse(journal.isComplete(quiet: 0))
   }
 
   func testRejectsSkippedRevisionAndLatePartial() {
@@ -70,15 +104,14 @@ final class EventJournalBoundsTests: XCTestCase {
     for id in 1...3_000 { complete(journal, UInt64(id)) }
     XCTAssertLessThanOrEqual(journal.trackedSegmentCount, EventJournal.trackedSegments)
     try journal.verify()
-    XCTAssertTrue(journal.isComplete(translating: true, quiet: 0))
+    XCTAssertTrue(journal.isComplete(quiet: 0))
   }
 
   func testEvictedSegmentThatNeverFinishedKeepsCompletionFalse() {
     let journal = EventJournal { _ in }
     journal.onEvent(event: .sourcePartial(segment: 1, text: "stuck"))
     for id in 2...700 { complete(journal, UInt64(id)) }
-    XCTAssertFalse(journal.isComplete(translating: true, quiet: 0))
-    XCTAssertFalse(journal.isComplete(translating: false, quiet: 0))
+    XCTAssertFalse(journal.isComplete(quiet: 0))
   }
 
   func testLateEventForEvictedSegmentIsIgnored() throws {

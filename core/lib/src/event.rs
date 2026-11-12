@@ -1,17 +1,18 @@
 //! The only data that crosses the FFI boundary toward the UI.
 
-/// How final a translation line is. `Tentative` text may still change,
-/// `Committed` text is frozen, `Final` replaces everything for the segment.
+/// `Tentative` text may still change. `Final` replaces everything for the segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TranslationStatus {
     Tentative,
-    Committed,
     Final,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum CaptionEvent {
+    /// Latest recognition preview. It can change before SourceFinal.
     SourcePartial { segment: u64, text: String },
+    /// The source text of a finished segment. It can be empty when the
+    /// provider returned a translation without a transcript.
     SourceFinal { segment: u64, text: String },
     /// `committed` + `tentative` is the whole translation so far. The UI
     /// replaces the line and draws `tentative` lighter. `revision` grows by one

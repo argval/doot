@@ -4,7 +4,7 @@ import SwiftUI
 /// Lists the destination app's settings and the terms used by sidebar search.
 private enum SettingsPage: String, CaseIterable, Identifiable {
     case setup = "Setup", general = "General", captions = "Captions"
-    case connection = "Connection", about = "About"
+    case history = "History", connection = "Connection", about = "About"
 
     var id: String { rawValue }
 
@@ -13,6 +13,7 @@ private enum SettingsPage: String, CaseIterable, Identifiable {
         case .setup: "key.fill"
         case .general: "gearshape"
         case .captions: "captions.bubble.fill"
+        case .history: "clock.arrow.circlepath"
         case .connection: "waveform.path.ecg"
         case .about: "info.circle.fill"
         }
@@ -23,6 +24,7 @@ private enum SettingsPage: String, CaseIterable, Identifiable {
         case .setup: .yellow
         case .general: .gray
         case .captions: DootStyle.accent
+        case .history: .teal
         case .connection: .orange
         case .about: .blue
         }
@@ -31,9 +33,10 @@ private enum SettingsPage: String, CaseIterable, Identifiable {
     /// Matches page names and the controls that appear on each page.
     func matches(_ query: String) -> Bool {
         let terms: String = switch self {
-        case .setup: "Deepgram LLM API key Keychain language translation model base URL reasoning partial glossary segment audio permission"
+        case .setup: "Gemini API key Keychain language auto detect translate translation target audio permission privacy billing"
         case .general: "overlay show hide click-through position size reset"
         case .captions: "appearance preview transparency opacity font text size original speech"
+        case .history: "saved sessions transcript captions save search rename copy export txt srt json delete"
         case .connection: "Core Audio capture status failure notice delay latency events log"
         case .about: "Doot version SwiftUI AppKit Rust"
         }
@@ -129,6 +132,8 @@ struct DootSettingsView: View {
             .formStyle(.grouped)
         case .captions:
             captions
+        case .history:
+            HistoryView(model: model, saveHistory: preference(\.saveHistory))
         case .connection:
             connection
         case .about:
@@ -145,7 +150,7 @@ struct DootSettingsView: View {
                 Section {
                     LabeledContent("Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1")
                     Text("SwiftUI and AppKit, with Core Audio capture and a Rust caption engine.")
-                    Text("Keys are stored in this app's Keychain accounts.")
+                    Text("The Gemini key is stored in this app's Keychain account.")
                         .foregroundStyle(.secondary)
                 }
             }
@@ -223,7 +228,7 @@ struct DootSettingsView: View {
         Form {
             Section("This Mac") {
                 LabeledContent("Capture backend", value: "Core Audio process tap")
-                LabeledContent("Speech service", value: "Deepgram")
+                LabeledContent("Speech service", value: "Gemini Live")
                 LabeledContent("Capture", value: model.snapshot.phase.rawValue.capitalized)
                 LabeledContent("First source delay", value: firstSourceDelay)
                 Text("The delay starts at the first audible captured sample and ends when the first source text arrives.")
@@ -274,7 +279,7 @@ struct DootSettingsView: View {
     }
 }
 
-/// Edits keys and next-session settings without contacting either provider.
+/// Edits the key and next-session settings without contacting Gemini.
 @MainActor
 private struct SetupView: View {
     @ObservedObject var model: AppModel
@@ -285,37 +290,34 @@ private struct SetupView: View {
     var body: some View {
         Form {
             Section {
-                SecureField("Deepgram API key", text: $model.deepgramKey)
-                    .textContentType(.password).privacySensitive()
-                    .disabled(!model.keysLoaded)
-                SecureField("LLM API key", text: $model.llmKey)
+                SecureField("Gemini API key", text: $model.geminiKey)
                     .textContentType(.password).privacySensitive()
                     .disabled(!model.keysLoaded)
                 HStack {
-                    Button("Save Keys to Keychain") { _ = model.saveKeys() }
+                    Button("Save Key to Keychain") { _ = model.saveKeys() }
                         .disabled(!model.keysLoaded)
                     if !model.keysLoaded {
-                        Button("Retry Loading Keys", action: model.loadKeys)
+                        Button("Retry Loading Key", action: model.loadKeys)
                     }
                 }
                 if !model.keyStatus.isEmpty {
                     Text(model.keyStatus).font(.callout).textSelection(.enabled)
                 }
                 if !model.keysLoaded {
-                    Label("Load saved keys before editing or saving them.", systemImage: "exclamationmark.triangle")
+                    Label("Load the saved key before editing or saving it.", systemImage: "exclamationmark.triangle")
                         .foregroundStyle(DootStyle.warning)
                 }
             } header: {
-                Text("Provider keys")
+                Text("Gemini Live")
             } footer: {
-                Text("Deepgram receives system audio during capture. Translation sends transcript text to your configured LLM service. Provider usage may be billed to your account.")
+                Text("Gemini receives the system audio during capture. Usage is billed to your Google account.")
             }
             .disabled(model.languagesLocked)
 
             Section("Your captions") {
                 LabeledContent("Source language") {
                     OverlayLanguagePicker(
-                        selection: model.preferences.sourceLanguage, allowingAuto: true, sourceOnly: true,
+                        selection: model.preferences.sourceLanguage, allowingAuto: true,
                         help: "Source language", disabled: model.languagesLocked,
                         isOpen: $sourceLanguageOpen
                     ) { value in model.updatePreferences { $0.sourceLanguage = value } }
@@ -328,33 +330,7 @@ private struct SetupView: View {
                         isOpen: $targetLanguageOpen
                     ) { value in model.updatePreferences { $0.targetLanguage = value } }
                 }
-                TextField("ASR model", text: preference(\.asrModel), prompt: Text("nova-3"))
-                Text("ASR is speech recognition. Language and provider changes apply to the next capture.")
-                    .font(.caption).foregroundStyle(.secondary)
-                Text("Multilingual uses the model's limited code-switching support. Other language choices depend on the ASR model.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            .disabled(model.languagesLocked)
-
-            Section("Translation") {
-                TextField("LLM base URL", text: preference(\.llmBaseURL))
-                TextField("Tentative model", text: preference(\.tentativeModel))
-                TextField("Final model", text: preference(\.finalModel))
-                TextField("Reasoning effort", text: preference(\.reasoningEffort), prompt: Text("Optional"))
-                Toggle("Translate partial transcripts", isOn: preference(\.translatePartials))
-                Text("The tentative model translates unfinished speech. The final model translates completed segments. Leave reasoning effort blank to use the service default.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            .disabled(model.languagesLocked || !model.preferences.translateEnabled)
-
-            Section("Segmentation and glossary") {
-                Stepper("Maximum segment: \(segmentSeconds.wrappedValue) seconds", value: segmentSeconds, in: 1...60)
-                Text("Glossary").font(.headline)
-                TextEditor(text: preference(\.glossary))
-                    .font(.body)
-                    .frame(minHeight: 100)
-                    .accessibilityLabel("Glossary")
-                Text("Add names and terms for translation, up to 16 KB. The maximum segment length is between 1 and 60 seconds.")
+                Text("Language changes apply to the next capture. Auto detect lets the service pick the spoken language.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             .disabled(model.languagesLocked)
@@ -371,7 +347,7 @@ private struct SetupView: View {
                     )
                     .foregroundStyle(setupIssues.isEmpty ? DootStyle.accent : DootStyle.warning)
                 }
-                Text("This checks local fields only. It does not verify keys, models, service access, or audio permission.")
+                Text("This checks local fields only. It does not verify the key, service access, or audio permission.")
                     .font(.caption).foregroundStyle(.secondary)
             } header: {
                 Text("Check configuration")
@@ -392,41 +368,16 @@ private struct SetupView: View {
         }
     }
 
-    private var segmentSeconds: Binding<Int> {
-        Binding(get: { min(60, max(1, Int(model.preferences.maxSegmentMs / 1_000))) }, set: { seconds in
-            model.updatePreferences { $0.maxSegmentMs = UInt32(min(60, max(1, seconds))) * 1_000 }
-        })
-    }
-
     private var setupIssues: [String] {
         var issues: [String] = []
-        if !model.keysLoaded { issues.append("Load saved keys.") }
-        if model.deepgramKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            issues.append("Enter a Deepgram key.")
+        if !model.keysLoaded { issues.append("Load the saved key.") }
+        if model.geminiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            issues.append("Enter a Gemini API key.")
         }
         if model.preferences.sourceLanguage.isEmpty { issues.append("Choose a source language.") }
-        if model.preferences.asrModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            issues.append("Enter an ASR model.")
+        if model.preferences.translateEnabled && model.preferences.targetLanguage.isEmpty {
+            issues.append("Choose a target language.")
         }
-        if model.preferences.translateEnabled {
-            if model.llmKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                issues.append("Enter an LLM key.")
-            }
-            if model.preferences.targetLanguage.isEmpty { issues.append("Choose a target language.") }
-            let url = URL(string: model.preferences.llmBaseURL.trimmingCharacters(in: .whitespacesAndNewlines))
-            let local = ["localhost", "127.0.0.1", "[::1]", "::1"].contains(url?.host ?? "")
-            if url?.host == nil || !(url?.scheme == "https" || (url?.scheme == "http" && local))
-                || url?.user != nil || url?.password != nil || url?.query != nil || url?.fragment != nil {
-                issues.append("Enter an HTTPS LLM URL, or HTTP on localhost, without credentials, query, or fragment.")
-            }
-            if model.preferences.tentativeModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                issues.append("Enter a tentative model.")
-            }
-            if model.preferences.finalModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                issues.append("Enter a final model.")
-            }
-        }
-        if model.preferences.glossary.utf8.count > 16_384 { issues.append("Keep the glossary within 16 KB.") }
         return issues
     }
 

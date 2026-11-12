@@ -56,6 +56,14 @@ impl<T> DropOldest<T> {
         self.notify.notify_one();
     }
 
+    /// Resolves once the queue is closed. Only the single consumer may wait
+    /// here, and not while it waits in `recv`.
+    pub async fn closed(&self) {
+        while !self.is_closed() {
+            self.notify.notified().await;
+        }
+    }
+
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }

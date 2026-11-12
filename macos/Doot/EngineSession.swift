@@ -30,7 +30,6 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
     var sourceFinal = false
     var translationFinal = false
     var revision: UInt32 = 0
-    var committed = ""
   }
 
   private let lock = NSLock()
@@ -38,9 +37,8 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
   private var connected = false
   private var segments: [UInt64: Segment] = [:]
   private var evictedThrough: UInt64 = 0
-  // Evicted segments that never reached their final events keep completion honest.
+  // Evicted segments that never reached a source final keep completion honest.
   private var evictedWithoutSourceFinal = 0
-  private var evictedWithoutTranslationFinal = 0
   private var sawSourceFinal = false
   private var lastEvent = Date()
   private var problems: [String] = []
@@ -95,6 +93,7 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
       description = "SourceFinal #\(segment)  \(text)"
     case .translation(let segment, let head, let tail, let status, let revision):
       update(segment) { state in
+        state.opened = true
         if state.translationFinal { addProblem("Translation after final for #\(segment)") }
         if revision != state.revision + 1 {
           addProblem("Translation revision out of order for #\(segment)")
@@ -104,15 +103,12 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
           if !state.sourceFinal { addProblem("Translation before source final for #\(segment)") }
           if !tail.isEmpty || head.isEmpty { addProblem("Invalid final translation for #\(segment)") }
           state.translationFinal = true
-        } else {
-          if !head.hasPrefix(state.committed) { addProblem("Committed text changed for #\(segment)") }
-          state.committed = head
         }
       }
       description =
         "Translation #\(segment) r\(revision) \(status)  \(head)\(tail.isEmpty ? "" : " ⟨\(tail)⟩")"
     case .status(let message):
-      connected = connected || message == "ASR connected"
+      connected = connected || message == connectedStatus()
       description = "Status  \(message)"
     case .error(let message):
       errors += 1
@@ -133,7 +129,6 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
       let gone = segments.removeValue(forKey: oldest)
       evictedThrough = max(evictedThrough, oldest)
       if gone?.opened == true && gone?.sourceFinal == false { evictedWithoutSourceFinal += 1 }
-      if gone?.sourceFinal != gone?.translationFinal { evictedWithoutTranslationFinal += 1 }
     }
   }
 
@@ -206,18 +201,22 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
     return connected
   }
 
-  /// Waits for all opened segments and a quiet interval, including final translations.
-  /// Segments evicted before their finals count as incomplete.
-  func isComplete(translating: Bool, quiet: TimeInterval = 3) -> Bool {
+  /// True when every opened segment has its source final and no event came for `quiet` seconds.
+  /// A segment may end with a source final and no translation, so the quiet interval stands in
+  /// for a translation final.
+  func isComplete(quiet: TimeInterval = 3) -> Bool {
     lock.lock()
     defer { lock.unlock() }
-    guard sawSourceFinal, evictedWithoutSourceFinal == 0,
-      !translating || evictedWithoutTranslationFinal == 0
-    else { return false }
-    let pending = segments.values.contains {
-      ($0.opened && !$0.sourceFinal) || (translating && $0.sourceFinal != $0.translationFinal)
-    }
+    guard sawSourceFinal, evictedWithoutSourceFinal == 0 else { return false }
+    let pending = segments.values.contains { $0.opened && !$0.sourceFinal }
     return !pending && Date().timeIntervalSince(lastEvent) >= quiet
+  }
+
+  /// Seconds since the last event, or since the journal was created.
+  var secondsSinceLastEvent: TimeInterval {
+    lock.lock()
+    defer { lock.unlock() }
+    return Date().timeIntervalSince(lastEvent)
   }
 
   func verify() throws {
@@ -255,7 +254,7 @@ enum WAVSession {
       throw SessionError.failed("Cannot allocate the WAV read buffer.")
     }
     try journal.checkCancellation()
-    progress("Starting voice detector and connecting…")
+    progress("Connecting to Gemini Live…")
     let engine = try Engine(settings: settings, listener: journal)
     defer { engine.stop() }
     let connectionDeadline = Date().addingTimeInterval(15)
@@ -263,7 +262,7 @@ enum WAVSession {
       try journal.checkCancellation()
       guard Date() < connectionDeadline else {
         throw SessionError.failed(
-          "ASR did not connect within 15 seconds. Check the key, network, and event log.")
+          "Gemini Live did not connect within 15 seconds. Check the key, network, and event log.")
       }
       Thread.sleep(forTimeInterval: 0.05)
     }
@@ -294,16 +293,21 @@ enum WAVSession {
       }
       try push(mono)
     }
-    // Silence closes the VAD gate so the ASR can finalize the last utterance.
-    for _ in 0..<40 { try push([Float](repeating: 0, count: chunkSize)) }
+    // Trailing silence lets the service end the last utterance.
+    for _ in 0..<60 { try push([Float](repeating: 0, count: chunkSize)) }
     progress("Waiting for final events…")
+    // Captions trail the audio. After 3 quiet seconds, the stop finishes a caption that is still open.
     let deadline = Date().addingTimeInterval(45)
-    while !journal.isComplete(translating: settings.dstLang != nil) {
+    while journal.secondsSinceLastEvent < 3 {
       try journal.checkCancellation()
       guard Date() < deadline else {
         throw SessionError.failed("Timed out waiting for final events. See the event log.")
       }
       Thread.sleep(forTimeInterval: 0.05)
+    }
+    engine.stop()
+    guard journal.isComplete(quiet: 0) else {
+      throw SessionError.failed("A caption did not finish. See the event log.")
     }
     try journal.verify()
   }
