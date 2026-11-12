@@ -58,6 +58,8 @@ struct CaptionStore {
     }
     var index = lines.firstIndex { $0.id == segment }
     if index == nil {
+      // An empty source final has nothing to show. A translation final may still follow it.
+      if case .sourceFinal(_, "") = event { return false }
       // Evicted or expired segments must never reappear after a late callback.
       if let newestSegment, segment <= newestSegment { return false }
       newestSegment = segment
@@ -72,7 +74,7 @@ struct CaptionStore {
       lines[index].sourceText = text
     case .sourceFinal(_, let text):
       guard !lines[index].sourceFinal, !lines[index].translationFinal else { return false }
-      lines[index].sourceText = text
+      if !text.isEmpty { lines[index].sourceText = text }
       lines[index].sourceFinal = true
     case .translation(_, let committed, let tentative, let status, let revision):
       guard !lines[index].translationFinal,

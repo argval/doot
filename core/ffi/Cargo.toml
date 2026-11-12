@@ -14,5 +14,3 @@ thiserror = "2.0.21"
 # Only `Handle::try_current`, to keep `stop` off the engine's own threads.
 tokio = { version = "1.54.0", features = ["rt"] }
 uniffi = { version = "=0.32.2", default-features = false }
-# Reuse the URL parser already in the HTTP stack at this trust boundary.
-url = "2.5.8"

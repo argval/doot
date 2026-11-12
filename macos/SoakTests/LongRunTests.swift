@@ -5,28 +5,19 @@ import XCTest
 
 @testable import Doot
 
-/// Opt-in 30-minute test of the real capture worker, bridge, ASR, and configured translation.
+/// Opt-in 30-minute test of the real capture worker, bridge, and Gemini Live translation.
 final class LongRunTests: XCTestCase {
   func testThirtyMinutesOfSystemAudio() throws {
     executionTimeAllowance = 2_100
     let environment = try Self.developmentEnvironment()
-    let key = environment["DEEPGRAM_API_KEY"] ?? ""
+    let key = environment["GEMINI_API_KEY"] ?? ""
     let options = CaptionPreferences.load()
-    let llmKey = environment["LLM_API_KEY"].flatMap { $0.isEmpty ? nil : $0 }
-      ?? environment["OPENAI_API_KEY"] ?? ""
-    guard !key.isEmpty, !llmKey.isEmpty else {
-      XCTFail("Set DEEPGRAM_API_KEY and LLM_API_KEY or OPENAI_API_KEY in the repo-root .env.")
+    guard !key.isEmpty else {
+      XCTFail("Set GEMINI_API_KEY in the repo-root .env.")
       return
     }
     let settings = EngineSettings(
-      srcLang: "en", dstLang: options.targetLanguage,
-      asrApiKey: key, asrModel: environment["ASR_MODEL"] ?? options.asrModel,
-      llmApiKey: llmKey, llmBaseUrl: environment["LLM_BASE_URL"] ?? options.llmBaseURL,
-      llmTentativeModel: environment["LLM_TENTATIVE_MODEL"] ?? "gpt-6-luna",
-      llmFinalModel: environment["LLM_FINAL_MODEL"] ?? "gpt-6-luna",
-      llmReasoningEffort: environment["LLM_REASONING_EFFORT"] ?? "low",
-      translatePartials: options.translatePartials, glossary: options.glossary,
-      maxSegmentMs: options.maxSegmentMs)
+      srcLang: "en", dstLang: options.targetLanguage, apiKey: key, historyDir: nil)
     let clip = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "en", withExtension: "wav"))
     let monitor = SoakMonitor()
     let journal = EventJournal(receiveEvent: { monitor.accept($0) }) { _ in }

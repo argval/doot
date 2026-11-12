@@ -5,16 +5,14 @@
 pub mod audio;
 pub mod captions;
 pub mod config;
-pub mod deepgram;
 pub mod engine;
 pub mod event;
-pub mod gate;
-pub mod openai;
+pub mod gemini;
+pub mod history;
+pub mod provider;
 pub mod queue;
-pub mod stabilizer;
-pub mod traits;
-pub mod util;
+pub mod text;
 
 pub use config::{EngineConfig, Secret};
-pub use engine::{Engine, EngineError};
+pub use engine::{CONNECTED, Engine, EngineError};
 pub use event::{CaptionEvent, CaptionListener, TranslationStatus};

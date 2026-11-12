@@ -16,7 +16,6 @@ need() { command -v "$1" >/dev/null 2>&1 || { echo "error: '$1' not found. $2" >
 need cargo "Install Rust: https://rustup.rs"
 need rustup "Install Rust: https://rustup.rs"
 need xcodebuild "Install Xcode and run: xcode-select --switch /Applications/Xcode.app"
-need nm "Install the Xcode command line tools: xcode-select --install"
 rustup target list --installed | grep -qx "$TARGET" ||
   { echo "error: Rust target $TARGET missing. Run: rustup target add $TARGET" >&2; exit 1; }
 [ -f "$ROOT/core/ffi/Cargo.toml" ] ||
@@ -26,12 +25,6 @@ cd "$ROOT/core"
 cargo build --locked --release -p doot-ffi --target "$TARGET"
 LIB="$ROOT/core/target/$TARGET/release/libdoot_ffi.a"
 [ -f "$LIB" ] || { echo "error: $LIB was not produced (check crate-type includes staticlib)" >&2; exit 1; }
-
-# ort links statically; fail early if ONNX Runtime is missing from the archive.
-SYMS="$(mktemp)"
-nm -gU "$LIB" > "$SYMS" 2>/dev/null || true  # nm warns (exit 1) on non-object members
-grep -Eq '[[:space:]]T[[:space:]]+_OrtGetApiBase$' "$SYMS" || { rm -f "$SYMS"; echo "error: _OrtGetApiBase not defined in $LIB (ONNX Runtime not statically linked)" >&2; exit 1; }
-rm -f "$SYMS"
 
 # Generate Swift bindings + C header + modulemap (UniFFI library mode).
 GEN="$ROOT/core/target/uniffi-swift"

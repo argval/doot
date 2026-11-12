@@ -1,29 +1,63 @@
 //! doot-ffi: the UniFFI boundary between the Swift app and doot-core.
-//! Swift gets `Engine`, `EngineSettings`, the `CaptionListener` protocol and the
-//! core event types. Everything that crosses in is checked here first.
+//! Swift gets `Engine`, `EngineSettings`, the `CaptionListener` protocol, the
+//! core event types, and the History functions. Everything that crosses in is
+//! checked here first.
 
+use doot_core::history::{self, ExportFormat, HistorySegment, HistorySession, HistorySummary};
 use doot_core::{CaptionEvent, EngineConfig, Secret, TranslationStatus};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 uniffi::setup_scaffolding!();
 
-// ---------- core event types, re-exported as-is ----------
+// ---------- core types, re-exported as-is ----------
 
 #[uniffi::remote(Enum)]
 pub enum TranslationStatus {
     Tentative,
-    Committed,
     Final,
 }
 
 #[uniffi::remote(Enum)]
 pub enum CaptionEvent {
     SourcePartial { segment: u64, text: String },
+    /// The text can be empty when the service returned a translation without a transcript.
     SourceFinal { segment: u64, text: String },
     Translation { segment: u64, committed: String, tentative: String, status: TranslationStatus, revision: u32 },
     Status { message: String },
     Error { message: String },
+}
+
+#[uniffi::remote(Enum)]
+pub enum ExportFormat {
+    Txt,
+    Srt,
+    Json,
+}
+
+#[uniffi::remote(Record)]
+pub struct HistorySegment {
+    pub source: String,
+    pub text: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+#[uniffi::remote(Record)]
+pub struct HistorySummary {
+    pub id: String,
+    pub title: String,
+    pub src_lang: String,
+    pub dst_lang: Option<String>,
+    pub started_at_ms: u64,
+    pub segment_count: u32,
+    pub preview: String,
+}
+
+#[uniffi::remote(Record)]
+pub struct HistorySession {
+    pub summary: HistorySummary,
+    pub segments: Vec<HistorySegment>,
 }
 
 /// Implemented in Swift. Called on an engine thread, in event order: hop to
@@ -42,24 +76,23 @@ impl doot_core::CaptionListener for Forward {
     }
 }
 
+/// The `Status` message that reports an open speech-service session.
+#[uniffi::export]
+pub fn connected_status() -> String {
+    doot_core::CONNECTED.into()
+}
+
 // ---------- settings ----------
 
-/// What the app can set. Every other tunable keeps its `EngineConfig` default.
-/// No `Debug`: this record holds API keys.
+/// What the app can set. No `Debug`: this record holds the API key.
 #[derive(Clone, uniffi::Record)]
 pub struct EngineSettings {
     pub src_lang: String,
+    /// `None` = transcription only.
     pub dst_lang: Option<String>,
-    pub asr_api_key: String,
-    pub asr_model: String,
-    pub llm_api_key: String,
-    pub llm_base_url: String,
-    pub llm_tentative_model: String,
-    pub llm_final_model: String,
-    pub llm_reasoning_effort: Option<String>,
-    pub translate_partials: bool,
-    pub glossary: String,
-    pub max_segment_ms: u32,
+    pub api_key: String,
+    /// Folder for saved sessions. `None` = do not save this session.
+    pub history_dir: Option<String>,
 }
 
 /// Messages name the bad field, never its value, so keys cannot leak into logs.
@@ -83,77 +116,30 @@ fn check_lang(field: &str, value: &str) -> Result<(), EngineError> {
     if ok { Ok(()) } else { Err(invalid(format!("{field} must be a language code like \"en\" or \"auto\""))) }
 }
 
-/// Keys and model names go into HTTP headers and URLs: visible ASCII only.
-fn check_token(field: &str, value: &str) -> Result<(), EngineError> {
-    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(invalid(format!("{field} must be non-empty with no spaces or control characters")));
-    }
-    Ok(())
-}
-
-/// HTTPS anywhere; plain HTTP only to this machine (local LLM servers), so a
-/// key is never sent unencrypted over the network.
-fn check_base_url(value: &str) -> Result<(), EngineError> {
-    let ok = url::Url::parse(value).is_ok_and(|url| {
-        url.host_str().is_some() && url.username().is_empty() && url.password().is_none()
-            && url.query().is_none() && url.fragment().is_none()
-            && (url.scheme() == "https" || (url.scheme() == "http"
-                && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))))
-    });
-    if ok && value.bytes().all(|b| b.is_ascii_graphic()) {
-        Ok(())
-    } else {
-        Err(invalid("llm_base_url must be an https:// URL without credentials, query, or fragment (http:// only for localhost)".into()))
-    }
-}
-
-/// Empty text fields in the app mean "not set".
-fn optional(value: Option<String>) -> Option<String> {
-    value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+/// History lives in a folder the app names with an absolute path.
+fn check_dir(dir: &str) -> Option<&Path> {
+    Some(Path::new(dir)).filter(|path| path.is_absolute() && !dir.contains('\0'))
 }
 
 impl EngineSettings {
     fn into_config(self) -> Result<EngineConfig, EngineError> {
         let src_lang = self.src_lang.trim().to_owned();
-        let dst_lang = optional(self.dst_lang);
-        let effort = optional(self.llm_reasoning_effort);
+        let dst_lang = self.dst_lang.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
         check_lang("src_lang", &src_lang)?;
         if let Some(dst) = &dst_lang {
             check_lang("dst_lang", dst)?;
         }
-        if self.glossary.len() > 16_384 {
-            return Err(invalid("glossary must be at most 16384 UTF-8 bytes".into()));
+        // The key goes into a URL: visible ASCII only.
+        if self.api_key.is_empty() || !self.api_key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(invalid("api_key must be non-empty with no spaces or control characters".into()));
         }
-        if !(1_000..=60_000).contains(&self.max_segment_ms) {
-            return Err(invalid("max_segment_ms must be between 1000 and 60000 milliseconds".into()));
-        }
-        check_token("asr_api_key", &self.asr_api_key)?;
-        check_token("asr_model", &self.asr_model)?;
-        if dst_lang.is_some() {
-            check_token("llm_api_key", &self.llm_api_key)?;
-            check_base_url(&self.llm_base_url)?;
-            check_token("llm_tentative_model", &self.llm_tentative_model)?;
-            check_token("llm_final_model", &self.llm_final_model)?;
-            if let Some(e) = &effort {
-                check_token("llm_reasoning_effort", e)?;
-            }
-        }
-
-        let mut cfg = EngineConfig::new(
-            src_lang,
-            dst_lang,
-            Secret::new(self.asr_api_key),
-            Secret::new(self.llm_api_key),
-            self.llm_tentative_model,
-            self.llm_final_model,
-        );
-        cfg.asr_model = self.asr_model;
-        cfg.llm_base_url = self.llm_base_url;
-        cfg.llm_reasoning_effort = effort;
-        cfg.translate_partials = self.translate_partials;
-        cfg.glossary = self.glossary;
-        cfg.max_segment = Duration::from_millis(u64::from(self.max_segment_ms));
-        Ok(cfg)
+        let history_dir = match &self.history_dir {
+            Some(dir) => Some(check_dir(dir).map(PathBuf::from).ok_or_else(|| invalid("history_dir must be an absolute path".into()))?),
+            None => None,
+        };
+        let mut config = EngineConfig::new(src_lang, dst_lang, Secret::new(self.api_key));
+        config.history_dir = history_dir;
+        Ok(config)
     }
 }
 
@@ -173,8 +159,7 @@ impl Engine {
     #[uniffi::constructor]
     pub fn new(settings: EngineSettings, listener: Arc<dyn CaptionListener>) -> Result<Arc<Self>, EngineError> {
         let config = settings.into_config()?;
-        let inner = doot_core::Engine::new(config, Arc::new(Forward(listener)))
-            .map_err(|e| EngineError::Start { message: e.to_string() })?;
+        let inner = doot_core::Engine::new(config, Arc::new(Forward(listener))).map_err(|e| EngineError::Start { message: e.to_string() })?;
         Ok(Arc::new(Self { inner: Arc::new(inner) }))
     }
 
@@ -191,9 +176,9 @@ impl Engine {
         Ok(())
     }
 
-    /// Stops the pipeline (blocks up to 2 s). Safe to call twice. Called from
-    /// inside `on_event` it cannot block the engine's own thread, so it stops
-    /// on a helper thread and returns at once.
+    /// Stops the pipeline (blocks up to 2 s). The open caption is finished and
+    /// saved first. Safe to call twice. Called from inside `on_event` it cannot
+    /// block the engine's own thread, so it stops on a helper thread and returns at once.
     pub fn stop(&self) {
         stop_off_runtime(&self.inner);
     }
@@ -216,89 +201,111 @@ fn stop_off_runtime(engine: &Arc<doot_core::Engine>) {
     }
 }
 
+// ---------- History ----------
+// These read and write files. Call them off the main thread.
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum HistoryError {
+    #[error("The session was not found.")]
+    NotFound,
+    #[error("{message}")]
+    Invalid { message: String },
+    #[error("History storage failed: {message}")]
+    Storage { message: String },
+}
+
+impl From<history::HistoryError> for HistoryError {
+    fn from(error: history::HistoryError) -> Self {
+        match error {
+            history::HistoryError::NotFound => Self::NotFound,
+            history::HistoryError::Invalid(message) => Self::Invalid { message },
+            history::HistoryError::Io(e) => Self::Storage { message: e.to_string() },
+        }
+    }
+}
+
+fn history_dir(dir: &str) -> Result<&Path, HistoryError> {
+    check_dir(dir).ok_or_else(|| HistoryError::Invalid { message: "The History folder must be an absolute path.".into() })
+}
+
+/// Saved sessions, newest first. A non-empty `query` filters by title, language code, and caption text.
+#[uniffi::export]
+pub fn history_list(dir: String, query: String) -> Result<Vec<HistorySummary>, HistoryError> {
+    Ok(history::list(history_dir(&dir)?, &query)?)
+}
+
+#[uniffi::export]
+pub fn history_load(dir: String, id: String) -> Result<HistorySession, HistoryError> {
+    Ok(history::load(history_dir(&dir)?, &id)?)
+}
+
+/// Sets the session name (at most 120 characters). An empty name clears it.
+#[uniffi::export]
+pub fn history_rename(dir: String, id: String, title: String) -> Result<(), HistoryError> {
+    Ok(history::rename(history_dir(&dir)?, &id, &title)?)
+}
+
+#[uniffi::export]
+pub fn history_delete(dir: String, id: String) -> Result<(), HistoryError> {
+    Ok(history::delete(history_dir(&dir)?, &id)?)
+}
+
+/// The session as text in the given format, for the app to save.
+#[uniffi::export]
+pub fn history_export(dir: String, id: String, format: ExportFormat) -> Result<String, HistoryError> {
+    Ok(history::export(&history::load(history_dir(&dir)?, &id)?, format))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Mutex;
 
     fn settings() -> EngineSettings {
-        EngineSettings {
-            src_lang: "en".into(),
-            dst_lang: Some("de".into()),
-            asr_api_key: "dg-secret-key".into(),
-            asr_model: "nova-3".into(),
-            llm_api_key: "sk-secret-key".into(),
-            llm_base_url: "https://api.openai.com/v1".into(),
-            llm_tentative_model: "gpt-4.1-nano".into(),
-            llm_final_model: "gpt-4.1-mini".into(),
-            llm_reasoning_effort: Some(" ".into()),
-            translate_partials: false,
-            glossary: String::new(),
-            max_segment_ms: 8_000,
-        }
-    }
-
-    fn err(s: EngineSettings) -> String {
-        match s.into_config() {
-            Err(e) => e.to_string(),
-            Ok(_) => panic!("expected invalid settings"),
-        }
+        EngineSettings { src_lang: " es ".into(), dst_lang: Some("en".into()), api_key: "gemini-secret-key".into(), history_dir: Some("/tmp/doot-history".into()) }
     }
 
     #[test]
-    fn valid_settings_map_and_keep_core_defaults() {
-        let cfg = settings().into_config().unwrap();
-        let defaults = EngineConfig::new("en", None, Secret::new(""), Secret::new(""), "", "");
-        assert_eq!(cfg.dst_lang.as_deref(), Some("de"));
-        assert_eq!(cfg.llm_reasoning_effort, None, "blank effort means not set");
-        assert!(!cfg.translate_partials);
-        assert_eq!(cfg.asr_api_key.expose(), "dg-secret-key");
-        assert_eq!(cfg.max_segment, defaults.max_segment);
-        assert_eq!(cfg.vad_hangover_ms, defaults.vad_hangover_ms);
-        assert_eq!(cfg.max_llm_calls_per_min, defaults.max_llm_calls_per_min);
+    fn valid_settings_map_to_the_core_config() {
+        let config = settings().into_config().unwrap();
+        assert_eq!((config.src_lang.as_str(), config.dst_lang.as_deref()), ("es", Some("en")));
+        assert_eq!(config.api_key.expose(), "gemini-secret-key");
+        assert_eq!(config.history_dir.as_deref(), Some(Path::new("/tmp/doot-history")));
+        assert_eq!(config.model, None, "the provider default model is kept");
+
+        let plain = EngineSettings { dst_lang: Some("  ".into()), history_dir: None, ..settings() }.into_config().unwrap();
+        assert_eq!((plain.dst_lang, plain.history_dir), (None, None), "a blank target means transcription only");
     }
 
     #[test]
-    fn bad_settings_are_rejected_without_leaking_keys() {
-        let cases: [fn(&mut EngineSettings); 6] = [
-            |s| s.asr_api_key = "sk-secret key".into(),
-            |s| s.llm_api_key = "sk-secret-key\n".into(),
+    fn bad_settings_are_rejected_without_leaking_the_key() {
+        let cases: [fn(&mut EngineSettings); 5] = [
+            |s| s.api_key = "gemini-secret key".into(),
+            |s| s.api_key = "gemini-secret-key\n".into(),
             |s| s.src_lang = "".into(),
-            |s| s.llm_final_model = "".into(),
-            |s| s.llm_base_url = "http://evil.example.com/v1".into(),
-            |s| s.llm_base_url = "ftp://x".into(),
+            |s| s.dst_lang = Some("en/../x".into()),
+            |s| s.history_dir = Some("relative/gemini-secret-key".into()),
         ];
         for edit in cases {
             let mut s = settings();
             edit(&mut s);
-            let msg = err(s);
-            assert!(msg.starts_with("invalid setting"), "{msg}");
-            assert!(!msg.contains("secret"), "message leaks a key: {msg}");
+            let message = match s.into_config() {
+                Err(e) => e.to_string(),
+                Ok(_) => panic!("expected invalid settings"),
+            };
+            assert!(message.starts_with("invalid setting"), "{message}");
+            assert!(!message.contains("secret"), "message leaks a value: {message}");
         }
     }
 
     #[test]
-    fn local_http_base_url_is_allowed() {
-        for url in ["http://localhost:11434/v1", "http://127.0.0.1/v1", "http://[::1]:8000/v1", "https://openrouter.ai/api/v1"] {
-            assert!(check_base_url(url).is_ok(), "{url}");
-        }
-        assert!(check_base_url("http://localhost.evil.com/v1").is_err());
-        assert!(check_base_url("https://").is_err());
-        assert!(check_base_url("http://localhost:8000@evil.example/v1").is_err());
-        assert!(check_base_url("https://user:secret@example.com/v1").is_err());
-        assert!(check_base_url("https://example.com/v1?token=secret").is_err());
-    }
-
-    #[test]
-    fn transcription_only_needs_no_translation_settings() {
-        let mut s = settings();
-        s.dst_lang = None;
-        s.llm_api_key.clear();
-        s.llm_base_url.clear();
-        s.llm_tentative_model.clear();
-        s.llm_final_model.clear();
-        let cfg = s.into_config().expect("transcription only accepts empty LLM fields");
-        assert!(cfg.dst_lang.is_none());
+    fn history_calls_check_the_folder_and_the_id() {
+        assert!(matches!(history_list("relative".into(), String::new()), Err(HistoryError::Invalid { .. })));
+        let dir = std::env::temp_dir().join(format!("doot-ffi-history-{}", std::process::id())).to_string_lossy().into_owned();
+        assert_eq!(history_list(dir.clone(), String::new()).unwrap(), Vec::new(), "a missing folder is an empty History");
+        assert!(matches!(history_load(dir.clone(), "../x".into()), Err(HistoryError::Invalid { .. })));
+        assert!(matches!(history_export(dir.clone(), "1".into(), ExportFormat::Srt), Err(HistoryError::NotFound)));
+        assert!(matches!(history_delete(dir, "1".into()), Err(HistoryError::NotFound)));
     }
 
     struct Recorder(Mutex<Vec<CaptionEvent>>);
@@ -313,13 +320,7 @@ mod tests {
     fn forward_passes_events_through_unchanged() {
         let rec = Arc::new(Recorder(Mutex::new(Vec::new())));
         let fwd = Forward(rec.clone());
-        let event = CaptionEvent::Translation {
-            segment: 7,
-            committed: "Hallo".into(),
-            tentative: "Welt".into(),
-            status: TranslationStatus::Tentative,
-            revision: 3,
-        };
+        let event = CaptionEvent::Translation { segment: 7, committed: String::new(), tentative: "Hallo Welt".into(), status: TranslationStatus::Tentative, revision: 3 };
         doot_core::CaptionListener::on_event(&fwd, event.clone());
         assert_eq!(*rec.0.lock().unwrap(), vec![event]);
     }

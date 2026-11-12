@@ -21,8 +21,7 @@ final class AppModel: ObservableObject {
 
   @Published private(set) var preferences: CaptionPreferences
   @Published private(set) var snapshot = SessionSnapshot()
-  @Published var deepgramKey = ""
-  @Published var llmKey = ""
+  @Published var geminiKey = ""
   @Published var message: String?
   @Published private(set) var keyStatus = ""
   @Published private(set) var keysLoaded = false
@@ -31,6 +30,8 @@ final class AppModel: ObservableObject {
   @Published private(set) var quitting = false
   @Published private(set) var eventLog: [String] = []
   @Published private(set) var firstSourceDelayMilliseconds: Double?
+  /// Folder for saved sessions. Capture writes it and the History page reads it.
+  let historyDirectory: URL
   private let preview: Bool
   private var store = CaptionStore()
   private var journal: EventJournal?
@@ -48,6 +49,9 @@ final class AppModel: ObservableObject {
   init(preview: Bool = false, runner: @escaping SessionRunner = AppModel.liveRunner) {
     self.preview = preview
     self.runner = runner
+    historyDirectory = URL.applicationSupportDirectory
+      .appending(path: Bundle.main.bundleIdentifier ?? "dev.doot.phase2", directoryHint: .isDirectory)
+      .appending(path: "History", directoryHint: .isDirectory)
     preferences = preview ? CaptionPreferences() : CaptionPreferences.load()
   }
 
@@ -98,12 +102,9 @@ final class AppModel: ObservableObject {
   func loadKeys() {
     guard !preview, !languagesLocked else { return }
     do {
-      let speech = try Keychain.read("deepgram")
-      let translation = try Keychain.read("llm")
-      deepgramKey = speech
-      llmKey = translation
+      geminiKey = try Keychain.read("gemini")
       keysLoaded = true
-      keyStatus = "Provider keys loaded from Keychain."
+      keyStatus = "Gemini key loaded from Keychain."
     } catch {
       keysLoaded = false
       keyStatus = error.localizedDescription
@@ -114,11 +115,9 @@ final class AppModel: ObservableObject {
   func saveKeys() -> Bool {
     guard !preview, keysLoaded, !languagesLocked else { return false }
     do {
-      deepgramKey = deepgramKey.trimmingCharacters(in: .whitespacesAndNewlines)
-      llmKey = llmKey.trimmingCharacters(in: .whitespacesAndNewlines)
-      try Keychain.save(deepgramKey, account: "deepgram")
-      try Keychain.save(llmKey, account: "llm")
-      keyStatus = "Keys saved to Keychain."
+      geminiKey = geminiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+      try Keychain.save(geminiKey, account: "gemini")
+      keyStatus = "Key saved to Keychain."
       return true
     } catch {
       keyStatus = error.localizedDescription
@@ -129,14 +128,8 @@ final class AppModel: ObservableObject {
   func toggleCapture() {
     guard !preview, !quitting, snapshot.phase != .stopping else { return }
     if snapshot.phase.isActive { stop(); return }
-    guard keysLoaded, !deepgramKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-      message = "Save a Deepgram key in Setup before starting."
-      showSettings()
-      return
-    }
-    if preferences.translateEnabled && (llmKey.isEmpty || preferences.tentativeModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-      || preferences.finalModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
-      message = "Translation needs an LLM key and both model names in Setup."
+    guard keysLoaded, !geminiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+      message = "Save a Gemini API key in Setup before starting."
       showSettings()
       return
     }
@@ -157,12 +150,7 @@ final class AppModel: ObservableObject {
     let options = preferences
     let settings = EngineSettings(
       srcLang: options.sourceLanguage, dstLang: options.translateEnabled ? options.targetLanguage : nil,
-      asrApiKey: deepgramKey, asrModel: options.asrModel.trimmingCharacters(in: .whitespacesAndNewlines),
-      llmApiKey: llmKey, llmBaseUrl: options.llmBaseURL.trimmingCharacters(in: .whitespacesAndNewlines),
-      llmTentativeModel: options.tentativeModel.trimmingCharacters(in: .whitespacesAndNewlines),
-      llmFinalModel: options.finalModel.trimmingCharacters(in: .whitespacesAndNewlines),
-      llmReasoningEffort: options.reasoningEffort.isEmpty ? nil : options.reasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines),
-      translatePartials: options.translatePartials, glossary: options.glossary, maxSegmentMs: options.maxSegmentMs)
+      apiKey: geminiKey, historyDir: options.saveHistory && !preview ? historyDirectory.path : nil)
     // A blocked UI drops old display updates instead of queuing work without a bound.
     let events = AsyncStream<DootCore.CaptionEvent>.makeStream(bufferingPolicy: .bufferingNewest(128))
     let logs = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1_000))
@@ -247,8 +235,9 @@ final class AppModel: ObservableObject {
     case .error(let message): snapshot.failure = CaptionFailure(message: message)
     case .status(let text):
       if snapshot.phase != .stopping {
-        snapshot.notice = text == "ASR connected" ? nil : text
-        if text == "ASR connected" { snapshot.failure = nil }
+        let connected = text == connectedStatus()
+        snapshot.notice = connected ? nil : text
+        if connected { snapshot.failure = nil }
       }
     case .translation(_, let committed, _, let status, _) where accepted && status == .final:
       overlay?.announce(committed)

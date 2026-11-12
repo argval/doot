@@ -1,30 +1,19 @@
-//! Audio stage: any-rate mono f32 in, 16 kHz frames through the VAD gate out.
+//! Audio stage: any-rate mono f32 in, 16 kHz chunks for the provider out.
 
-use crate::gate::{GateOut, SAMPLE_RATE, VadGate};
+use crate::provider::Timed;
 use crate::queue::DropOldest;
-use crate::traits::Vad;
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Resampler};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
 use tokio::time::Instant;
+
+pub const SAMPLE_RATE: u32 = 16_000;
 
 /// One `push_audio` call.
 pub struct Chunk {
     pub samples: Vec<f32>,
     pub sample_rate: u32,
-}
-
-/// Gated 16 kHz audio with the time it left the gate, so stale audio can be skipped.
-pub type Gated = (Instant, Vec<f32>);
-
-/// What the VAD gate tells the segmenter, with wall-clock time for metrics.
-#[derive(Debug, Clone, Copy)]
-pub enum GateEvent {
-    Opened(Instant),
-    Pause,
-    Closed,
 }
 
 const RESAMPLE_CHUNK: usize = 1024;
@@ -94,49 +83,28 @@ impl To16k {
     }
 }
 
-/// Drains `ingest`, resamples, frames, runs the gate, and forwards speech audio
-/// to the ASR queue. Ends (and closes the ASR queue) when `ingest` closes.
-pub async fn run_audio<V: Vad>(
-    ingest: Arc<DropOldest<Chunk>>,
-    asr_audio: Arc<DropOldest<Gated>>,
-    gate_tx: mpsc::Sender<GateEvent>,
-    mut gate: VadGate<V>,
-) {
+/// Drains `ingest`, resamples, and forwards 16 kHz audio to the provider queue.
+/// Ends (and closes the provider queue) when `ingest` closes.
+/// ponytail: silence is forwarded too, and the provider bills it. Add a loudness
+/// gate here if idle capture time costs too much.
+pub async fn run_audio(ingest: Arc<DropOldest<Chunk>>, out: Arc<DropOldest<Timed>>) {
     let mut resampler = To16k::new();
-    let mut buf: Vec<f32> = Vec::new();
-    let frame_len = gate.frame_len();
     let (mut last_report, mut reported) = (Instant::now(), 0u64);
-
-    'outer: while let Some(chunk) = ingest.recv().await {
-        buf.extend(resampler.process(&chunk.samples, chunk.sample_rate));
-        while buf.len() >= frame_len {
-            let frame: Vec<f32> = buf.drain(..frame_len).collect();
-            for out in gate.push_frame(frame) {
-                let event = match out {
-                    GateOut::Audio(a) => {
-                        asr_audio.push((Instant::now(), a));
-                        continue;
-                    }
-                    GateOut::Opened => GateEvent::Opened(Instant::now()),
-                    GateOut::Pause => GateEvent::Pause,
-                    GateOut::Closed => GateEvent::Closed,
-                };
-                tracing::debug!(?event, "vad gate");
-                if gate_tx.send(event).await.is_err() {
-                    break 'outer;
-                }
-            }
+    while let Some(chunk) = ingest.recv().await {
+        let samples = resampler.process(&chunk.samples, chunk.sample_rate);
+        if !samples.is_empty() {
+            out.push((Instant::now(), samples));
         }
         if last_report.elapsed() >= Duration::from_secs(5) {
             last_report = Instant::now();
-            let dropped = ingest.dropped() + asr_audio.dropped();
+            let dropped = ingest.dropped() + out.dropped();
             if dropped != reported {
                 reported = dropped;
-                tracing::warn!(dropped_frames = dropped, "audio queues are dropping the oldest audio");
+                tracing::warn!(dropped_chunks = dropped, "audio queues are dropping the oldest audio");
             }
         }
     }
-    asr_audio.close();
+    out.close();
 }
 
 #[cfg(test)]

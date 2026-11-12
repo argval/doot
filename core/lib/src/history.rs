@@ -1,0 +1,300 @@
+//! Saved caption sessions. Each session is one JSON Lines file: a header line,
+//! then one line per finished caption. A rename appends a title line. The file
+//! is only appended to, so a crash loses at most the last line.
+//! ponytail: `list` reads every file. Move to SQLite when that gets slow
+//! (thousands of sessions).
+
+use crate::text::normalize;
+use serde::{Deserialize, Serialize};
+use std::fs::{self, OpenOptions};
+use std::io::{self, ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HistorySegment {
+    /// Source speech. Empty when the session only transcribes or none arrived.
+    pub source: String,
+    /// The caption shown: the translation, or the transcript when not translating.
+    pub text: String,
+    /// Audio time from the start of the session.
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HistorySummary {
+    pub id: String,
+    pub title: String,
+    pub src_lang: String,
+    /// `None` = the session only transcribed.
+    pub dst_lang: Option<String>,
+    /// Unix time in milliseconds.
+    pub started_at_ms: u64,
+    pub segment_count: u32,
+    /// Start of the first caption.
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HistorySession {
+    #[serde(flatten)]
+    pub summary: HistorySummary,
+    pub segments: Vec<HistorySegment>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    Txt,
+    Srt,
+    Json,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum HistoryError {
+    #[error("the session was not found")]
+    NotFound,
+    #[error("{0}")]
+    Invalid(String),
+    #[error("history storage failed: {0}")]
+    Io(#[from] io::Error),
+}
+
+/// One line of a session file.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Line {
+    Header { src_lang: String, dst_lang: Option<String>, started_at_ms: u64 },
+    Segment(HistorySegment),
+    Title(String),
+}
+
+/// Writes one session. The file appears with the first caption, so a session
+/// without captions leaves nothing behind.
+pub struct HistoryWriter {
+    dir: PathBuf,
+    header: Line,
+    started_at_ms: u64,
+    path: Option<PathBuf>,
+}
+
+impl HistoryWriter {
+    pub fn new(dir: PathBuf, src_lang: &str, dst_lang: Option<&str>) -> Self {
+        let started_at_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        let header = Line::Header { src_lang: src_lang.to_owned(), dst_lang: dst_lang.map(str::to_owned), started_at_ms };
+        Self { dir, header, started_at_ms, path: None }
+    }
+
+    pub fn append(&mut self, segment: &HistorySegment) -> io::Result<()> {
+        let path = match self.path.take() {
+            Some(path) => path,
+            None => self.create()?,
+        };
+        let path = self.path.insert(path);
+        append_line(path, &Line::Segment(segment.clone()))
+    }
+
+    /// Creates the session file with its header. The start time is the id;
+    /// `create_new` keeps two sessions apart.
+    fn create(&self) -> io::Result<PathBuf> {
+        fs::create_dir_all(&self.dir)?;
+        let mut id = self.started_at_ms;
+        let path = loop {
+            let path = self.dir.join(format!("{id}.jsonl"));
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(_) => break path,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => id += 1,
+                Err(e) => return Err(e),
+            }
+        };
+        append_line(&path, &self.header)?;
+        Ok(path)
+    }
+}
+
+/// Opens the file for each line, so a rename or delete never fights a held handle.
+fn append_line(path: &Path, line: &Line) -> io::Result<()> {
+    let mut text = serde_json::to_string(line)?;
+    text.push('\n');
+    OpenOptions::new().append(true).open(path)?.write_all(text.as_bytes())
+}
+
+/// The id becomes a file name. Digits only, so it cannot point outside `dir`.
+fn session_path(dir: &Path, id: &str) -> Result<PathBuf, HistoryError> {
+    if id.is_empty() || id.len() > 20 || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(HistoryError::Invalid("the session id is not valid".into()));
+    }
+    Ok(dir.join(format!("{id}.jsonl")))
+}
+
+fn read(path: &Path) -> Result<HistorySession, HistoryError> {
+    let raw = fs::read_to_string(path).map_err(|e| if e.kind() == ErrorKind::NotFound { HistoryError::NotFound } else { e.into() })?;
+    let id = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_owned();
+    let mut summary = None;
+    let (mut title, mut segments) = (String::new(), Vec::new());
+    // A crash can cut the last line. Lines that do not parse are skipped.
+    for line in raw.lines().filter_map(|l| serde_json::from_str(l).ok()) {
+        match line {
+            Line::Header { src_lang, dst_lang, started_at_ms } => {
+                summary = Some(HistorySummary { id: id.clone(), title: String::new(), src_lang, dst_lang, started_at_ms, segment_count: 0, preview: String::new() });
+            }
+            Line::Segment(segment) => segments.push(segment),
+            Line::Title(text) => title = text,
+        }
+    }
+    let mut summary = summary.ok_or_else(|| HistoryError::Invalid("the session file has no header".into()))?;
+    summary.title = title;
+    summary.segment_count = segments.len() as u32;
+    summary.preview = segments.iter().map(caption).find(|t| !t.is_empty()).map(|t| t.chars().take(120).collect()).unwrap_or_default();
+    Ok(HistorySession { summary, segments })
+}
+
+fn caption(segment: &HistorySegment) -> String {
+    normalize(if segment.text.trim().is_empty() { &segment.source } else { &segment.text })
+}
+
+/// Sessions newest first. A non-empty `query` keeps sessions whose title,
+/// languages, or caption text contain it (case ignored).
+pub fn list(dir: &Path, query: &str) -> Result<Vec<HistorySummary>, HistoryError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let needle = query.trim().to_lowercase();
+    let has = |text: &str| text.to_lowercase().contains(&needle);
+    let mut sessions = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_none_or(|e| e != "jsonl") {
+            continue;
+        }
+        let session = match read(&path) {
+            Ok(session) => session,
+            Err(e) => {
+                tracing::warn!("skipping history file {}: {e}", path.display());
+                continue;
+            }
+        };
+        let s = &session.summary;
+        if needle.is_empty()
+            || has(&s.title)
+            || has(&s.src_lang)
+            || s.dst_lang.as_deref().is_some_and(has)
+            || session.segments.iter().any(|seg| has(&seg.text) || has(&seg.source))
+        {
+            sessions.push(session.summary);
+        }
+    }
+    sessions.sort_by(|a, b| b.started_at_ms.cmp(&a.started_at_ms).then_with(|| b.id.cmp(&a.id)));
+    Ok(sessions)
+}
+
+pub fn load(dir: &Path, id: &str) -> Result<HistorySession, HistoryError> {
+    read(&session_path(dir, id)?)
+}
+
+pub fn rename(dir: &Path, id: &str, title: &str) -> Result<(), HistoryError> {
+    let title = title.trim();
+    if title.chars().count() > 120 {
+        return Err(HistoryError::Invalid("Enter a session name of 120 characters or fewer.".into()));
+    }
+    let path = session_path(dir, id)?;
+    append_line(&path, &Line::Title(title.to_owned())).map_err(|e| if e.kind() == ErrorKind::NotFound { HistoryError::NotFound } else { e.into() })
+}
+
+pub fn delete(dir: &Path, id: &str) -> Result<(), HistoryError> {
+    fs::remove_file(session_path(dir, id)?).map_err(|e| if e.kind() == ErrorKind::NotFound { HistoryError::NotFound } else { e.into() })
+}
+
+/// The session as plain text, SubRip subtitles, or JSON. Captions without text are left out.
+pub fn export(session: &HistorySession, format: ExportFormat) -> String {
+    let captions = || session.segments.iter().filter(|s| !s.text.trim().is_empty());
+    match format {
+        ExportFormat::Txt => captions().map(|s| format!("{}\n", normalize(&s.text))).collect::<Vec<_>>().join("\n"),
+        ExportFormat::Srt => captions()
+            .enumerate()
+            .map(|(i, s)| {
+                let end = if s.end_ms > s.start_ms { s.end_ms } else { s.start_ms + 1_000 };
+                format!("{}\n{} --> {}\n{}\n", i + 1, srt_time(s.start_ms), srt_time(end), normalize(&s.text))
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        // Plain strings and numbers: serialization cannot fail.
+        ExportFormat::Json => serde_json::to_string_pretty(session).map(|json| json + "\n").unwrap_or_default(),
+    }
+}
+
+fn srt_time(ms: u64) -> String {
+    format!("{:02}:{:02}:{:02},{:03}", ms / 3_600_000, ms % 3_600_000 / 60_000, ms % 60_000 / 1_000, ms % 1_000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("doot-history-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn segment(source: &str, text: &str, start_ms: u64, end_ms: u64) -> HistorySegment {
+        HistorySegment { source: source.into(), text: text.into(), start_ms, end_ms }
+    }
+
+    #[test]
+    fn a_session_is_written_listed_renamed_exported_and_deleted() {
+        let dir = temp_dir("roundtrip");
+        let mut writer = HistoryWriter::new(dir.clone(), "es", Some("en"));
+        assert!(list(&dir, "").unwrap().is_empty(), "no folder and no captions: nothing saved");
+        writer.append(&segment("Hola a todos", "Hello  everyone", 0, 1_500)).unwrap();
+        writer.append(&segment("sin traducción", "", 2_000, 2_500)).unwrap();
+        writer.append(&segment("", "Thanks for listening", 3_661_000, 3_661_000)).unwrap();
+
+        let sessions = list(&dir, "").unwrap();
+        assert_eq!(sessions.len(), 1);
+        let id = sessions[0].id.clone();
+        assert_eq!((sessions[0].segment_count, sessions[0].preview.as_str()), (3, "Hello everyone"));
+        assert_eq!(list(&dir, "LISTENING").unwrap().len(), 1, "caption text is searched without case");
+        assert_eq!(list(&dir, "todos").unwrap().len(), 1, "source text is searched");
+        assert!(list(&dir, "nothing like this").unwrap().is_empty());
+
+        rename(&dir, &id, "  Football  ").unwrap();
+        writer.append(&segment("", "after the rename", 4_000_000, 4_001_000)).unwrap();
+        let session = load(&dir, &id).unwrap();
+        assert_eq!((session.summary.title.as_str(), session.segments.len()), ("Football", 4));
+
+        assert_eq!(export(&session, ExportFormat::Txt), "Hello everyone\n\nThanks for listening\n\nafter the rename\n");
+        let srt = export(&session, ExportFormat::Srt);
+        assert!(srt.starts_with("1\n00:00:00,000 --> 00:00:01,500\nHello everyone\n\n2\n01:01:01,000 --> 01:01:02,000\nThanks for listening\n"), "{srt}");
+        assert!(export(&session, ExportFormat::Json).contains("\"title\": \"Football\""));
+
+        delete(&dir, &id).unwrap();
+        assert!(matches!(load(&dir, &id), Err(HistoryError::NotFound)));
+        assert!(matches!(delete(&dir, &id), Err(HistoryError::NotFound)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bad_ids_and_cut_lines_are_handled() {
+        let dir = temp_dir("bad");
+        for id in ["", "../secret", "12a", "1/2", "123456789012345678901"] {
+            assert!(matches!(load(&dir, id), Err(HistoryError::Invalid(_))), "{id}");
+            assert!(matches!(delete(&dir, id), Err(HistoryError::Invalid(_))), "{id}");
+        }
+        assert!(matches!(rename(&dir, "1", &"x".repeat(121)), Err(HistoryError::Invalid(_))));
+        assert!(matches!(rename(&dir, "1", "ok"), Err(HistoryError::NotFound)));
+
+        let mut writer = HistoryWriter::new(dir.clone(), "en", None);
+        writer.append(&segment("", "kept", 0, 1)).unwrap();
+        let path = writer.path.clone().unwrap();
+        fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{\"segment\":{\"source\":\"cut").unwrap();
+        fs::write(dir.join("notes.txt"), "not a session").unwrap();
+        fs::write(dir.join("5.jsonl"), "no header\n").unwrap();
+        let sessions = list(&dir, "").unwrap();
+        assert_eq!(sessions.len(), 1, "the broken file is skipped");
+        assert_eq!((sessions[0].segment_count, sessions[0].dst_lang.clone()), (1, None));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
