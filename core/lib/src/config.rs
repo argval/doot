@@ -33,10 +33,24 @@ pub struct EngineConfig {
     pub model: Option<String>,
     /// Folder for saved sessions. `None` = do not save.
     pub history_dir: Option<PathBuf>,
+    /// "What's playing?": a show, film, or match name that helps spell names. Empty = none.
+    pub context_hint: String,
 }
 
 impl EngineConfig {
+    /// A target equal to the source means transcription only, as in doot's router:
+    /// Transcribe Live, not Live Translate into the same language.
     pub fn new(src_lang: impl Into<String>, dst_lang: Option<String>, api_key: Secret) -> Self {
-        Self { src_lang: src_lang.into(), dst_lang, api_key, model: None, history_dir: None }
+        let src_lang = src_lang.into();
+        let dst_lang = dst_lang.filter(|dst| !dst.eq_ignore_ascii_case(&src_lang));
+        Self { src_lang, dst_lang, api_key, model: None, history_dir: None, context_hint: String::new() }
     }
+}
+
+/// Longest "What's playing?" hint kept (doot's limit).
+pub const HINT_MAX_CHARS: usize = 80;
+
+/// Collapses whitespace and keeps at most `HINT_MAX_CHARS` characters.
+pub fn normalize_hint(hint: &str) -> String {
+    crate::text::normalize(hint).chars().take(HINT_MAX_CHARS).collect()
 }

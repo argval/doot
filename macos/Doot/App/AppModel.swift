@@ -81,7 +81,7 @@ final class AppModel: ObservableObject {
     expiryTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
       Task { @MainActor in
         guard let self, !self.preview else { return }
-        self.store.expire(now: Date(), translating: self.preferences.translateEnabled, running: self.snapshot.phase.isActive)
+        self.store.expire(now: Date(), translating: self.preferences.translates, running: self.snapshot.phase.isActive)
         if self.snapshot.lines != self.store.lines { self.snapshot.lines = self.store.lines }
       }
     }
@@ -149,8 +149,9 @@ final class AppModel: ObservableObject {
     firstSourceDelayMilliseconds = nil
     let options = preferences
     let settings = EngineSettings(
-      srcLang: options.sourceLanguage, dstLang: options.translateEnabled ? options.targetLanguage : nil,
-      apiKey: geminiKey, historyDir: options.saveHistory && !preview ? historyDirectory.path : nil)
+      srcLang: options.sourceLanguage, dstLang: options.translates ? options.targetLanguage : nil,
+      apiKey: geminiKey, historyDir: options.saveHistory && !preview ? historyDirectory.path : nil,
+      contextHint: options.contextHint)
     // A blocked UI drops old display updates instead of queuing work without a bound.
     let events = AsyncStream<DootCore.CaptionEvent>.makeStream(bufferingPolicy: .bufferingNewest(128))
     let logs = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1_000))

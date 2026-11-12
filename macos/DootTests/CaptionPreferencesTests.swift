@@ -18,6 +18,27 @@ final class CaptionPreferencesTests: XCTestCase {
     XCTAssertEqual(value.fontSize, 32)
     XCTAssertEqual(value.idleOpacity, 0.5)
     XCTAssertTrue(value.saveHistory, "A key that the old build never wrote keeps its default.")
+    XCTAssertEqual(value.contextHint, "")
+  }
+
+  func testTranslatingIntoTheSpokenLanguageOnlyTranscribes() {
+    var value = CaptionPreferences()
+    value.translateEnabled = true
+    value.sourceLanguage = "en"
+    value.targetLanguage = "en"
+    XCTAssertFalse(value.translates)
+    value.sourceLanguage = "auto"
+    XCTAssertTrue(value.translates, "Auto detect may hear another language.")
+  }
+
+  func testContextHintKeepsSpacesWhileTypingButIsCapped() {
+    var value = CaptionPreferences()
+    value.contextHint = "El Clásico "
+    value.normalize()
+    XCTAssertEqual(value.contextHint, "El Clásico ", "A space typed between words must survive.")
+    value.contextHint = String(repeating: "x", count: 200)
+    value.normalize()
+    XCTAssertEqual(value.contextHint.count, CaptionPreferences.contextHintLimit)
   }
 
   func testEmptyObjectGivesDefaults() throws {
