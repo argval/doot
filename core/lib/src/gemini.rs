@@ -512,9 +512,13 @@ impl Turn {
     }
 
     /// Source transcript. `is_final` (Transcribe Live only) ends the utterance.
+    /// Transcribe Live sends each interim text as a snapshot of the whole turn,
+    /// and it can re-space earlier words ("are going" → "aregoing"), so it replaces
+    /// the caption. A word-level merge would append it and show the text twice.
     fn on_input(&mut self, text: &str, is_final: bool, out: &mut Vec<ProviderEvent>) {
         let relative = text_after_committed(text, &self.committed_source);
-        let merged = if is_final || relative.is_empty() { relative } else { merge_streaming(&self.source, &relative, true, false) };
+        let snapshot = is_final || self.target.is_none();
+        let merged = if snapshot || relative.is_empty() { relative } else { merge_streaming(&self.source, &relative, true, false) };
         if !merged.is_empty() && merged != self.source {
             if self.target.is_some() { self.stall.untranslated = true } else { self.on_caption() }
             self.source = merged;
@@ -673,6 +677,17 @@ mod tests {
         let end = turn.on_content(&json!({"inputTranscription": {"text": "Hello world."}}));
         assert_eq!(finals(&end), vec![("Hello world.", "")]);
         assert!(turn.on_content(&output("ignored")).is_empty());
+    }
+
+    /// Real capture, 2026-11-12: in a long turn the interim text is a snapshot of
+    /// the whole turn, and it re-spaces earlier words. It must replace the caption.
+    #[test]
+    fn transcribe_live_interim_snapshots_replace_the_caption() {
+        let mut turn = Turn::new("en", None);
+        let interim = |text: &str| json!({"interimInputTranscription": {"text": text}});
+        turn.on_content(&interim("Today we are going to"));
+        assert_eq!(turn.on_content(&interim("Today we aregoing to talk about")), vec![partial("Today we aregoing to talk about", "")]);
+        assert_eq!(turn.on_content(&interim("Today we are going to talk")), vec![partial("Today we are going to talk", "")], "a shorter snapshot still replaces");
     }
 
     #[test]
