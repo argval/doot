@@ -1,6 +1,6 @@
 //! doot-ffi: the UniFFI boundary between the Swift app and doot-core.
-//! Swift gets `Engine`, `EngineSettings`, the `CaptionListener` protocol, the
-//! core event types, and the History functions. Everything that crosses in is
+//! Swift gets `Engine`, `EngineSettings`, `HostedEngine`, `HostedSettings`, the
+//! `CaptionListener` protocol, the core event types, and the History functions. Everything that crosses in is
 //! checked here first.
 
 use doot_core::history::{self, ExportFormat, HistorySegment, HistorySession, HistorySummary};
@@ -32,6 +32,7 @@ pub enum CaptionEvent {
 pub enum ExportFormat {
     Txt,
     Srt,
+    Vtt,
     Json,
 }
 
@@ -60,8 +61,9 @@ pub struct HistorySession {
     pub segments: Vec<HistorySegment>,
 }
 
-/// Implemented in Swift. Called on an engine thread, in event order: hop to
-/// the main actor before touching UI state, and never call `Engine.stop` inline.
+/// Implemented in Swift. Called in event order. `Engine` calls it on an engine thread:
+/// hop to the main actor before touching UI state, and never call `Engine.stop` inline.
+/// `HostedEngine` calls it on the thread that made the call (see `HostedEngine`).
 #[uniffi::export(with_foreign)]
 pub trait CaptionListener: Send + Sync {
     fn on_event(&self, event: CaptionEvent);
@@ -102,6 +104,12 @@ pub struct EngineSettings {
     /// "What's playing?": a show, film, or match name. Helps Gemini spell names.
     #[uniffi(default)]
     pub context_hint: Option<String>,
+    /// Replaces the default Gemini model. `None`, empty, or blank = the default.
+    #[uniffi(default)]
+    pub model: Option<String>,
+    /// Stop sending audio after about 2 s of digital silence; resume when sound returns.
+    #[uniffi(default = false)]
+    pub silence_gate: bool,
 }
 
 /// Messages name the bad field, never its value, so keys cannot leak into logs.
@@ -127,35 +135,51 @@ fn check_lang(field: &str, value: &str) -> Result<(), EngineError> {
 
 /// Longest hint accepted before it is cut to the core's 80 characters (doot's limit).
 const MAX_HINT_CHARS: usize = 200;
+/// Longest model name accepted.
+const MAX_MODEL_CHARS: usize = 100;
 
 /// History lives in a folder the app names with an absolute path.
 fn check_dir(dir: &str) -> Option<&Path> {
     Some(Path::new(dir)).filter(|path| path.is_absolute() && !dir.contains('\0'))
 }
 
+/// Trims and checks the languages and the History folder. A blank target is `None`.
+fn check_common(src_lang: &str, dst_lang: Option<String>, history_dir: Option<&str>) -> Result<(String, Option<String>, Option<PathBuf>), EngineError> {
+    let src_lang = src_lang.trim().to_owned();
+    let dst_lang = dst_lang.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    check_lang("src_lang", &src_lang)?;
+    if let Some(dst) = &dst_lang {
+        check_lang("dst_lang", dst)?;
+    }
+    let history_dir = match history_dir {
+        Some(dir) => Some(check_dir(dir).map(PathBuf::from).ok_or_else(|| invalid("history_dir must be an absolute path".into()))?),
+        None => None,
+    };
+    Ok((src_lang, dst_lang, history_dir))
+}
+
 impl EngineSettings {
     fn into_config(self) -> Result<EngineConfig, EngineError> {
-        let src_lang = self.src_lang.trim().to_owned();
-        let dst_lang = self.dst_lang.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
-        check_lang("src_lang", &src_lang)?;
-        if let Some(dst) = &dst_lang {
-            check_lang("dst_lang", dst)?;
-        }
+        let (src_lang, dst_lang, history_dir) = check_common(&self.src_lang, self.dst_lang, self.history_dir.as_deref())?;
         // The key goes into a URL: visible ASCII only.
         if self.api_key.is_empty() || !self.api_key.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(invalid("api_key must be non-empty with no spaces or control characters".into()));
         }
-        let history_dir = match &self.history_dir {
-            Some(dir) => Some(check_dir(dir).map(PathBuf::from).ok_or_else(|| invalid("history_dir must be an absolute path".into()))?),
-            None => None,
-        };
         let hint = self.context_hint.unwrap_or_default();
         if hint.chars().count() > MAX_HINT_CHARS || hint.chars().any(|c| c.is_control() && !c.is_whitespace()) {
             return Err(invalid(format!("context_hint must be at most {MAX_HINT_CHARS} characters of text")));
         }
+        let model = self.model.map(|m| m.trim().to_owned()).filter(|m| !m.is_empty());
+        if let Some(m) = &model
+            && (m.chars().count() > MAX_MODEL_CHARS || m.chars().any(char::is_control))
+        {
+            return Err(invalid(format!("model must be at most {MAX_MODEL_CHARS} characters with no control characters")));
+        }
         let mut config = EngineConfig::new(src_lang, dst_lang, Secret::new(self.api_key));
         config.history_dir = history_dir;
         config.context_hint = doot_core::config::normalize_hint(&hint);
+        config.model = model;
+        config.silence_gate = self.silence_gate;
         Ok(config)
     }
 }
@@ -193,6 +217,24 @@ impl Engine {
         Ok(())
     }
 
+    /// Pauses or resumes sending audio. On pause the open caption gets its last words
+    /// and is saved, as on Stop. Audio pushed while paused is dropped. Never blocks;
+    /// safe to call repeatedly and after `stop`.
+    pub fn set_paused(&self, paused: bool) {
+        self.inner.set_paused(paused);
+    }
+
+    /// Seconds of audio sent to Gemini since start, across reconnects: what is billed.
+    pub fn sent_audio_seconds(&self) -> f64 {
+        self.inner.sent_audio_seconds()
+    }
+
+    /// A sound cue such as "[applause]" at the current audio time. It does not touch the
+    /// open caption. Never blocks; works while paused. Ignored after `stop`.
+    pub fn add_cue(&self, text: String) {
+        self.inner.add_cue(text);
+    }
+
     /// Stops the pipeline (blocks up to 4 s). The open caption gets its last
     /// words, then is finished and saved. Safe to call twice. Called from inside `on_event` it cannot
     /// block the engine's own thread, so it stops on a helper thread and returns at once.
@@ -215,6 +257,62 @@ fn stop_off_runtime(engine: &Arc<doot_core::Engine>) {
         std::thread::spawn(move || engine.stop());
     } else {
         engine.stop();
+    }
+}
+
+// ---------- hosted captions ----------
+
+/// Settings for captions the app makes itself (Apple speech, file import).
+#[derive(Clone, uniffi::Record)]
+pub struct HostedSettings {
+    /// A language code. "auto" is not allowed: the app knows the language.
+    pub src_lang: String,
+    /// `None` = transcription only. A target equal to the source also means transcription only.
+    pub dst_lang: Option<String>,
+    /// Folder for saved sessions. `None` = do not save this session.
+    pub history_dir: Option<String>,
+}
+
+/// Gives text the app made the same segment IDs, events, and History as Gemini
+/// captions. Calls are cheap, never block for long, and may come from any thread.
+/// Events go to the listener on the calling thread, in call order, before or soon
+/// after the call returns. The listener may call back in, `stop` included.
+#[derive(uniffi::Object)]
+pub struct HostedEngine {
+    inner: doot_core::hosted::HostedEngine,
+}
+
+#[uniffi::export]
+impl HostedEngine {
+    #[uniffi::constructor]
+    pub fn new(settings: HostedSettings, listener: Arc<dyn CaptionListener>) -> Result<Arc<Self>, EngineError> {
+        let (src_lang, dst_lang, history_dir) = check_common(&settings.src_lang, settings.dst_lang, settings.history_dir.as_deref())?;
+        if src_lang.eq_ignore_ascii_case("auto") {
+            return Err(invalid("src_lang must be a language code like \"en\", not \"auto\"".into()));
+        }
+        let inner = doot_core::hosted::HostedEngine::new(&src_lang, dst_lang, history_dir, Arc::new(Forward(listener)));
+        Ok(Arc::new(Self { inner }))
+    }
+
+    /// Whole text of the open caption so far. Empty `translation` = none yet.
+    pub fn partial(&self, source: String, translation: String) {
+        self.inner.partial(&source, &translation);
+    }
+
+    /// Finishes the open caption. Times are audio positions in ms from the session start.
+    pub fn finish(&self, source: String, translation: String, start_ms: u64, end_ms: u64) {
+        self.inner.finish(&source, &translation, start_ms, end_ms);
+    }
+
+    /// A sound cue such as "[applause]" at an audio position.
+    pub fn add_cue(&self, text: String, at_ms: u64) {
+        self.inner.add_cue(&text, at_ms);
+    }
+
+    /// Finishes nothing by itself: the host calls `finish` for an open caption first.
+    /// Closes History. Safe to call twice.
+    pub fn stop(&self) {
+        self.inner.stop();
     }
 }
 
@@ -267,6 +365,13 @@ pub fn history_delete(dir: String, id: String) -> Result<(), HistoryError> {
     Ok(history::delete(history_dir(&dir)?, &id)?)
 }
 
+/// Deletes sessions that started more than `max_age_days` days ago and returns
+/// how many it deleted. 0 deletes nothing. A missing folder returns 0.
+#[uniffi::export]
+pub fn history_prune(dir: String, max_age_days: u32) -> Result<u32, HistoryError> {
+    Ok(history::prune(history_dir(&dir)?, max_age_days, history::now_ms())?)
+}
+
 /// The session as text in the given format, for the app to save.
 #[uniffi::export]
 pub fn history_export(dir: String, id: String, format: ExportFormat) -> Result<String, HistoryError> {
@@ -279,7 +384,7 @@ mod tests {
     use std::sync::Mutex;
 
     fn settings() -> EngineSettings {
-        EngineSettings { src_lang: " es ".into(), dst_lang: Some("en".into()), api_key: "gemini-secret-key".into(), history_dir: Some("/tmp/doot-history".into()), context_hint: Some(" El\n Clásico ".into()) }
+        EngineSettings { src_lang: " es ".into(), dst_lang: Some("en".into()), api_key: "gemini-secret-key".into(), history_dir: Some("/tmp/doot-history".into()), context_hint: Some(" El\n Clásico ".into()), model: None, silence_gate: false }
     }
 
     #[test]
@@ -290,6 +395,11 @@ mod tests {
         assert_eq!(config.history_dir.as_deref(), Some(Path::new("/tmp/doot-history")));
         assert_eq!(config.model, None, "the provider default model is kept");
         assert_eq!(config.context_hint, "El Clásico");
+        assert!(!config.silence_gate);
+
+        let custom = EngineSettings { model: Some(" gemini-x ".into()), silence_gate: true, ..settings() }.into_config().unwrap();
+        assert_eq!((custom.model.as_deref(), custom.silence_gate), (Some("gemini-x"), true));
+        assert_eq!(EngineSettings { model: Some(" \t ".into()), ..settings() }.into_config().unwrap().model, None, "a blank model is the default");
 
         let plain = EngineSettings { dst_lang: Some("  ".into()), history_dir: None, ..settings() }.into_config().unwrap();
         assert_eq!((plain.dst_lang, plain.history_dir), (None, None), "a blank target means transcription only");
@@ -297,7 +407,7 @@ mod tests {
 
     #[test]
     fn bad_settings_are_rejected_without_leaking_the_key() {
-        let cases: [fn(&mut EngineSettings); 7] = [
+        let cases: [fn(&mut EngineSettings); 9] = [
             |s| s.api_key = "gemini-secret key".into(),
             |s| s.api_key = "gemini-secret-key\n".into(),
             |s| s.src_lang = "".into(),
@@ -305,6 +415,8 @@ mod tests {
             |s| s.history_dir = Some("relative/gemini-secret-key".into()),
             |s| s.context_hint = Some("gemini-secret\u{0}".into()),
             |s| s.context_hint = Some("gemini-secret".repeat(20)),
+            |s| s.model = Some("gemini-secret\u{7}".into()),
+            |s| s.model = Some("gemini-secret".repeat(10)),
         ];
         for edit in cases {
             let mut s = settings();
@@ -325,7 +437,29 @@ mod tests {
         assert_eq!(history_list(dir.clone(), String::new()).unwrap(), Vec::new(), "a missing folder is an empty History");
         assert!(matches!(history_load(dir.clone(), "../x".into()), Err(HistoryError::Invalid { .. })));
         assert!(matches!(history_export(dir.clone(), "1".into(), ExportFormat::Srt), Err(HistoryError::NotFound)));
-        assert!(matches!(history_delete(dir, "1".into()), Err(HistoryError::NotFound)));
+        assert!(matches!(history_delete(dir.clone(), "1".into()), Err(HistoryError::NotFound)));
+        assert_eq!(history_prune(dir, 30).unwrap(), 0, "a missing folder has nothing to prune");
+        assert!(matches!(history_prune("relative".into(), 30), Err(HistoryError::Invalid { .. })));
+    }
+
+    #[test]
+    fn hosted_settings_are_checked() {
+        let ok = HostedSettings { src_lang: " en ".into(), dst_lang: Some("EN".into()), history_dir: None };
+        let rec = Arc::new(Recorder(Mutex::new(Vec::new())));
+        let hosted = HostedEngine::new(ok.clone(), rec.clone()).unwrap();
+        hosted.finish("Hello.".into(), String::new(), 0, 1);
+        assert_eq!(*rec.0.lock().unwrap(), vec![CaptionEvent::SourceFinal { segment: 1, text: "Hello.".into() }], "a target equal to the source: transcription only");
+        let cases: [fn(&mut HostedSettings); 4] = [
+            |s| s.src_lang = "auto".into(),
+            |s| s.src_lang = "".into(),
+            |s| s.dst_lang = Some("en/../x".into()),
+            |s| s.history_dir = Some("relative".into()),
+        ];
+        for edit in cases {
+            let mut s = ok.clone();
+            edit(&mut s);
+            assert!(matches!(HostedEngine::new(s, rec.clone()), Err(EngineError::InvalidSettings { .. })));
+        }
     }
 
     struct Recorder(Mutex<Vec<CaptionEvent>>);

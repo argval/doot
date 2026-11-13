@@ -5,7 +5,7 @@
 //! whose use of the protocol was checked against the live service. This port
 //! is checked against a local fake server; the live test needs a key.
 
-use crate::audio::SAMPLE_RATE;
+use crate::audio::{SAMPLE_RATE, rms};
 use crate::config::{EngineConfig, Secret};
 use crate::provider::{ProviderConnection, ProviderError, ProviderEvent, SpeechProvider, Timed};
 use crate::text::{append_committed, drop_source_leaks, merge_streaming, normalize, split_sentence, text_after_committed};
@@ -14,6 +14,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::mem::take;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -75,6 +76,8 @@ pub struct GeminiLive {
     hint: String,
     /// Audio a stalled session did not answer, for the next connection to send first.
     replay: Arc<Mutex<Vec<Timed>>>,
+    /// Samples sent on all connections.
+    sent: Arc<AtomicU64>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -102,6 +105,7 @@ impl GeminiLive {
             resume: Arc::default(),
             hint: config.context_hint.clone(),
             replay: Arc::default(),
+            sent: Arc::default(),
         }
     }
 
@@ -183,7 +187,7 @@ impl GeminiLive {
         }
         let (audio, audio_rx) = mpsc::channel(64);
         let (event_tx, events) = mpsc::channel(32);
-        let turn = Turn::new(&self.source, self.target.as_deref());
+        let turn = Turn { sent: self.sent.clone(), ..Turn::new(&self.source, self.target.as_deref()) };
         let replay = take(&mut *lock(&self.replay));
         tokio::spawn(run_session(ws, audio_rx, event_tx, turn, self.resume.clone(), (replay, self.replay.clone())));
         Ok(ProviderConnection { audio, events })
@@ -230,6 +234,10 @@ impl SpeechProvider for GeminiLive {
             }
             result => result,
         }
+    }
+
+    fn sent_samples(&self) -> Arc<AtomicU64> {
+        self.sent.clone()
     }
 }
 
@@ -319,10 +327,16 @@ async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sen
             let out = tokio::select! {
                 frame = audio.recv() => {
                     let Some(frame) = frame else {
-                        flush(&mut sink, &mut stream, &mut turn, &events, &resume).await;
+                        if turn.is_open() {
+                            end_audio(&mut sink, &mut stream, &mut turn, &events, &resume, &mut renew_at).await;
+                        }
                         break End::Stopped;
                     };
-                    if let Some(problem) = turn.stall.on_audio(&frame.1) {
+                    if frame.1.is_empty() {
+                        // Pause or silence gate: the connection stays open for the audio that follows.
+                        end_audio(&mut sink, &mut stream, &mut turn, &events, &resume, &mut renew_at).await;
+                        turn.finish()
+                    } else if let Some(problem) = turn.stall.on_audio(&frame.1) {
                         // The same stalled session state can stall again: start a new one,
                         // and give it the audio this one never answered, this frame included.
                         *lock(&resume) = None;
@@ -330,10 +344,11 @@ async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sen
                         *lock(&leftover) = take(&mut turn.replay).into();
                         warning = Some(ProviderEvent::Warning(format!("Gemini {problem}; reconnecting")));
                         break End::Renew;
-                    }
-                    match send(&mut sink, &mut turn, frame).await {
-                        Ok(out) => out,
-                        Err(lost) => break lost,
+                    } else {
+                        match send(&mut sink, &mut turn, frame).await {
+                            Ok(out) => out,
+                            Err(lost) => break lost,
+                        }
                     }
                 }
                 message = stream.next() => match message {
@@ -375,18 +390,21 @@ async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sen
     }
 }
 
-/// On Stop, sends a short silence and the end of the audio, then keeps reading the
-/// last words of the open caption until its text is quiet for `CAPTION_QUIET`, the
-/// turn completes, or `FLUSH_CAP` passes. With no open caption it returns at once, as in doot.
+/// On Stop or pause, sends a short silence (only with a caption open) and the end
+/// of the audio, then reads the last words of the open caption until its text is quiet
+/// for `CAPTION_QUIET`, the turn completes, or `FLUSH_CAP` passes.
 /// Live, without the silence Live Translate dropped the last word of the speech.
-async fn flush(sink: &mut Sink, stream: &mut Stream, turn: &mut Turn, events: &mpsc::Sender<ProviderEvent>, resume: &Mutex<Option<String>>) {
-    if !turn.is_open() {
-        return;
-    }
+async fn end_audio(sink: &mut Sink, stream: &mut Stream, turn: &mut Turn, events: &mpsc::Sender<ProviderEvent>, resume: &Mutex<Option<String>>, renew_at: &mut Option<Instant>) {
     let _ = timeout(FLUSH_CAP, async {
-        let silence = audio_message(&vec![0.0; (SILENCE_MS as usize + 100) * SAMPLE_RATE as usize / 1000]);
+        if turn.is_open() {
+            let silence = vec![0.0; (SILENCE_MS as usize + 100) * SAMPLE_RATE as usize / 1000];
+            if sink.send(Message::Text(audio_message(&silence).into())).await.is_err() {
+                return;
+            }
+            turn.sent.fetch_add(silence.len() as u64, Ordering::Relaxed);
+        }
         let end = json!({"realtimeInput": {"audioStreamEnd": true}}).to_string();
-        if sink.send(Message::Text(silence.into())).await.is_err() || sink.send(Message::Text(end.into())).await.is_err() {
+        if sink.send(Message::Text(end.into())).await.is_err() || !turn.is_open() {
             return;
         }
         let mut quiet = Instant::now() + CAPTION_QUIET;
@@ -408,6 +426,7 @@ async fn flush(sink: &mut Sink, stream: &mut Stream, turn: &mut Turn, events: &m
                     }
                     quiet = Instant::now() + CAPTION_QUIET;
                 }
+                Some(Server::GoAway(left)) => _ = renew_at.get_or_insert(Instant::now() + left.saturating_sub(GO_AWAY_LEAD)),
                 Some(Server::Failed(_)) => return,
                 _ => {}
             }
@@ -420,6 +439,7 @@ async fn flush(sink: &mut Sink, stream: &mut Stream, turn: &mut Turn, events: &m
 async fn send(sink: &mut Sink, turn: &mut Turn, (at, samples): Timed) -> Result<Vec<ProviderEvent>, End> {
     match timeout(SEND_TIMEOUT, sink.send(Message::Text(audio_message(&samples).into()))).await {
         Ok(Ok(())) => {
+            turn.sent.fetch_add(samples.len() as u64, Ordering::Relaxed);
             let out = turn.on_audio(at, samples.len());
             turn.replay.push((at, samples));
             Ok(out)
@@ -475,8 +495,7 @@ struct Stall {
 impl Stall {
     /// Counts audible audio. Returns the problem when the session looks stuck.
     fn on_audio(&mut self, samples: &[f32]) -> Option<&'static str> {
-        let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32).sqrt();
-        if rms < AUDIBLE_RMS {
+        if rms(samples) < AUDIBLE_RMS {
             return None;
         }
         let length = Duration::from_secs_f64(samples.len() as f64 / f64::from(SAMPLE_RATE));
@@ -529,6 +548,8 @@ struct Turn {
     last_audio: Option<Instant>,
     stall: Stall,
     replay: Unanswered,
+    /// Samples sent to the service; shared with `GeminiLive` across connections.
+    sent: Arc<AtomicU64>,
 }
 
 impl Turn {
@@ -545,6 +566,7 @@ impl Turn {
             last_audio: None,
             stall: Stall { translating: target.is_some(), ..Stall::default() },
             replay: Unanswered::default(),
+            sent: Arc::default(),
         }
     }
 
@@ -1031,6 +1053,46 @@ mod tests {
         assert_eq!(events.recv().await, Some(partial("", "Hello there")));
         assert_eq!(finals(&[events.recv().await.unwrap()]), vec![("", "Hello there")], "words after Stop join the caption");
         assert_eq!(events.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn an_end_marker_ends_the_audio_stream_and_the_connection_takes_more_audio() {
+        let (endpoint, mut sockets) = fake_service().await;
+        let gemini = provider(endpoint);
+        let connecting = tokio::spawn({
+            let gemini = gemini.clone();
+            async move { gemini.connect().await }
+        });
+        let mut server = sockets.recv().await.unwrap();
+        next_json(&mut server).await;
+        say(&mut server, json!({"setupComplete": {}})).await;
+        let ProviderConnection { audio, mut events } = connecting.await.unwrap().unwrap();
+        let end = json!({"realtimeInput": {"audioStreamEnd": true}});
+        let silence = 800 * SAMPLE_RATE as usize / 1000;
+
+        audio.send((Instant::now(), vec![0.1; 1_000])).await.unwrap();
+        assert_eq!(audio_samples(&mut server).await, 1_000);
+        say(&mut server, json!({"serverContent": {"outputTranscription": {"text": "Hello"}}})).await;
+        assert_eq!(events.recv().await, Some(partial("", "Hello")));
+        audio.send((Instant::now(), Vec::new())).await.unwrap();
+        assert_eq!(audio_samples(&mut server).await, silence, "an open caption gets the silence first");
+        assert_eq!(next_json(&mut server).await, end);
+        say(&mut server, json!({"serverContent": {"outputTranscription": {"text": "there"}, "turnComplete": true}})).await;
+        assert_eq!(events.recv().await, Some(partial("", "Hello there")));
+        assert_eq!(finals(&[events.recv().await.unwrap()]), vec![("", "Hello there")]);
+
+        audio.send((Instant::now(), Vec::new())).await.unwrap();
+        assert_eq!(next_json(&mut server).await, end, "no open caption: only the end of the stream");
+        audio.send((Instant::now(), vec![0.1; 700])).await.unwrap();
+        assert_eq!(audio_samples(&mut server).await, 700, "audio resumes on the same connection");
+        assert!(events.try_recv().is_err(), "no reconnect");
+        // The server can read a frame before the session counts it.
+        let counted = timeout(Duration::from_secs(1), async {
+            while gemini.sent_samples().load(Ordering::Relaxed) != (1_000 + silence + 700) as u64 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        assert!(counted.await.is_ok(), "audio and injected silence are counted: {}", gemini.sent_samples().load(Ordering::Relaxed));
     }
 
     #[tokio::test]

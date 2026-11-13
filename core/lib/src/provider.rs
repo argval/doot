@@ -2,10 +2,14 @@
 //! caption text comes out. The engine only talks to this, so models are swappable.
 
 use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-/// 16 kHz mono f32 audio with the time it reached the engine.
+/// 16 kHz mono f32 audio with the time it reached the engine. A frame with no
+/// samples is the end marker (pause or silence gate): the provider ends the audio
+/// stream and finishes the open caption. Audio that follows resumes the stream.
 pub type Timed = (Instant, Vec<f32>);
 
 #[derive(Debug, Clone, PartialEq)]
@@ -43,4 +47,10 @@ pub enum ProviderError {
 
 pub trait SpeechProvider: Send + Sync + 'static {
     fn connect(&self) -> impl Future<Output = Result<ProviderConnection, ProviderError>> + Send;
+
+    /// Samples of 16 kHz audio sent to the service, across connections: what it bills.
+    /// The engine reads it from any thread. A provider that does not count stays at 0.
+    fn sent_samples(&self) -> Arc<AtomicU64> {
+        Arc::default()
+    }
 }

@@ -32,6 +32,9 @@ private struct DootMenu: View {
     var body: some View {
         Button(model.captureLabel, action: model.toggleCapture)
             .disabled(model.snapshot.phase == .stopping || model.quitting)
+        if let pauseLabel = model.pauseLabel {
+            Button(pauseLabel, action: model.togglePause).disabled(model.quitting)
+        }
         Button(model.overlayVisible ? "Hide Overlay" : "Show Overlay", action: model.toggleOverlay)
         Button(model.clickThrough ? "Unlock Overlay" : "Enable Click-through", action: model.toggleClickThrough)
         Divider()

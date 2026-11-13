@@ -17,3 +17,6 @@ DerivedData/
 /macos/DootCore/.build/
 /macos/DootCore/.swiftpm/
 /macos/Doot.xcodeproj/
+
+# graphify
+graphify-out/

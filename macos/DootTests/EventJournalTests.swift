@@ -1,9 +1,27 @@
 import DootCore
+import AudioToolbox
 import XCTest
 
 @testable import Doot
 
 final class EventJournalTests: XCTestCase {
+  func testCuesPassOrderChecksWithoutTakingTheSpeechLagSample() throws {
+    for translating in [false, true] {
+      let journal = EventJournal { _ in }
+      let now = AudioConvertHostTimeToNanos(AudioGetCurrentHostTime())
+      journal.recordCapturedAudio([0.5], nanoseconds: now - 100_000_000, sampleRate: 48_000)
+      journal.expectCue("[music]")
+      journal.onEvent(event: .sourceFinal(segment: 1, text: translating ? "" : "[music]"))
+      if translating {
+        journal.onEvent(event: .translation(segment: 1, committed: "[music]", tentative: "", status: .final, revision: 1))
+      }
+      XCTAssertEqual(journal.captionLag.count, 0)
+      XCTAssertTrue(journal.isCue(segment: 1))
+      journal.onEvent(event: .sourcePartial(segment: 2, text: "speech"))
+      XCTAssertEqual(journal.captionLag.count, 1)
+      try journal.verify()
+    }
+  }
   func testRejectsFinalTranslationBeforeSourceFinal() {
     let journal = EventJournal { _ in }
     journal.onEvent(
@@ -35,6 +53,16 @@ final class EventJournalTests: XCTestCase {
       event: .translation(
         segment: 1, committed: "Hallo", tentative: "", status: .final, revision: 1))
     try journal.verify()
+  }
+
+  func testOnlyErrorsTheCoreCannotRecoverFromEndAFileImport() {
+    let journal = EventJournal { _ in }
+    journal.onEvent(event: .error(message: "connection failed: dns; retrying in 1 s"))
+    journal.onEvent(event: .error(message: "Connection lost (closed); reconnecting"))
+    XCTAssertNil(journal.engineFailure)
+    let fatal = "Captions stopped: the speech service rejected the connection: bad key. Fix the setting and start again."
+    journal.onEvent(event: .error(message: fatal))
+    XCTAssertEqual(journal.engineFailure, fatal)
   }
 
   func testConnectedStatusMarksTheJournalConnected() {

@@ -1,22 +1,23 @@
 //! Engine: owns the tokio runtime and wires the pipeline.
 //!
-//! push_audio -> [audio: resample] -> [provider: voice model, reconnect]
-//!            -> captions (segment IDs, History) -> [dispatcher] -> listener
+//! push_audio -> [audio: resample, gate] -> [provider: voice model, reconnect]
+//!            -> [dispatcher: captions (segment IDs, History), sound cues] -> listener
 //!
 //! Every hop is bounded. The two audio hops use `DropOldest`, so a slow
 //! provider costs old audio, never memory and never delay on the audio-in path.
 
-use crate::audio::{Chunk, run_audio};
+use crate::audio::{Chunk, SAMPLE_RATE, run_audio};
 use crate::captions::Captions;
 use crate::config::EngineConfig;
 use crate::event::{CaptionEvent, CaptionListener};
 use crate::gemini::{FLUSH_CAP, GeminiLive};
 use crate::provider::{ProviderConnection, ProviderError, ProviderEvent, SpeechProvider, Timed};
 use crate::queue::DropOldest;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::runtime::Runtime;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
 
@@ -28,6 +29,11 @@ pub enum EngineError {
 
 pub struct Engine {
     ingest: Arc<DropOldest<Chunk>>,
+    paused: Arc<AtomicBool>,
+    /// The provider's count of 16 kHz samples sent.
+    sent: Arc<AtomicU64>,
+    /// Sound cues with the time `add_cue` was called.
+    cues: mpsc::Sender<(String, Instant)>,
     /// The runtime and the dispatcher task, which ends after the last event.
     runtime: Mutex<Option<(Runtime, JoinHandle<()>)>>,
 }
@@ -50,18 +56,50 @@ impl Engine {
         let ingest = Arc::new(DropOldest::new(256)); // raw push_audio chunks
         let audio = Arc::new(DropOldest::new(256)); // 16 kHz chunks
         let (out_tx, out_rx) = mpsc::channel(256);
+        let (cues, cue_rx) = mpsc::channel(64);
+        let paused = Arc::new(AtomicBool::new(false));
+        let (closed_tx, closed_rx) = watch::channel(false);
+        let sent = provider.sent_samples();
 
-        runtime.spawn(run_audio(ingest.clone(), audio.clone()));
-        runtime.spawn(run_provider(Arc::new(provider), audio, Captions::new(&config), out_tx));
-        let dispatcher = runtime.spawn(run_dispatcher(out_rx, listener));
+        runtime.spawn(run_audio(ingest.clone(), audio.clone(), config.silence_gate, paused.clone(), closed_tx));
+        runtime.spawn(run_provider(Arc::new(provider), audio, closed_rx, out_tx));
+        let dispatcher = runtime.spawn(run_dispatcher(out_rx, cue_rx, Captions::new(&config), listener));
 
-        Ok(Self { ingest, runtime: Mutex::new(Some((runtime, dispatcher))) })
+        Ok(Self { ingest, paused, sent, cues, runtime: Mutex::new(Some((runtime, dispatcher))) })
     }
 
     /// Mono f32 samples at the real device rate. Never blocks, safe from any thread.
-    /// Down-mix stereo on the caller side.
+    /// Down-mix stereo on the caller side. Dropped while paused.
     pub fn push_audio(&self, samples: Vec<f32>, sample_rate: u32) {
-        self.ingest.push(Chunk { samples, sample_rate });
+        if !self.paused.load(Ordering::Relaxed) {
+            self.ingest.push(Chunk { samples, sample_rate });
+        }
+    }
+
+    /// On pause the open caption gets its last words and is finished and saved,
+    /// as on Stop; then no audio is sent until resume. The engine and its History
+    /// session continue. Never blocks; safe to call repeatedly and after `stop`.
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
+        if paused {
+            // Wakes the audio stage, so the pause takes effect without more audio.
+            self.ingest.push(Chunk { samples: Vec::new(), sample_rate: SAMPLE_RATE });
+        }
+    }
+
+    /// A sound cue such as "[applause]" at the current audio time. It does not touch
+    /// the open caption. Never blocks, safe from any thread; works while paused, gated,
+    /// or reconnecting. Ignored after `stop`.
+    pub fn add_cue(&self, text: String) {
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.cues.try_send((text, Instant::now())) {
+            tracing::warn!("dropped a sound cue: the listener is behind");
+        }
+    }
+
+    /// Seconds of 16 kHz audio sent to the provider since start, across reconnects,
+    /// with injected silence and replayed audio: what the service bills.
+    pub fn sent_audio_seconds(&self) -> f64 {
+        self.sent.load(Ordering::Relaxed) as f64 / f64::from(SAMPLE_RATE)
     }
 
     /// Stops the pipeline. The open caption gets its last words (up to
@@ -85,9 +123,30 @@ impl Drop for Engine {
 
 // ---------- dispatcher ----------
 
-async fn run_dispatcher(mut rx: mpsc::Receiver<CaptionEvent>, listener: Arc<dyn CaptionListener>) {
-    while let Some(event) = rx.recv().await {
-        listener.on_event(event);
+/// What the provider task sends on: engine status, or provider output for `Captions`.
+#[derive(Debug)]
+enum Out {
+    Shown(CaptionEvent),
+    Provider(ProviderEvent),
+}
+
+/// Turns provider output and sound cues into caption events in one place, so
+/// segment IDs reach the listener in order. Ends after the provider task ends.
+async fn run_dispatcher(mut rx: mpsc::Receiver<Out>, mut cues: mpsc::Receiver<(String, Instant)>, mut captions: Captions, listener: Arc<dyn CaptionListener>) {
+    let cue = |captions: &mut Captions, (text, at): (String, Instant)| captions.cue(&text, captions.ms(at));
+    loop {
+        let shown = tokio::select! {
+            out = rx.recv() => match out {
+                Some(Out::Shown(event)) => vec![event],
+                Some(Out::Provider(event)) => captions.apply(event),
+                None => break,
+            },
+            Some(item) = cues.recv() => cue(&mut captions, item),
+        };
+        shown.into_iter().for_each(|event| listener.on_event(event));
+    }
+    while let Ok(item) = cues.try_recv() {
+        cue(&mut captions, item).into_iter().for_each(|event| listener.on_event(event));
     }
 }
 
@@ -112,10 +171,18 @@ const HEALTHY_SESSION: Duration = Duration::from_secs(10);
 /// Connects, streams, and reconnects with exponential backoff (1 s .. 30 s) on
 /// transient failures. A permanent rejection (bad key, bad model) emits one
 /// Error and ends the task. Returns when the host closes `audio`.
-async fn run_provider<P: SpeechProvider>(provider: Arc<P>, audio: Arc<DropOldest<Timed>>, mut captions: Captions, out: mpsc::Sender<CaptionEvent>) {
+/// While `closed` (paused or gated), a lost session is not reported and is
+/// replaced only when audio flows again.
+async fn run_provider<P: SpeechProvider>(provider: Arc<P>, audio: Arc<DropOldest<Timed>>, mut closed: watch::Receiver<bool>, out: mpsc::Sender<Out>) {
     const MAX_BACKOFF: Duration = Duration::from_secs(30);
     let mut backoff = Duration::from_secs(1);
     loop {
+        if *closed.borrow() {
+            tokio::select! {
+                open = closed.wait_for(|closed| !closed) => if open.is_err() { return },
+                _ = audio.closed() => return,
+            }
+        }
         let connected = tokio::select! {
             result = timeout(CONNECT_TIMEOUT, provider.connect()) => {
                 result.unwrap_or_else(|_| Err(ProviderError::Connect(format!("no answer within {} s", CONNECT_TIMEOUT.as_secs()))))
@@ -126,27 +193,30 @@ async fn run_provider<P: SpeechProvider>(provider: Arc<P>, audio: Arc<DropOldest
             Err(e @ ProviderError::Rejected(_)) => {
                 tracing::error!("{e}");
                 let message = format!("Captions stopped: {e}. Fix the setting and start again.");
-                let _ = out.send(CaptionEvent::Error { message }).await;
+                let _ = out.send(Out::Shown(CaptionEvent::Error { message })).await;
                 return;
             }
             Err(e) => {
-                let _ = out.send(CaptionEvent::Error { message: format!("{e}; retrying in {} s", backoff.as_secs()) }).await;
+                if !*closed.borrow() {
+                    let _ = out.send(Out::Shown(CaptionEvent::Error { message: format!("{e}; retrying in {} s", backoff.as_secs()) })).await;
+                }
             }
             Ok(connection) => {
-                let _ = out.send(CaptionEvent::Status { message: CONNECTED.into() }).await;
+                let _ = out.send(Out::Shown(CaptionEvent::Status { message: CONNECTED.into() })).await;
                 let started = Instant::now();
-                let end = pump(connection, &audio, &mut captions, &out).await;
+                let end = pump(connection, &audio, &out).await;
                 let healthy = started.elapsed() > HEALTHY_SESSION;
                 if healthy {
                     backoff = Duration::from_secs(1);
                 }
                 match end {
                     SessionEnd::Stopped => return,
+                    _ if *closed.borrow() => continue,
                     SessionEnd::Renew if healthy => continue,
                     SessionEnd::Renew => {}
                     SessionEnd::Lost(reason) => {
                         let why = reason.as_deref().unwrap_or("closed");
-                        let _ = out.send(CaptionEvent::Error { message: format!("Connection lost ({why}); reconnecting") }).await;
+                        let _ = out.send(Out::Shown(CaptionEvent::Error { message: format!("Connection lost ({why}); reconnecting") })).await;
                     }
                 }
             }
@@ -159,10 +229,11 @@ async fn run_provider<P: SpeechProvider>(provider: Arc<P>, audio: Arc<DropOldest
     }
 }
 
-/// Next queued audio that is still fresh. Older audio is dropped and counted.
+/// Next queued audio that is still fresh, or an end marker of any age. Older audio
+/// is dropped and counted.
 fn fresh(audio: &DropOldest<Timed>, mut item: Option<Timed>, stale: &mut u64) -> Option<Timed> {
     while let Some((at, samples)) = item {
-        if at.elapsed() <= MAX_AUDIO_AGE {
+        if samples.is_empty() || at.elapsed() <= MAX_AUDIO_AGE {
             return Some((at, samples));
         }
         *stale += 1;
@@ -172,31 +243,26 @@ fn fresh(audio: &DropOldest<Timed>, mut item: Option<Timed>, stale: &mut u64) ->
 }
 
 /// A provider event is either caption output or the end of its session.
-fn route(event: Option<ProviderEvent>, captions: &mut Captions) -> Result<Vec<CaptionEvent>, SessionEnd> {
+fn route(event: Option<ProviderEvent>) -> Result<ProviderEvent, SessionEnd> {
     match event {
         None => Err(SessionEnd::Lost(None)),
         Some(ProviderEvent::Closed(reason)) => Err(SessionEnd::Lost(reason)),
         Some(ProviderEvent::Reconnect) => Err(SessionEnd::Renew),
-        Some(event) => Ok(captions.apply(event)),
+        Some(event) => Ok(event),
     }
 }
 
-async fn emit(events: Vec<CaptionEvent>, out: &mpsc::Sender<CaptionEvent>) -> bool {
-    for event in events {
-        if out.send(event).await.is_err() {
-            return false;
-        }
-    }
-    true
+async fn emit(event: ProviderEvent, out: &mpsc::Sender<Out>) -> bool {
+    out.send(Out::Provider(event)).await.is_ok()
 }
 
 /// Pumps audio in and events out until the session ends.
-async fn pump(connection: ProviderConnection, audio: &DropOldest<Timed>, captions: &mut Captions, out: &mpsc::Sender<CaptionEvent>) -> SessionEnd {
+async fn pump(connection: ProviderConnection, audio: &DropOldest<Timed>, out: &mpsc::Sender<Out>) -> SessionEnd {
     let ProviderConnection { audio: tx, mut events } = connection;
     let mut stale = 0;
     let end = 'session: loop {
         tokio::select! {
-            event = events.recv() => match route(event, captions) {
+            event = events.recv() => match route(event) {
                 Ok(shown) => if !emit(shown, out).await { break SessionEnd::Stopped },
                 Err(end) => break end,
             },
@@ -208,7 +274,7 @@ async fn pump(connection: ProviderConnection, audio: &DropOldest<Timed>, caption
                 let permit = loop {
                     tokio::select! {
                         permit = tx.reserve() => break permit,
-                        event = events.recv() => match route(event, captions) {
+                        event = events.recv() => match route(event) {
                             Ok(shown) => if !emit(shown, out).await { break 'session SessionEnd::Stopped },
                             Err(end) => break 'session end,
                         },
@@ -219,7 +285,7 @@ async fn pump(connection: ProviderConnection, audio: &DropOldest<Timed>, caption
                     // The provider stopped reading audio, so it has ended. Forward what
                     // it sent before that (a last Final may be queued).
                     Err(_) => break loop {
-                        match route(events.recv().await, captions) {
+                        match route(events.recv().await) {
                             Ok(shown) => if !emit(shown, out).await { break SessionEnd::Stopped },
                             Err(end) => break end,
                         }
@@ -235,7 +301,7 @@ async fn pump(connection: ProviderConnection, audio: &DropOldest<Timed>, caption
         // The host stopped. Without the audio side the provider finishes the
         // open caption, then closes `events`.
         drop(tx);
-        while let Ok(shown) = route(events.recv().await, captions) {
+        while let Ok(shown) = route(events.recv().await) {
             if !emit(shown, out).await {
                 break;
             }
@@ -275,11 +341,11 @@ mod tests {
         Arc::new(Script { outcomes: Mutex::new(outcomes.into()), connects: AtomicUsize::new(0) })
     }
 
-    fn messages(rx: &mut mpsc::Receiver<CaptionEvent>) -> Vec<String> {
+    fn messages(rx: &mut mpsc::Receiver<Out>) -> Vec<String> {
         std::iter::from_fn(|| rx.try_recv().ok())
             .map(|e| match e {
-                CaptionEvent::Error { message } => format!("E {message}"),
-                CaptionEvent::Status { message } => format!("S {message}"),
+                Out::Shown(CaptionEvent::Error { message }) => format!("E {message}"),
+                Out::Shown(CaptionEvent::Status { message }) => format!("S {message}"),
                 other => format!("{other:?}"),
             })
             .collect()
@@ -295,7 +361,7 @@ mod tests {
         let p = script(vec![Err(ProviderError::Connect("dns".into())), Err(ProviderError::Rejected("1008 API key not valid".into()))]);
         let (out_tx, mut out_rx) = mpsc::channel(8);
         let t = Instant::now();
-        run_provider(p.clone(), Arc::new(DropOldest::new(8)), Captions::new(&config()), out_tx).await; // returns: no endless retry
+        run_provider(p.clone(), Arc::new(DropOldest::new(8)), watch::channel(false).1, out_tx).await; // returns: no endless retry
         assert_eq!(p.connects.load(Ordering::SeqCst), 2);
         assert_eq!(t.elapsed(), Duration::from_secs(1), "one backoff step between the attempts");
         let m = messages(&mut out_rx);
@@ -314,7 +380,7 @@ mod tests {
         }
         let audio = Arc::new(DropOldest::new(8));
         let (out_tx, mut out_rx) = mpsc::channel(8);
-        let task = tokio::spawn(run_provider(Arc::new(Hang), audio.clone(), Captions::new(&config()), out_tx));
+        let task = tokio::spawn(run_provider(Arc::new(Hang), audio.clone(), watch::channel(false).1, out_tx));
         tokio::time::sleep(CONNECT_TIMEOUT + Duration::from_millis(1)).await;
         assert!(messages(&mut out_rx)[0].contains("no answer within 10 s"));
         audio.close();
@@ -333,7 +399,7 @@ mod tests {
         ]);
         let audio = Arc::new(DropOldest::new(8));
         let (out_tx, mut out_rx) = mpsc::channel(8);
-        let task = tokio::spawn(run_provider(p.clone(), audio.clone(), Captions::new(&config()), out_tx));
+        let task = tokio::spawn(run_provider(p.clone(), audio.clone(), watch::channel(false).1, out_tx));
         tokio::time::sleep(HEALTHY_SESSION + Duration::from_secs(1)).await;
         first_tx.send(ProviderEvent::Reconnect).await.unwrap();
         second_tx.send(done("after")).await.unwrap();
@@ -342,6 +408,35 @@ mod tests {
         let m = messages(&mut out_rx);
         assert_eq!(m.iter().filter(|m| m.starts_with('E')).count(), 0, "{m:?}");
         assert_eq!(m.iter().filter(|m| *m == "S Connected").count(), 2, "{m:?}");
+        audio.close();
+        drop(second_tx);
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_lost_while_closed_is_replaced_quietly_when_audio_flows() {
+        let (first_audio, _first_rx) = mpsc::channel(8);
+        let (first_tx, first_events) = mpsc::channel(8);
+        let (second_audio, _second_rx) = mpsc::channel(8);
+        let (second_tx, second_events) = mpsc::channel(8);
+        let p = script(vec![
+            Ok(ProviderConnection { audio: first_audio, events: first_events }),
+            Ok(ProviderConnection { audio: second_audio, events: second_events }),
+        ]);
+        let audio = Arc::new(DropOldest::new(8));
+        let (closed_tx, closed_rx) = watch::channel(false);
+        let (out_tx, mut out_rx) = mpsc::channel(8);
+        let task = tokio::spawn(run_provider(p.clone(), audio.clone(), closed_rx, out_tx));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        closed_tx.send_replace(true);
+        first_tx.send(ProviderEvent::Closed(Some("1000 idle".into()))).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(p.connects.load(Ordering::SeqCst), 1, "no connection while no audio flows");
+        closed_tx.send_replace(false);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(p.connects.load(Ordering::SeqCst), 2, "audio flows again: connect at once");
+        let m = messages(&mut out_rx);
+        assert_eq!(m, ["S Connected", "S Connected"], "no error and no notice");
         audio.close();
         drop(second_tx);
         task.await.unwrap();
@@ -359,10 +454,9 @@ mod tests {
         let audio = DropOldest::new(8);
         audio.push((Instant::now(), vec![0.0; 512])); // makes the audio branch race the event branch
         let (out_tx, mut out_rx) = mpsc::channel(8);
-        let end = pump(ProviderConnection { audio: tx, events }, &audio, &mut Captions::new(&config()), &out_tx).await;
+        let end = pump(ProviderConnection { audio: tx, events }, &audio, &out_tx).await;
         assert!(matches!(end, SessionEnd::Lost(Some(ref r)) if r == "1011 overloaded"));
-        assert_eq!(out_rx.try_recv().ok(), Some(CaptionEvent::SourceFinal { segment: 1, text: String::new() }));
-        assert!(matches!(out_rx.try_recv(), Ok(CaptionEvent::Translation { committed, status: TranslationStatus::Final, .. }) if committed == "last words"));
+        assert!(matches!(out_rx.try_recv(), Ok(Out::Provider(ProviderEvent::Final { translation, .. })) if translation == "last words"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -375,29 +469,41 @@ mod tests {
         audio.push((Instant::now(), vec![2.0]));
         audio.close();
         let (out_tx, _out_rx) = mpsc::channel(8);
-        let pumping = tokio::spawn(async move { pump(ProviderConnection { audio: tx, events }, &audio, &mut Captions::new(&config()), &out_tx).await });
+        let pumping = tokio::spawn(async move { pump(ProviderConnection { audio: tx, events }, &audio, &out_tx).await });
         assert!(matches!(audio_rx.recv().await, Some((_, samples)) if samples == vec![2.0]), "only fresh audio is sent");
         assert!(audio_rx.recv().await.is_none(), "a stop closes the audio side");
         drop(event_tx); // the provider ends after its audio side closes
         assert!(matches!(pumping.await.unwrap(), SessionEnd::Stopped));
     }
 
-    /// Test-only provider: the first audio opens a caption; the end of audio finishes it.
-    struct Echo;
+    /// Test-only provider: audio opens a caption; an end marker or the end of audio
+    /// finishes it. Counts the audio frames it gets.
+    #[derive(Default)]
+    struct Echo(Arc<AtomicUsize>);
 
     impl SpeechProvider for Echo {
         async fn connect(&self) -> Result<ProviderConnection, ProviderError> {
             let (audio, mut audio_rx) = mpsc::channel::<Timed>(8);
             let (event_tx, events) = mpsc::channel(8);
+            let frames = self.0.clone();
             tokio::spawn(async move {
                 let mut open = false;
-                while audio_rx.recv().await.is_some() {
+                while let Some((_, samples)) = audio_rx.recv().await {
+                    if samples.is_empty() {
+                        if std::mem::take(&mut open) {
+                            let _ = event_tx.send(done("Hello.")).await;
+                        }
+                        continue;
+                    }
+                    frames.fetch_add(1, Ordering::SeqCst);
                     if !open {
                         open = true;
                         let _ = event_tx.send(ProviderEvent::Partial { source: "Hola".into(), translation: "Hello".into() }).await;
                     }
                 }
-                let _ = event_tx.send(done("Hello.")).await;
+                if open {
+                    let _ = event_tx.send(done("Hello.")).await;
+                }
             });
             Ok(ProviderConnection { audio, events })
         }
@@ -418,7 +524,7 @@ mod tests {
         let mut config = config();
         config.history_dir = Some(dir.clone());
         let collected = Arc::new(Collect(Mutex::new(Vec::new())));
-        let engine = Engine::with_provider(config, collected.clone(), Echo).unwrap();
+        let engine = Engine::with_provider(config, collected.clone(), Echo::default()).unwrap();
 
         let waited = std::time::Instant::now();
         while !collected.0.lock().unwrap().iter().any(|e| matches!(e, CaptionEvent::Translation { .. })) {
@@ -435,6 +541,106 @@ mod tests {
         let sessions = history::list(&dir, "").unwrap();
         assert_eq!(sessions.len(), 1);
         assert_eq!((sessions[0].preview.as_str(), sessions[0].src_lang.as_str(), sessions[0].dst_lang.as_deref()), ("Hello.", "es", Some("en")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cue_while_paused_gets_its_own_segment_beside_the_open_caption() {
+        let dir = std::env::temp_dir().join(format!("doot-engine-cue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut config = config();
+        config.history_dir = Some(dir.clone());
+        let (audio, _audio_rx) = mpsc::channel(8);
+        let (event_tx, events) = mpsc::channel(8);
+        let provider = Script { outcomes: Mutex::new(VecDeque::from([Ok(ProviderConnection { audio, events })])), connects: AtomicUsize::new(0) };
+        let collected = Arc::new(Collect(Mutex::new(Vec::new())));
+        let engine = Engine::with_provider(config, collected.clone(), provider).unwrap();
+        let wait_for = |count: usize| {
+            let waited = std::time::Instant::now();
+            while collected.0.lock().unwrap().len() < count {
+                assert!(waited.elapsed() < Duration::from_secs(5), "timed out: {:?}", collected.0.lock().unwrap());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        event_tx.blocking_send(ProviderEvent::Partial { source: "Hola".into(), translation: "Hello".into() }).unwrap();
+        wait_for(3);
+        engine.set_paused(true);
+        engine.add_cue(" [applause] ".into());
+        wait_for(5);
+        event_tx.blocking_send(done("Hello.")).unwrap();
+        wait_for(7);
+        drop(event_tx);
+        engine.stop();
+        engine.add_cue("[late]".into()); // after stop: ignored
+
+        use TranslationStatus::{Final, Tentative};
+        let t = |segment, text: &str, status, revision| {
+            let (committed, tentative) = if status == Final { (text.into(), String::new()) } else { (String::new(), text.into()) };
+            CaptionEvent::Translation { segment, committed, tentative, status, revision }
+        };
+        assert_eq!(
+            *collected.0.lock().unwrap(),
+            vec![
+                CaptionEvent::Status { message: CONNECTED.into() },
+                CaptionEvent::SourcePartial { segment: 1, text: "Hola".into() },
+                t(1, "Hello", Tentative, 1),
+                CaptionEvent::SourceFinal { segment: 2, text: String::new() },
+                t(2, "[applause]", Final, 1),
+                CaptionEvent::SourceFinal { segment: 1, text: String::new() },
+                t(1, "Hello.", Final, 2),
+            ],
+            "the cue does not close or renumber the open caption"
+        );
+        let id = history::list(&dir, "").unwrap()[0].id.clone();
+        let rows = history::load(&dir, &id).unwrap().segments;
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|r| r.source.is_empty() && r.text == "[applause]" && r.start_ms == r.end_ms), "{rows:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pause_finishes_the_open_caption_and_sends_no_audio_until_resume() {
+        let dir = std::env::temp_dir().join(format!("doot-engine-pause-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut config = config();
+        config.history_dir = Some(dir.clone());
+        let collected = Arc::new(Collect(Mutex::new(Vec::new())));
+        let frames = Arc::new(AtomicUsize::new(0));
+        let engine = Engine::with_provider(config, collected.clone(), Echo(frames.clone())).unwrap();
+        let finals = || collected.0.lock().unwrap().iter().filter(|e| matches!(e, CaptionEvent::Translation { status: TranslationStatus::Final, .. })).count();
+        let feed_until = |done: &dyn Fn() -> bool| {
+            let waited = std::time::Instant::now();
+            while !done() {
+                assert!(waited.elapsed() < Duration::from_secs(5), "timed out: {:?}", collected.0.lock().unwrap());
+                engine.push_audio(vec![0.1; 800], 16_000);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        feed_until(&|| frames.load(Ordering::SeqCst) > 0);
+        engine.set_paused(true);
+        engine.set_paused(true);
+        feed_until(&|| finals() == 1);
+        let before = frames.load(Ordering::SeqCst);
+        for _ in 0..20 {
+            engine.push_audio(vec![0.1; 800], 16_000);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(frames.load(Ordering::SeqCst), before, "no audio is sent while paused");
+
+        engine.set_paused(false);
+        feed_until(&|| frames.load(Ordering::SeqCst) > before);
+        engine.stop();
+        engine.set_paused(true); // after stop: no effect, no panic
+
+        let events = collected.0.lock().unwrap().clone();
+        assert!(!events.iter().any(|e| matches!(e, CaptionEvent::Error { .. })), "{events:?}");
+        assert_eq!(events.iter().filter(|e| matches!(e, CaptionEvent::Status { .. })).count(), 1, "one connection, no notice: {events:?}");
+        assert_eq!(finals(), 2, "{events:?}");
+        let sessions = history::list(&dir, "").unwrap();
+        assert_eq!((sessions.len(), sessions[0].segment_count), (1, 2), "resume continues the same History session");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

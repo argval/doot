@@ -1,3 +1,4 @@
+import AudioToolbox
 import DootCore
 import XCTest
 
@@ -30,6 +31,75 @@ final class AppModelLifecycleTests: XCTestCase {
     XCTAssertEqual(model.snapshot.phase, .stopping)
     try await until("idle") { model.snapshot.phase == .idle }
     XCTAssertNil(model.snapshot.failure)
+  }
+
+  func testAppleStartNeedsNoKeyAndNeverCountsUsageOrPausesForTheLimit() async throws {
+    let defaults = try throwawayDefaults(), engine = FakeEngine()
+    engine.sent = 3_600
+    let model = AppModel(appleRunner: { _, journal, ready, _ in
+      journal.attach(engine.control)
+      try ready()
+      try Self.waitForCancel(journal)
+    }, defaults: defaults)
+    model.usagePollInterval = .milliseconds(10)
+    model.updatePreferences { $0.speechRoute = .apple; $0.sessionLimitMinutes = 15 }
+    model.loadKeys()
+    XCTAssertFalse(model.keysLoaded, "Apple must not read the Keychain.")
+    XCTAssertTrue(model.geminiKey.isEmpty)
+    XCTAssertFalse(model.saveKeys(), "Apple must not save a key.")
+    model.toggleCapture()
+    try await until("Apple capturing") { model.snapshot.phase == .capturing }
+    try await Task.sleep(for: .milliseconds(40))
+    XCTAssertTrue(model.onDevice)
+    XCTAssertEqual(model.sessionSentSeconds, 0)
+    XCTAssertEqual(model.monthSentSeconds, 0)
+    XCTAssertEqual(model.snapshot.phase, .capturing)
+    model.pause()
+    XCTAssertTrue(engine.paused)
+    model.resume()
+    XCTAssertFalse(engine.paused)
+    model.stop()
+    try await until("idle") { model.snapshot.phase == .idle }
+    XCTAssertEqual(model.monthSentSeconds, 0)
+  }
+
+  func testMissingAppleAssetsOffersSettingsWithoutStartingCapture() async throws {
+    let model = AppModel(appleRunner: { settings, _, _, _ in
+      guard #available(macOS 26, *) else { throw SessionError.settings("Apple captions need macOS 26 or later.") }
+      try AppleRoute.validate(settings, report: AppleLanguageReport(speech: .supported))
+    }, defaults: try throwawayDefaults())
+    model.updatePreferences { $0.speechRoute = .apple }
+    model.toggleCapture()
+    try await until("missing asset failure") { model.snapshot.phase == .failed }
+    XCTAssertTrue(model.snapshot.failure?.message.contains("Download the Apple speech language") == true)
+    XCTAssertNil(model.snapshot.failure?.recovery, "The existing nil recovery opens Settings.")
+    XCTAssertFalse(model.keysLoaded)
+  }
+
+  func testCueDoesNotClearAnUntranslatedLineOrProviderNotice() async throws {
+    let seen = JournalBox()
+    let model = AppModel(runner: { _, journal, ready, _ in
+      seen.journal = journal
+      try ready()
+      try Self.waitForCancel(journal)
+    }, defaults: try throwawayDefaults())
+    model.start()
+    try await until("capturing") { model.snapshot.phase == .capturing }
+    let journal = try XCTUnwrap(seen.journal)
+    for (id, warning) in ["The last line was not translated. It shows the original speech.", "Provider warning."].enumerated() {
+      journal.captureStatus(warning)
+      try await until("notice") { model.snapshot.notice == warning }
+      journal.expectCue("[laughter]")
+      journal.onEvent(event: .sourceFinal(segment: UInt64(id + 1), text: ""))
+      journal.onEvent(event: .translation(segment: UInt64(id + 1), committed: "[laughter]", tentative: "", status: .final, revision: 1))
+      try await until("cue") { model.snapshot.lines.last?.id == UInt64(id + 1) }
+      XCTAssertEqual(model.snapshot.notice, warning)
+    }
+    journal.onEvent(event: .sourceFinal(segment: 3, text: "hello"))
+    journal.onEvent(event: .translation(segment: 3, committed: "Hallo", tentative: "", status: .final, revision: 1))
+    try await until("translated speech clears notice") { model.snapshot.notice == nil }
+    model.stop()
+    try await until("idle") { model.snapshot.phase == .idle }
   }
 
   func testSecondStartWhileActiveIsIgnored() async throws {
@@ -97,6 +167,148 @@ final class AppModelLifecycleTests: XCTestCase {
     try await until("idle") { model.snapshot.phase == .idle }
   }
 
+  func testCaptionLagWindowResetsWhenANewCaptureStarts() async throws {
+    let starts = Counter()
+    let model = AppModel { _, journal, _, _ in
+      starts.increment()
+      if starts.value == 1 {
+        let now = AudioConvertHostTimeToNanos(AudioGetCurrentHostTime())
+        journal.recordCapturedAudio([0.5], nanoseconds: now - 500_000_000, sampleRate: 48_000)
+        journal.onEvent(event: .sourcePartial(segment: 1, text: "hello"))
+      }
+      try Self.waitForCancel(journal)
+    }
+    model.start()
+    try await until("a lag sample") { model.captionLag.count == 1 }
+    model.stop()
+    try await until("idle") { model.snapshot.phase == .idle }
+    model.start()
+    XCTAssertEqual(model.captionLag.count, 0)
+    model.stop()
+    try await until("second idle") { model.snapshot.phase == .idle }
+  }
+
+  /// A model whose fake worker lends `engine` to the journal and reports ready, like the real one.
+  private func pausableModel(_ engine: FakeEngine, defaults: UserDefaults) -> AppModel {
+    let model = AppModel(runner: { _, journal, onReady, _ in
+      journal.attach(engine.control)
+      try onReady()
+      try Self.waitForCancel(journal)
+    }, defaults: defaults)
+    model.usagePollInterval = .milliseconds(10)
+    return model
+  }
+
+  private func throwawayDefaults() throws -> UserDefaults {
+    let name = "doot-tests-\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+    addTeardownBlock { defaults.removePersistentDomain(forName: name) }
+    return defaults
+  }
+
+  func testPauseResumeAndStopFromPaused() async throws {
+    let engine = FakeEngine()
+    let model = pausableModel(engine, defaults: try throwawayDefaults())
+    model.pause()
+    XCTAssertEqual(model.snapshot.phase, .idle, "Nothing runs, so there is nothing to pause.")
+    XCTAssertNil(model.pauseLabel)
+    model.start()
+    XCTAssertNil(model.pauseLabel, "Starting is not capturing yet.")
+    try await until("capturing") { model.snapshot.phase == .capturing }
+    XCTAssertEqual(model.pauseLabel, "Pause Captions")
+    model.togglePause()
+    XCTAssertEqual(model.snapshot.phase, .paused)
+    XCTAssertTrue(engine.paused)
+    XCTAssertEqual(model.pauseLabel, "Resume Captions")
+    XCTAssertEqual(model.captureLabel, "Stop Capturing")
+    XCTAssertTrue(model.languagesLocked, "Settings stay locked while paused.")
+    model.togglePause()
+    XCTAssertEqual(model.snapshot.phase, .capturing)
+    XCTAssertFalse(engine.paused)
+    model.pause()
+    model.stop()
+    XCTAssertEqual(model.snapshot.phase, .stopping)
+    try await until("idle") { model.snapshot.phase == .idle }
+    XCTAssertNil(model.snapshot.failure)
+  }
+
+  func testSampleCaptionsCannotBePaused() {
+    let model = AppModel(runner: { _, _, _, _ in })
+    model.demoTimeScale = 0.01
+    model.startDemo()
+    XCTAssertEqual(model.snapshot.phase, .demo)
+    model.pause()
+    XCTAssertEqual(model.snapshot.phase, .demo)
+    XCTAssertNil(model.pauseLabel)
+    model.stopDemo()
+  }
+
+  func testSessionLimitPausesAndResumeAllowsAnotherFullInterval() async throws {
+    let defaults = try throwawayDefaults()
+    let engine = FakeEngine()
+    let model = pausableModel(engine, defaults: defaults)
+    model.updatePreferences { $0.sessionLimitMinutes = 15 }
+    model.start()
+    try await until("capturing") { model.snapshot.phase == .capturing }
+    engine.sent = 14 * 60
+    try await until("usage read") { model.sessionSentSeconds == 14 * 60 }
+    XCTAssertEqual(model.snapshot.phase, .capturing, "Under the limit, capture continues.")
+    engine.sent = 15 * 60
+    try await until("limit pause") { model.snapshot.phase == .paused }
+    XCTAssertTrue(engine.paused, "The limit pauses the engine, not only the screen.")
+    XCTAssertEqual(model.snapshot.pauseReason, "Session limit reached (15 min). Resume to continue.")
+    model.resume()
+    XCTAssertNil(model.snapshot.pauseReason)
+    engine.sent = 29 * 60
+    try await until("usage read") { model.sessionSentSeconds == 29 * 60 }
+    XCTAssertEqual(model.snapshot.phase, .capturing, "Resume grants a full new interval.")
+    engine.sent = 30 * 60
+    try await until("second limit pause") { model.snapshot.phase == .paused }
+    XCTAssertEqual(model.monthSentSeconds, 30 * 60, "Each sent second is counted once for the month.")
+    model.stop()
+    try await until("idle") { model.snapshot.phase == .idle }
+  }
+
+  func testNoLimitWhenOffAndTheLastSecondsCountAfterStop() async throws {
+    let engine = FakeEngine()
+    let model = pausableModel(engine, defaults: try throwawayDefaults())
+    model.start()
+    try await until("capturing") { model.snapshot.phase == .capturing }
+    engine.sent = 500 * 60
+    try await until("usage read") { model.sessionSentSeconds == 500 * 60 }
+    XCTAssertEqual(model.snapshot.phase, .capturing, "Off means no limit.")
+    model.usagePollInterval = .seconds(60)
+    engine.sent = 500 * 60 + 7
+    model.stop()
+    try await until("idle") { model.snapshot.phase == .idle }
+    XCTAssertEqual(model.monthSentSeconds, 500 * 60 + 7, "The final read happens after the engine stops.")
+  }
+
+  func testEngineRejectionIsShownAsPlainTextAndOffersSettings() async throws {
+    let model = AppModel(runner: { _, _, _, _ in
+      throw EngineError.InvalidSettings(message: "model name is too long")
+    })
+    model.start()
+    try await until("failure") { model.snapshot.phase == .failed }
+    XCTAssertEqual(model.snapshot.failure, CaptionFailure(message: "model name is too long", recovery: nil))
+  }
+
+  func testStartPassesTheModelForTheModeAndTheSilenceGate() async throws {
+    let seen = SettingsBox()
+    let model = AppModel(runner: { settings, _, _, _ in seen.value = settings }, defaults: try throwawayDefaults())
+    model.updatePreferences {
+      $0.translateEnabled = true
+      $0.sourceLanguage = "es"
+      $0.targetLanguage = "en"
+      $0.liveTranslateModel = "live-translate-x"
+      $0.transcribeModel = "transcribe-y"
+    }
+    model.start()
+    try await until("settings") { seen.value != nil }
+    XCTAssertEqual(seen.value?.model, "live-translate-x")
+    XCTAssertEqual(seen.value?.silenceGate, true, "The gate is on by default.")
+  }
+
   func testStillStoppingNoticeNamesTheWait() async throws {
     let release = DispatchSemaphore(value: 0)
     let model = AppModel { _, _, _, _ in release.wait() }
@@ -132,6 +344,32 @@ private final class JournalBox: @unchecked Sendable {
   private let lock = NSLock()
   private var stored: EventJournal?
   var journal: EventJournal? {
+    get { lock.lock(); defer { lock.unlock() }; return stored }
+    set { lock.lock(); stored = newValue; lock.unlock() }
+  }
+}
+
+/// A stand-in for the Rust engine: records pause calls and reports the sent audio that a test sets.
+private final class FakeEngine: @unchecked Sendable {
+  private let lock = NSLock()
+  private var sentValue = 0.0
+  private var pausedValue = false
+  var sent: Double {
+    get { lock.lock(); defer { lock.unlock() }; return sentValue }
+    set { lock.lock(); sentValue = newValue; lock.unlock() }
+  }
+  var paused: Bool { lock.lock(); defer { lock.unlock() }; return pausedValue }
+  var control: EngineControl {
+    EngineControl(
+      setPaused: { [self] value in lock.lock(); pausedValue = value; lock.unlock() },
+      sentSeconds: { [self] in sent })
+  }
+}
+
+private final class SettingsBox: @unchecked Sendable {
+  private let lock = NSLock()
+  private var stored: EngineSettings?
+  var value: EngineSettings? {
     get { lock.lock(); defer { lock.unlock() }; return stored }
     set { lock.lock(); stored = newValue; lock.unlock() }
   }

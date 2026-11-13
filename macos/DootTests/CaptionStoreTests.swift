@@ -4,6 +4,20 @@ import XCTest
 @testable import Doot
 
 final class CaptionStoreTests: XCTestCase {
+  func testCueDoesNotFinishOrReplaceTheOpenSpeechCaption() {
+    for translating in [false, true] {
+      var store = CaptionStore()
+      store.accept(.sourcePartial(segment: 1, text: "speaking"))
+      store.accept(.sourceFinal(segment: 2, text: translating ? "" : "[applause]"))
+      if translating {
+        store.accept(.translation(segment: 2, committed: "[applause]", tentative: "", status: .final, revision: 1))
+      }
+      store.accept(.sourcePartial(segment: 1, text: "speaking continues"))
+      XCTAssertEqual(store.lines.map(\.text), ["speaking continues", "[applause]"])
+      XCTAssertTrue(store.lines[0].isLive)
+      XCTAssertFalse(store.lines[1].isLive)
+    }
+  }
   func testEmptySourceFinalDoesNotCreateABlankLine() {
     var store = CaptionStore()
     store.accept(.sourceFinal(segment: 1, text: ""))

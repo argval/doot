@@ -1,0 +1,54 @@
+import DootCore
+
+/// A scripted run of real `CaptionEvent` values for the sample caption preview. It follows the
+/// engine's event order: source partials, growing tentative translations, then the finals.
+enum DemoCaptions {
+  struct Step {
+    let delay: Duration
+    let event: DootCore.CaptionEvent
+  }
+
+  /// Spanish speech and its English translation. Without translation, the English is the source.
+  private static let lines: [(spanish: String, english: String)] = [
+    ("Buenas noches a todos, y bienvenidos al partido de hoy.", "Good evening everyone, and welcome to today's match."),
+    ("El equipo local necesita una victoria para seguir en la lucha.", "The home team needs a win to stay in the fight."),
+    ("Y ahí va el primer ataque de la noche por la banda derecha.", "And there goes the first attack of the night down the right wing."),
+  ]
+  private static let wordsPerPartial = 2
+  /// Translated words that stay tentative behind the newest words.
+  private static let tentativeWords = 2
+
+  /// Builds the steps for one run. `translating` matches the setting of a real capture.
+  static func script(translating: Bool) -> [Step] {
+    var steps: [Step] = []
+    for (offset, line) in lines.enumerated() {
+      let segment = UInt64(offset + 1)
+      let source = (translating ? line.spanish : line.english).split(separator: " ").map(String.init)
+      let target = line.english.split(separator: " ").map(String.init)
+      var revision: UInt32 = 0
+      var shown = 0
+      var first = true
+      while shown < source.count {
+        shown = min(source.count, shown + wordsPerPartial)
+        let pause: Duration = first ? .milliseconds(offset == 0 ? 600 : 1_300) : .milliseconds(450)
+        first = false
+        steps.append(Step(delay: pause, event: .sourcePartial(segment: segment, text: source[..<shown].joined(separator: " "))))
+        guard translating else { continue }
+        let known = target.count * shown / source.count
+        let committed = max(0, known - tentativeWords)
+        revision += 1
+        steps.append(Step(delay: .milliseconds(120), event: .translation(
+          segment: segment, committed: target[..<committed].joined(separator: " "),
+          tentative: (committed > 0 ? " " : "") + target[committed..<known].joined(separator: " "),
+          status: .tentative, revision: revision)))
+      }
+      steps.append(Step(delay: .milliseconds(500), event: .sourceFinal(segment: segment, text: source.joined(separator: " "))))
+      if translating {
+        steps.append(Step(delay: .milliseconds(250), event: .translation(
+          segment: segment, committed: target.joined(separator: " "), tentative: "",
+          status: .final, revision: revision + 1)))
+      }
+    }
+    return steps
+  }
+}

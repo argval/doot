@@ -35,6 +35,8 @@ pub struct EngineConfig {
     pub history_dir: Option<PathBuf>,
     /// "What's playing?": a show, film, or match name that helps spell names. Empty = none.
     pub context_hint: String,
+    /// Stop sending audio after about 2 s of digital silence (see `audio::Gate`).
+    pub silence_gate: bool,
 }
 
 impl EngineConfig {
@@ -43,7 +45,7 @@ impl EngineConfig {
     pub fn new(src_lang: impl Into<String>, dst_lang: Option<String>, api_key: Secret) -> Self {
         let src_lang = src_lang.into();
         let dst_lang = dst_lang.filter(|dst| !dst.eq_ignore_ascii_case(&src_lang));
-        Self { src_lang, dst_lang, api_key, model: None, history_dir: None, context_hint: String::new() }
+        Self { src_lang, dst_lang, api_key, model: None, history_dir: None, context_hint: String::new(), silence_gate: false }
     }
 }
 
