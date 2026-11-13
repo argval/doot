@@ -22,6 +22,10 @@ struct CaptionPreferences: Codable, Equatable {
   var liveTranslateModel = ""
   var transcribeModel = ""
   var historyRetention = HistoryRetention.forever
+  /// Which service makes the captions. Apple runs on this Mac and needs macOS 26.
+  var speechRoute = SpeechRoute.gemini
+  /// Caption applause, laughter, and music. Experimental, so off by default.
+  var soundCues = false
 
   /// The engine keeps this many characters of the hint.
   static let contextHintLimit = 80
@@ -49,6 +53,8 @@ struct CaptionPreferences: Codable, Equatable {
     transcribeModel = try values.decodeIfPresent(String.self, forKey: .transcribeModel) ?? transcribeModel
     // A retention value from a newer build must not drop the other settings.
     historyRetention = (try? values.decodeIfPresent(HistoryRetention.self, forKey: .historyRetention)) ?? historyRetention
+    speechRoute = (try? values.decodeIfPresent(SpeechRoute.self, forKey: .speechRoute)) ?? speechRoute
+    soundCues = try values.decodeIfPresent(Bool.self, forKey: .soundCues) ?? soundCues
   }
 
   /// Clamps numbers and replaces a language that Gemini Live does not offer with a default.
@@ -57,8 +63,10 @@ struct CaptionPreferences: Codable, Equatable {
     idleOpacity = idleOpacity.isFinite ? min(1, max(0, idleOpacity)) : 0.42
     sourceLanguage = sourceLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
     targetLanguage = targetLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
-    if !CaptionLanguage.codes.contains(sourceLanguage) { sourceLanguage = "en" }
-    if !CaptionLanguage.targetCodes.contains(targetLanguage) { targetLanguage = "de" }
+    if speechRoute == .gemini {
+      if !CaptionLanguage.codes.contains(sourceLanguage) { sourceLanguage = "en" }
+      if !CaptionLanguage.targetCodes.contains(targetLanguage) { targetLanguage = "de" }
+    }
     // Not trimmed here: this runs on every keystroke, and the engine trims the hint.
     if contextHint.count > Self.contextHintLimit { contextHint = String(contextHint.prefix(Self.contextHintLimit)) }
     if !SessionLimit.choices.contains(sessionLimitMinutes) { sessionLimitMinutes = 0 }
@@ -97,6 +105,19 @@ struct CaptionPreferences: Codable, Equatable {
     value.targetLanguage = target.isEmpty ? value.targetLanguage : target
     value.normalize()
     return value
+  }
+}
+
+/// The service that turns captured audio into captions. The raw value is stored in preferences.
+enum SpeechRoute: String, Codable, CaseIterable {
+  case gemini, apple
+
+  var label: String { self == .gemini ? "Gemini Live" : "Apple · On-device · Experimental" }
+
+  /// Apple speech (`SpeechAnalyzer`) needs macOS 26 or later.
+  static var appleAvailable: Bool {
+    if #available(macOS 26, *) { return true }
+    return false
   }
 }
 

@@ -1,12 +1,25 @@
 import AppKit
 import DootCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Runs one blocking capture session on a worker thread. Tests inject a fake for the hardware.
 typealias SessionRunner = @Sendable (
   EngineSettings, EventJournal, @escaping @Sendable () throws -> Void,
   @escaping @Sendable (String) -> Void
 ) throws -> Void
+
+/// Tests replace Apple preparation without loading speech frameworks or language assets.
+typealias HostedSessionRunner = @Sendable (
+  HostedSettings, EventJournal, @escaping @Sendable () throws -> Void,
+  @escaping @Sendable (String) -> Void
+) throws -> Void
+
+/// Tests replace the file worker without opening a panel, speech assets, or a network connection.
+typealias ImportSessionRunner = @Sendable (
+  URL, EngineSettings, SpeechRoute, EventJournal, @escaping @Sendable () throws -> Void,
+  @escaping @Sendable (ImportProgress) -> Void, @escaping @Sendable () -> Void
+) throws -> ImportSessionMatch
 
 /// Owns recording and presentation for the lifetime of the menu bar app.
 @MainActor
@@ -35,6 +48,7 @@ final class AppModel: ObservableObject {
   /// Bumped when a History prune finishes, so the History page reloads its list.
   @Published private(set) var historyRevision = 0
   @Published private(set) var historyPruneError: String?
+  @Published var settingsPage = SettingsPage.setup
   /// Folder for saved sessions. Capture writes it and the History page reads it.
   let historyDirectory: URL
   private let preview: Bool
@@ -49,13 +63,21 @@ final class AppModel: ObservableObject {
   private var logTask: Task<Void, Never>?
   private var demoTask: Task<Void, Never>?
   private var usageTask: Task<Void, Never>?
-  private let runner: SessionRunner
+  private var importProgressTask: Task<Void, Never>?
+  private var importAlert: NSAlert?
+  private let runner: SessionRunner?
+  private let appleRunner: HostedSessionRunner?
+  private let importRunner: ImportSessionRunner?
+  private let offersImportExport: Bool
   private let ledger: UsageLedger
   private let defaults: UserDefaults
   private var limit = SessionLimit()
   /// "Pause after" as it was when the capture started.
   private var limitMinutes = 0
   private var lastSentSeconds = 0.0
+  private var sessionRoute = SpeechRoute.gemini
+  /// Shared by Setup and the overlay. An empty list means no supported language was found yet.
+  @Published private(set) var appleChoices = AppleLanguageChoices(speech: [], translation: [])
   /// How long a stop may take before the UI says what it is waiting for.
   var stopNoticeDelay = Duration.seconds(4)
   /// Scales the pauses of the sample captions. Tests use a small value.
@@ -65,20 +87,40 @@ final class AppModel: ObservableObject {
 
   /// Tests pass a throwaway `defaults` suite and a fixed `now`, so the real defaults stay untouched.
   init(
-    preview: Bool = false, runner: @escaping SessionRunner = AppModel.liveRunner,
-    defaults: UserDefaults = .standard, now: @escaping () -> Date = Date.init
+    preview: Bool = false, runner: SessionRunner? = nil, appleRunner: HostedSessionRunner? = nil,
+    defaults: UserDefaults = .standard, now: @escaping () -> Date = Date.init,
+    importRunner: ImportSessionRunner? = nil, offersImportExport: Bool = true,
+    historyDirectory: URL? = nil
   ) {
     self.preview = preview
     self.runner = runner
+    self.appleRunner = appleRunner
+    self.importRunner = importRunner
+    self.offersImportExport = offersImportExport
     self.defaults = defaults
     ledger = UsageLedger(defaults: defaults, now: now)
-    historyDirectory = URL.applicationSupportDirectory
+    self.historyDirectory = historyDirectory ?? URL.applicationSupportDirectory
       .appending(path: Bundle.main.bundleIdentifier ?? "dev.doot.phase2", directoryHint: .isDirectory)
       .appending(path: "History", directoryHint: .isDirectory)
     preferences = preview ? CaptionPreferences() : CaptionPreferences.load(from: defaults)
   }
 
   var languagesLocked: Bool { snapshot.phase.isRunning || quitting }
+  var onDevice: Bool { (snapshot.phase.isActive ? sessionRoute : preferences.speechRoute) == .apple }
+
+  /// Apple choices are explicit and come from the platform's supported languages.
+  func languageChoices(source: Bool) -> [CaptionLanguage] {
+    guard preferences.speechRoute == .apple else {
+      return CaptionLanguage.choices(allowingAuto: source, transcribing: source && !preferences.translates)
+    }
+    let codes = source ? appleChoices.speech : appleChoices.translation
+    return codes.map { CaptionLanguage(id: $0) }.sorted { $0.label.localizedStandardCompare($1.label) == .orderedAscending }
+  }
+
+  func refreshAppleChoices() async {
+    guard #available(macOS 26, *) else { return }
+    appleChoices = await AppleRoute.choices()
+  }
   var captureLabel: String {
     switch snapshot.phase {
     case .idle, .failed: return "Start Capturing"
@@ -86,6 +128,7 @@ final class AppModel: ObservableObject {
     case .capturing, .paused: return "Stop Capturing"
     case .stopping: return "Stopping…"
     case .demo: return "Stop Preview"
+    case .preparingImport, .importing, .importPaused, .finishingImport: return "Cancel Import"
     }
   }
 
@@ -95,8 +138,8 @@ final class AppModel: ObservableObject {
   /// The menu and overlay label for pause. `nil` when there is nothing to pause or resume.
   var pauseLabel: String? {
     switch snapshot.phase {
-    case .capturing: return "Pause Captions"
-    case .paused: return "Resume Captions"
+    case .capturing, .importing: return "Pause Captions"
+    case .paused, .importPaused: return "Resume Captions"
     default: return nil
     }
   }
@@ -111,6 +154,7 @@ final class AppModel: ObservableObject {
     overlay?.show()
     if !preview {
       loadKeys()
+      if preferences.speechRoute == .apple { Task { await refreshAppleChoices() } }
       shortcut = CaptureShortcut { [weak self] in self?.toggleCapture() }
       if shortcut?.registered == false { message = "⌘⇧D is unavailable. Use the menu bar capture control." }
       pruneHistory()
@@ -137,7 +181,7 @@ final class AppModel: ObservableObject {
   }
 
   func loadKeys() {
-    guard !preview, !languagesLocked else { return }
+    guard preferences.speechRoute == .gemini, !preview, !languagesLocked else { return }
     do {
       geminiKey = try Keychain.read("gemini")
       keysLoaded = true
@@ -150,7 +194,7 @@ final class AppModel: ObservableObject {
 
   @discardableResult
   func saveKeys() -> Bool {
-    guard !preview, keysLoaded, !languagesLocked else { return false }
+    guard preferences.speechRoute == .gemini, !preview, keysLoaded, !languagesLocked else { return false }
     do {
       geminiKey = geminiKey.trimmingCharacters(in: .whitespacesAndNewlines)
       try Keychain.save(geminiKey, account: "gemini")
@@ -166,37 +210,57 @@ final class AppModel: ObservableObject {
     guard !preview, !quitting, snapshot.phase != .stopping else { return }
     if snapshot.phase == .demo { stopDemo(); return }
     if snapshot.phase.isActive { stop(); return }
-    guard keysLoaded, !geminiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-      message = "Save a Gemini API key in Setup before starting."
-      showSettings()
-      return
+    if preferences.speechRoute == .gemini {
+      guard keysLoaded, !geminiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        message = "Save a Gemini API key in Setup before starting."
+        showSettings()
+        return
+      }
+      guard saveKeys() else { message = keyStatus; showSettings(); return }
     }
-    guard saveKeys() else { message = keyStatus; showSettings(); return }
     start()
   }
 
   /// Uses the existing capture worker and preserves the serial callback order on the main queue.
-  func start() {
+  func start(importURL: URL? = nil) {
     // A second session would orphan the first worker and its capture. The sample captions run alone.
     guard !snapshot.phase.isRunning else { return }
+    if let importURL {
+      guard MediaFileReader.isLocalFile(importURL) else { refuseImport(MediaFileError.localFilesOnly.localizedDescription); return }
+      guard preferences.saveHistory else {
+        refuseImport("Turn on Save new caption sessions in History before importing a file.", recovery: .history)
+        return
+      }
+    }
     let id = UUID()
     sessionID = id
     store = CaptionStore()
-    snapshot = SessionSnapshot(phase: .starting)
+    snapshot = SessionSnapshot(phase: importURL == nil ? .starting : .preparingImport)
+    if let importURL { snapshot.fileImport = ImportProgress(name: importURL.lastPathComponent) }
+    if importURL != nil { message = nil }
     eventLog = []
     captionLag = CaptionLagSummary()
     sessionSentSeconds = 0
     lastSentSeconds = 0
     limit = SessionLimit()
     let options = preferences
-    limitMinutes = options.sessionLimitMinutes
+    sessionRoute = options.speechRoute
+    limitMinutes = options.speechRoute == .apple ? 0 : options.sessionLimitMinutes
     let settings = EngineSettings(
       srcLang: options.sourceLanguage, dstLang: options.translates ? options.targetLanguage : nil,
-      apiKey: geminiKey, historyDir: options.saveHistory && !preview ? historyDirectory.path : nil,
+      apiKey: options.speechRoute == .apple ? "" : geminiKey, historyDir: options.saveHistory && !preview ? historyDirectory.path : nil,
       contextHint: options.contextHint, model: options.activeModel, silenceGate: options.silenceGate)
     // A blocked UI drops old display updates instead of queuing work without a bound.
     let events = AsyncStream<DootCore.CaptionEvent>.makeStream(bufferingPolicy: .bufferingNewest(128))
     let logs = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1_000))
+    let fileProgress = AsyncStream<ImportProgress>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    importProgressTask?.cancel()
+    importProgressTask = Task { [weak self] in
+      for await progress in fileProgress.stream {
+        guard let self, self.sessionID == id, !Task.isCancelled else { return }
+        self.snapshot.fileImport = progress
+      }
+    }
     let listener = EventJournal(receiveEvent: { events.continuation.yield($0) }) {
       logs.continuation.yield($0)
     }
@@ -236,51 +300,101 @@ final class AppModel: ObservableObject {
       }
     }
     let runner = runner
+    let appleRunner = appleRunner
+    let importRunner = importRunner
+    let confirmImport: @Sendable (Double) async -> Bool = { [weak self] duration in
+      await self?.confirmGeminiImport(duration: duration, id: id) ?? false
+    }
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       defer {
         events.continuation.finish()
         logs.continuation.finish()
+        fileProgress.continuation.finish()
       }
       var failure: CaptionFailure?
+      var importResult: ImportSessionMatch?
       do {
-        try runner(settings, listener, {
+        let onReady: @Sendable () throws -> Void = {
           DispatchQueue.main.async {
-            guard let self, self.sessionID == id, self.snapshot.phase == .starting else { return }
-            self.snapshot.phase = .capturing
+            guard let self, self.sessionID == id,
+              self.snapshot.phase == .starting || self.snapshot.phase == .preparingImport else { return }
+            self.snapshot.phase = importURL == nil ? .capturing : .importing
             self.snapshot.notice = nil
           }
-        }, { text in
+        }
+        let progress: @Sendable (String) -> Void = { text in
           DispatchQueue.main.async {
             guard let self, self.sessionID == id, self.snapshot.phase != .stopping else { return }
             self.snapshot.notice = text.hasPrefix("Listening") ? nil : text
           }
-        })
+        }
+        if let importURL {
+          let report: @Sendable (ImportProgress) -> Void = { fileProgress.continuation.yield($0) }
+          let finishing: @Sendable () -> Void = {
+            DispatchQueue.main.async {
+              guard let self, self.sessionID == id, self.snapshot.phase != .stopping else { return }
+              self.snapshot.phase = .finishingImport
+            }
+          }
+          if let importRunner {
+            importResult = try importRunner(importURL, settings, options.speechRoute, listener, onReady, report, finishing)
+          } else {
+            importResult = try FileImportSession.run(url: importURL, settings: settings, route: options.speechRoute,
+              journal: listener, soundCues: options.soundCues,
+              confirm: confirmImport, onReady: onReady, progress: report, finishing: finishing)
+          }
+        } else if options.speechRoute == .apple {
+          let hosted = HostedSettings(srcLang: settings.srcLang, dstLang: settings.dstLang, historyDir: settings.historyDir)
+          if let appleRunner { try appleRunner(hosted, listener, onReady, progress) }
+          else { try LiveSession.run(hosted: hosted, journal: listener, onReady: onReady,
+            soundCues: options.soundCues, progress: progress) }
+        } else if let runner { try runner(settings, listener, onReady, progress) }
+        else { try LiveSession.run(settings: settings, journal: listener, onReady: onReady,
+          soundCues: options.soundCues, progress: progress) }
       } catch SessionError.cancelled {
         // Stop releases capture and the engine on this worker before the UI becomes idle.
+      } catch is CancellationError {
+        if !listener.isCancelled { failure = CaptionFailure(message: "The file import was interrupted. Try again.") }
       } catch {
         if listener.isCancelled {
           // After a user stop, a banner would only confuse; the bounded event log keeps the error.
           listener.captureStatus("Stopped with error: \(Self.describe(error))")
         } else if case SessionError.audioAccess(let message) = error {
           failure = CaptionFailure(message: message, recovery: .audioPermissions)
+        } else if case SessionError.settings(let message) = error {
+          failure = CaptionFailure(message: message)
         } else {
           // A rejected setting (for example a model name) is fixed in Settings, not by Retry.
-          var recovery: FailureRecovery? = .retry
+          var recovery: FailureRecovery? = importURL == nil ? .retry : nil
           if case .InvalidSettings? = error as? EngineError { recovery = nil }
           failure = CaptionFailure(message: Self.describe(error), recovery: recovery)
         }
       }
       let completedFailure = failure
-      DispatchQueue.main.async {
+      let completedImport = importResult
+      Task { @MainActor in
         guard let self, self.sessionID == id else { return }
+        await self.eventTask?.value
+        await self.logTask?.value
+        await self.importProgressTask?.value
         self.snapshot.phase = completedFailure == nil ? .idle : .failed
         self.snapshot.notice = nil
         self.snapshot.audioWarning = nil
         self.snapshot.pauseReason = nil
+        self.snapshot.fileImport = nil
         if let completedFailure { self.snapshot.failure = completedFailure }
         // The engine has stopped, so this last read counts everything that was sent.
         self.pollUsage()
         self.journal = nil
+        self.historyRevision += 1
+        if importURL != nil {
+          if listener.isCancelled || (completedImport == nil && completedFailure == nil) {
+            self.snapshot.notice = "Import cancelled. Any captions made so far stay in History."
+            self.message = self.snapshot.notice
+          } else if completedFailure == nil, let completedImport {
+            self.finishImport(completedImport)
+          }
+        }
       }
     }
   }
@@ -296,14 +410,108 @@ final class AppModel: ObservableObject {
   /// Reads the sent audio, adds the new part to this month, and enforces the session limit.
   private func pollUsage() {
     guard let journal else { return }
+    guard sessionRoute == .gemini else { sessionSentSeconds = 0; return }
     let sent = journal.sentSeconds
     if sent > lastSentSeconds {
       ledger.add(sent - lastSentSeconds)
       lastSentSeconds = sent
     }
     if sent != sessionSentSeconds { sessionSentSeconds = sent }
-    if snapshot.phase == .capturing, limit.reached(sent: sent, minutes: limitMinutes) {
+    if (snapshot.phase == .capturing || snapshot.phase == .importing), limit.reached(sent: sent, minutes: limitMinutes) {
       pause(reason: "Session limit reached (\(limitMinutes) min). Resume to continue.")
+    }
+  }
+
+  /// The picker and drop target enter through the same local-file and activity checks.
+  func beginMediaImport(_ url: URL) {
+    guard !quitting else { return }
+    guard MediaFileReader.isLocalFile(url) else { refuseImport(MediaFileError.localFilesOnly.localizedDescription); return }
+    guard !snapshot.phase.isRunning else {
+      message = "Stop capture, the sample preview, or the current import before importing a file."
+      return
+    }
+    guard preferences.saveHistory else {
+      refuseImport("Turn on Save new caption sessions in History before importing a file.", recovery: .history)
+      return
+    }
+    if preferences.speechRoute == .gemini, importRunner == nil,
+      !keysLoaded || geminiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      refuseImport("Save a Gemini API key in Setup before importing a file.")
+      return
+    }
+    if !overlayVisible { toggleOverlay() }
+    start(importURL: url)
+  }
+
+  func chooseMediaFile() {
+    guard !snapshot.phase.isRunning, !quitting else { return }
+    let panel = NSOpenPanel()
+    panel.allowedContentTypes = [.audio, .movie]
+    panel.allowsMultipleSelection = false
+    panel.canChooseDirectories = false
+    panel.prompt = "Import"
+    guard panel.runModal() == .OK, let url = panel.url else { return }
+    beginMediaImport(url)
+  }
+
+  /// Rejects invalid drops without disturbing an active session.
+  @discardableResult
+  func importDroppedFiles(_ urls: [URL]) -> Bool {
+    guard !clickThrough else { return false }
+    guard urls.count == 1, let url = urls.first else {
+      refuseImport("Drop one local audio or video file at a time.")
+      return false
+    }
+    beginMediaImport(url)
+    return MediaFileReader.isLocalFile(url) && snapshot.phase.isImport
+  }
+
+  private func refuseImport(_ text: String, recovery: FailureRecovery? = nil) {
+    message = text
+    guard !snapshot.phase.isRunning else { return }
+    snapshot.phase = .failed
+    snapshot.failure = CaptionFailure(message: text, recovery: recovery)
+  }
+
+  /// This standard alert appears before a network engine or billable audio exists.
+  private func confirmGeminiImport(duration: Double, id: UUID) -> Bool {
+    guard sessionID == id, snapshot.phase == .preparingImport, !quitting else { return false }
+    let alert = NSAlert()
+    alert.messageText = "Import with Gemini Live?"
+    alert.informativeText = "This takes about \(UsageFormat.duration(duration)), as long as the file. Gemini receives and bills this audio."
+    alert.addButton(withTitle: "Import")
+    alert.addButton(withTitle: "Cancel")
+    importAlert = alert
+    defer { importAlert = nil }
+    NSApp.activate(ignoringOtherApps: true)
+    return alert.runModal() == .alertFirstButtonReturn
+  }
+
+  /// Offers subtitles only for an unambiguous new session. Cancelling the panel keeps History.
+  private func finishImport(_ result: ImportSessionMatch) {
+    switch result {
+    case .noTranscript:
+      snapshot.notice = "No transcript was produced. No speech may have been found."
+      message = snapshot.notice
+    case .ambiguous, .noMatch:
+      snapshot.notice = "Captions are in History. The import session could not be identified. Export it from History."
+      message = snapshot.notice
+    case .session(let summary):
+      snapshot.notice = "Import finished. Captions are saved in History."
+      message = snapshot.notice
+      guard offersImportExport, !quitting else { return }
+      let subtitles = SubtitleSavePanel(summary: summary)
+      guard let (url, format) = subtitles.choose() else { return }
+      let directory = historyDirectory.path
+      Task {
+        do {
+          try await HistoryIO.run {
+            let content = try historyExport(dir: directory, id: summary.id, format: format)
+            try content.write(to: url, atomically: true, encoding: .utf8)
+          }
+          message = "Saved \(url.lastPathComponent)."
+        } catch { message = "Could not save subtitles. \(HistoryIO.message(for: error))" }
+      }
     }
   }
 
@@ -328,23 +536,23 @@ final class AppModel: ObservableObject {
   /// Stops sending audio. The core saves the open caption. The same History session continues on
   /// resume. `reason` is shown when Doot, not the user, pauses.
   func pause(reason: String? = nil) {
-    guard snapshot.phase == .capturing, !quitting else { return }
+    guard snapshot.phase == .capturing || snapshot.phase == .importing, !quitting else { return }
     snapshot.pauseReason = reason
-    snapshot.phase = .paused
+    snapshot.phase = snapshot.phase == .importing ? .importPaused : .paused
     journal?.setPaused(true)
   }
 
   /// Sends audio again and grants a full new interval of the session limit.
   func resume() {
-    guard snapshot.phase == .paused, !quitting else { return }
+    guard snapshot.phase.isPaused, !quitting else { return }
     limit.restart(at: journal?.sentSeconds ?? 0)
     snapshot.pauseReason = nil
-    snapshot.phase = .capturing
+    snapshot.phase = snapshot.phase == .importPaused ? .importing : .capturing
     journal?.setPaused(false)
   }
 
   func togglePause() {
-    if snapshot.phase == .paused { resume() } else { pause() }
+    if snapshot.phase.isPaused { resume() } else { pause() }
   }
 
   private func accept(_ event: DootCore.CaptionEvent) {
@@ -358,9 +566,9 @@ final class AppModel: ObservableObject {
         snapshot.notice = connected ? nil : text
         if connected { snapshot.failure = nil }
       }
-    case .translation(_, let committed, _, let status, _) where accepted && status == .final:
+    case .translation(let segment, let committed, _, let status, _) where accepted && status == .final:
       // A translated line shows the service works again, so an old notice is out of date.
-      if snapshot.phase != .stopping { snapshot.notice = nil }
+      if snapshot.phase != .stopping, journal?.isCue(segment: segment) != true { snapshot.notice = nil }
       overlay?.announce(committed)
     default: break
     }
@@ -409,6 +617,10 @@ final class AppModel: ObservableObject {
     snapshot.pauseReason = nil
     snapshot.notice = "Stopping…"
     journal?.cancel()
+    if let importAlert {
+      NSApp.abortModal()
+      importAlert.window.orderOut(nil)
+    }
     // The worker can block in Core Audio or the engine, for example behind a permission prompt.
     let id = sessionID
     Task { [delay = stopNoticeDelay] in
@@ -439,11 +651,15 @@ final class AppModel: ObservableObject {
     switch recovery {
     case .audioPermissions: openAudioPermissions()
     case .retry: toggleCapture()
+    case .history: showSettings(page: .history)
     case nil: showSettings()
     }
   }
 
-  func showSettings() {
+  func showSettings() { showSettings(page: .setup) }
+
+  func showSettings(page: SettingsPage) {
+    settingsPage = page
     if settingsWindow == nil {
       let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 860, height: 620),
         styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
@@ -454,7 +670,7 @@ final class AppModel: ObservableObject {
       window.appearance = NSAppearance(named: .darkAqua)
       window.isReleasedWhenClosed = false
       window.minSize = NSSize(width: 760, height: 520)
-      window.contentViewController = NSHostingController(rootView: DootSettingsView(model: self))
+      window.contentViewController = NSHostingController(rootView: DootSettingsView(model: self, page: page))
       if !preview {
         window.setFrameAutosaveName("DootRustSettings")
         if !window.setFrameUsingName("DootRustSettings") { window.center() }

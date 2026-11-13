@@ -96,6 +96,46 @@ struct HistoryView: View {
                 Text("Saving applies to the next capture. Old sessions are deleted when Doot starts and when you change the period. Sessions stay on this Mac in \(model.historyDirectory.path).")
                     .textSelection(.enabled)
             }
+            Section("Import subtitles") {
+                Button("Choose audio or video…", action: model.chooseMediaFile)
+                    .disabled(model.snapshot.phase.isRunning || model.quitting)
+                    .frame(minHeight: 44)
+                    .accessibilityLabel("Choose a local audio or video file to caption")
+                if !saveHistory {
+                    Text("Turn on Save new caption sessions before importing a file.")
+                        .foregroundStyle(.secondary)
+                    Button("Turn on History") { saveHistory = true }
+                        .frame(minHeight: 44)
+                        .accessibilityLabel("Save new caption sessions")
+                }
+                if let progress = model.snapshot.fileImport {
+                    ProgressView(value: progress.fraction)
+                        .accessibilityLabel("File import progress")
+                    Text(progress.text).textSelection(.enabled)
+                    if model.snapshot.phase.isPaused {
+                        Text(model.snapshot.pauseReason ?? "Import paused. The file waits until you resume.")
+                            .foregroundStyle(.secondary)
+                    } else if model.snapshot.phase == .preparingImport {
+                        Text("Preparing the file…").foregroundStyle(.secondary)
+                    } else if model.snapshot.phase == .finishingImport {
+                        Text("Finishing the last captions…").foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        if let label = model.pauseLabel {
+                            Button(label, action: model.togglePause)
+                                .frame(minHeight: 44).accessibilityLabel(label)
+                        }
+                        Button("Cancel import", action: model.stop)
+                            .disabled(model.snapshot.phase == .stopping)
+                            .frame(minHeight: 44).accessibilityLabel("Cancel file import")
+                    }
+                }
+                if let failure = model.snapshot.failure {
+                    Text(failure.message).foregroundStyle(DootStyle.warning).textSelection(.enabled)
+                }
+                Text("Local files only. Uses the languages and speech route in Setup. Gemini takes as long as the file and bills the audio. Apple runs on this Mac and can finish sooner. Captions stay in History if you cancel.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Section("Saved sessions") {
                 TextField("Search sessions", text: $query, prompt: Text("Search name, language, or caption text"))
                     .labelsHidden()

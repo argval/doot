@@ -9,6 +9,7 @@ pub mod engine;
 pub mod event;
 pub mod gemini;
 pub mod history;
+pub mod hosted;
 pub mod provider;
 pub mod queue;
 pub mod text;

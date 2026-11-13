@@ -149,6 +149,8 @@ fn read(path: &Path) -> Result<HistorySession, HistoryError> {
         }
     }
     let mut summary = summary.ok_or_else(|| HistoryError::Invalid("the session file has no header".into()))?;
+    // A sound cue is saved before a caption that started earlier and is still open. The sort is stable.
+    segments.sort_by_key(|s| s.start_ms);
     summary.title = title;
     summary.segment_count = segments.len() as u32;
     summary.preview = segments.iter().map(caption).find(|t| !t.is_empty()).map(|t| t.chars().take(120).collect()).unwrap_or_default();
@@ -238,6 +240,7 @@ pub fn export(session: &HistorySession, format: ExportFormat) -> String {
     match format {
         ExportFormat::Txt => captions().map(|s| format!("{}\n", normalize(&s.text))).collect::<Vec<_>>().join("\n"),
         // WebVTT differs only in its header, the "." before milliseconds, and cues without numbers.
+        // A caption without a span (a sound cue) shows for 1 s; players stack it over a caption it overlaps.
         ExportFormat::Srt | ExportFormat::Vtt => {
             let vtt = format == ExportFormat::Vtt;
             let cues = captions()
@@ -307,6 +310,26 @@ mod tests {
         delete(&dir, &id).unwrap();
         assert!(matches!(load(&dir, &id), Err(HistoryError::NotFound)));
         assert!(matches!(delete(&dir, &id), Err(HistoryError::NotFound)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rows_saved_out_of_order_load_and_export_in_start_order() {
+        let dir = temp_dir("order");
+        let mut writer = HistoryWriter::new(dir.clone(), "en", None);
+        writer.append(&segment("", "[applause]", 1_500, 1_500)).unwrap(); // saved while "Hello" was open
+        writer.append(&segment("", "Hello", 1_000, 2_500)).unwrap();
+        writer.append(&segment("", "[music]", 1_500, 1_500)).unwrap();
+        let session = load(&dir, &list(&dir, "").unwrap()[0].id).unwrap();
+        let texts: Vec<_> = session.segments.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(texts, ["Hello", "[applause]", "[music]"], "equal start times keep their saved order");
+        assert_eq!(session.summary.preview, "Hello");
+        assert_eq!(export(&session, ExportFormat::Txt), "Hello\n\n[applause]\n\n[music]\n");
+        assert_eq!(
+            export(&session, ExportFormat::Srt),
+            "1\n00:00:01,000 --> 00:00:02,500\nHello\n\n2\n00:00:01,500 --> 00:00:02,500\n[applause]\n\n3\n00:00:01,500 --> 00:00:02,500\n[music]\n"
+        );
+        assert!(export(&session, ExportFormat::Json).find("Hello") < export(&session, ExportFormat::Json).find("[applause]"));
         let _ = fs::remove_dir_all(&dir);
     }
 

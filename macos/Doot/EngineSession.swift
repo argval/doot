@@ -8,11 +8,13 @@ enum SessionError: LocalizedError {
   case failed(String)
   /// Core Audio refused to create the capture. macOS may report a denied permission this way.
   case audioAccess(String)
+  /// A setting must change first, for example a missing language download. Retry cannot help.
+  case settings(String)
 
   var errorDescription: String? {
     switch self {
     case .cancelled: return "Stopped."
-    case .failed(let message), .audioAccess(let message): return message
+    case .failed(let message), .audioAccess(let message), .settings(let message): return message
     }
   }
 }
@@ -105,12 +107,19 @@ struct EngineControl: Sendable {
 final class EventJournal: CaptionListener, @unchecked Sendable {
   static let trackedSegments = 512
   static let maxProblems = 20
+  /// Cues waiting for their event, and cue segments the UI may still ask about.
+  static let trackedCues = trackedSegments
 
   private struct Segment {
     var opened = false
     var sourceFinal = false
     var translationFinal = false
     var revision: UInt32 = 0
+  }
+
+  /// waiting → listening ⇄ paused → finished. Finished retains usage without the engine.
+  private enum ControlState {
+    case waiting, listening(EngineControl), paused(EngineControl), finished(Double)
   }
 
   private let lock = NSLock()
@@ -125,11 +134,13 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
   private var problems: [String] = []
   private var droppedProblems = 0
   private var errors = 0
+  private var lastError: String?
   private var stopped = false
   private var noSignalHandler: (@Sendable (Bool) -> Void)?
   private var lag = CaptionLagWindow()
-  private var control: EngineControl?
-  private var paused = false
+  private var control = ControlState.waiting
+  private var pendingCues: [String] = []
+  private var cueSegments: [UInt64] = []
   private let start = Date()
   private let receive: @Sendable (String) -> Void
   private let receiveEvent: (@Sendable (CaptionEvent) -> Void)?
@@ -163,7 +174,8 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
         state.sourceFinal = true
       }
       sawSourceFinal = true
-      description = "SourceFinal #\(segment)  \(text)\(lagNote(segment, hasText: !text.isEmpty))"
+      let note = !text.isEmpty && takeCue(segment, text) ? "  [sound cue]" : lagNote(segment, hasText: !text.isEmpty)
+      description = "SourceFinal #\(segment)  \(text)\(note)"
     case .translation(let segment, let head, let tail, let status, let revision):
       update(segment) { state in
         state.opened = true
@@ -178,7 +190,9 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
           state.translationFinal = true
         }
       }
-      let note = lagNote(segment, hasText: !head.isEmpty || !tail.isEmpty)
+      // With translation on, a cue arrives as a first and final translation.
+      let cue = status == .final && revision == 1 && takeCue(segment, head)
+      let note = cue ? "  [sound cue]" : lagNote(segment, hasText: !head.isEmpty || !tail.isEmpty)
       description =
         "Translation #\(segment) r\(revision) \(status)  \(head)\(tail.isEmpty ? "" : " ⟨\(tail)⟩")\(note)"
     case .status(let message):
@@ -186,6 +200,7 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
       description = "Status  \(message)"
     case .error(let message):
       errors += 1
+      if Self.isFatal(message) { lastError = message }
       description = "Error  \(message)"
     }
     receive(
@@ -219,6 +234,31 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
     return String(format: "  [caption lag %.0f ms from audible onset]", milliseconds)
   }
 
+  /// Must hold `lock`. True when `text` is a cue that the host announced with `expectCue`.
+  /// A cue is not speech, so it makes no lag sample.
+  private func takeCue(_ segment: UInt64, _ text: String) -> Bool {
+    guard let index = pendingCues.firstIndex(of: text) else { return false }
+    pendingCues.remove(at: index)
+    cueSegments.append(segment)
+    if cueSegments.count > Self.trackedCues { cueSegments.removeFirst() }
+    return true
+  }
+
+  /// The capture worker calls this just before it gives a sound cue to an engine.
+  func expectCue(_ text: String) {
+    lock.lock()
+    defer { lock.unlock() }
+    pendingCues.append(text)
+    if pendingCues.count > Self.trackedCues { pendingCues.removeFirst() }
+  }
+
+  /// True when the segment is a sound cue. The UI keeps its notice for a cue.
+  func isCue(segment: UInt64) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return cueSegments.contains(segment)
+  }
+
   /// Number of segments with live order state. Tests use it to check the bound.
   var trackedSegmentCount: Int {
     lock.lock()
@@ -236,34 +276,38 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
     lock.lock()
     defer { lock.unlock() }
     // Audio heard while paused is not sent, so it must not start a lag sample.
-    guard !paused else { return }
+    if case .paused = control { return }
     lag.recordAudible(first: time(first), last: time(last))
   }
 
   /// The worker calls this once the engine exists. Tests call it to fake an engine.
   func attach(_ control: EngineControl) {
     lock.lock()
-    self.control = control
+    self.control = .listening(control)
     lock.unlock()
   }
 
   /// Pauses or resumes sending audio. Does nothing before `attach`, so the flag stays false.
   func setPaused(_ value: Bool) {
     lock.lock()
-    guard let control else {
+    let active: EngineControl
+    switch control {
+    case .listening(let engine), .paused(let engine): active = engine
+    default:
       lock.unlock()
       return
     }
-    paused = value
+    control = value ? .paused(active) : .listening(active)
     if value { lag.clearOnset() }
     lock.unlock()
-    control.setPaused(value)
+    active.setPaused(value)
   }
 
   var isPaused: Bool {
     lock.lock()
     defer { lock.unlock() }
-    return paused
+    if case .paused = control { return true }
+    return false
   }
 
   /// Seconds of audio sent to the service in this capture. 0 before `attach`.
@@ -271,7 +315,17 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
     lock.lock()
     let control = control
     lock.unlock()
-    return control?.sentSeconds() ?? 0
+    switch control {
+    case .listening(let engine), .paused(let engine): return engine.sentSeconds()
+    case .finished(let seconds): return seconds
+    case .waiting: return 0
+    }
+  }
+
+  /// Releases the stopped consumer and its listener cycle after retaining the last usage read.
+  func detach() {
+    let sent = sentSeconds
+    lock.withLock { control = .finished(sent) }
   }
 
   /// Percentiles of the latest lag samples.
@@ -328,6 +382,17 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
     defer { lock.unlock() }
     return connected
   }
+
+  /// File workers stop on a service error instead of continuing to consume the file.
+  var engineFailure: String? { lock.withLock { lastError } }
+
+  /// True when captions or History cannot continue. The core recovers from its other errors
+  /// ("…; retrying in N s", "Connection lost …; reconnecting").
+  /// ponytail: matches the core's message prefixes; a `fatal` flag on the core event is the upgrade.
+  static func isFatal(_ message: String) -> Bool {
+    message.hasPrefix("Captions stopped:") || message.hasPrefix("Could not save this session to History:")
+  }
+  var hasFinishedCaption: Bool { lock.withLock { sawSourceFinal } }
 
   /// True when every opened segment has its source final and no event came for `quiet` seconds.
   /// A segment may end with a source final and no translation, so the quiet interval stands in

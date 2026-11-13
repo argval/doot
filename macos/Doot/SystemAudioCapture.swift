@@ -4,7 +4,7 @@ import DootCore
 import Foundation
 
 /// Owns the tap on the session worker. The IOProc and its buffer stay entirely in C.
-final class SystemAudioCapture {
+final class SystemAudioCapture: CaptureSource {
   private var tap: AudioObjectID = 0
   private var device: AudioObjectID = 0
   private var ioProc: AudioDeviceIOProcID?
@@ -192,6 +192,18 @@ final class SystemAudioCapture {
   }
 }
 
+/// The shared loop can use a fake tap in tests. No test needs audio permission.
+protocol CaptureSource: AnyObject {
+  var sampleRate: UInt32 { get }
+  var droppedFrames: UInt64 { get }
+  var callbackCount: UInt64 { get }
+  var isRunning: Bool { get }
+  func start() throws
+  @discardableResult func stop() -> String?
+  func read(into samples: inout [Float]) throws -> (count: Int, nanoseconds: UInt64)?
+  func routeChanged() throws -> Bool
+}
+
 /// Batches capture into 50 ms pushes. All FFI work runs on the session worker. The loop restarts
 /// the tap after output changes or callback stalls (see `CaptureSupervisor`) and keeps the
 /// engine connected meanwhile.
@@ -202,30 +214,55 @@ enum LiveSession {
   static func run(
     settings: EngineSettings, journal: EventJournal,
     onReady: @Sendable () throws -> Void = {},
+    soundCues: Bool = false,
     progress: @escaping @Sendable (String) -> Void
+  ) throws {
+    try run(journal: journal, onReady: onReady, makeCue: soundCues ? CaptureDelivery.soundDetector : nil,
+      progress: progress) { _ in
+      progress("Connecting to Gemini Live…")
+      return try GeminiConsumer(settings: settings, journal: journal)
+    }
+  }
+
+  static func run(
+    hosted settings: HostedSettings, journal: EventJournal,
+    onReady: @Sendable () throws -> Void, soundCues: Bool,
+    progress: @escaping @Sendable (String) -> Void
+  ) throws {
+    guard #available(macOS 26, *) else { throw SessionError.settings("Apple captions need macOS 26 or later.") }
+    let makeConsumer = try AppleRoute.prepare(settings, journal: journal, progress: progress)
+    try run(journal: journal, onReady: onReady, makeCue: soundCues ? CaptureDelivery.soundDetector : nil,
+      progress: progress, makeConsumer: makeConsumer)
+  }
+
+  /// Both routes share capture, stale-audio drops, restart supervision, and silence warnings.
+  static func run(
+    journal: EventJournal, capture: any CaptureSource = SystemAudioCapture(),
+    onReady: @Sendable () throws -> Void = {}, makeCue: CaptureDelivery.CueFactory? = nil,
+    progress: @escaping @Sendable (String) -> Void,
+    makeConsumer: (UInt32) throws -> any CaptureConsumer
   ) throws {
     try journal.checkCancellation()
     progress("Requesting system audio access…")
-    let capture = SystemAudioCapture()
-    var activeEngine: Engine?
+    var activeConsumer: CaptureDelivery?
     var dropped: UInt64 = 0
     defer {
       let total = dropped + capture.droppedFrames
       let warning = capture.stop()
-      activeEngine?.stop()
+      activeConsumer?.stop()
+      journal.detach()
       if let warning { journal.captureStatus(warning) }
       journal.captureStatus("Capture stopped. Dropped \(total) audio frames.")
     }
     try capture.start()
     try journal.checkCancellation()
-    progress("Connecting to Gemini Live…")
-    let engine = try Engine(settings: settings, listener: journal)
-    activeEngine = engine
+    let consumer = CaptureDelivery(consumer: try makeConsumer(capture.sampleRate), journal: journal, makeCue: makeCue)
+    activeConsumer = consumer
     journal.attach(EngineControl(
-      setPaused: { engine.setPaused(paused: $0) }, sentSeconds: { engine.sentAudioSeconds() }))
+      setPaused: { consumer.setPaused($0) }, sentSeconds: { consumer.sentSeconds() }))
     var scratch = [Float](repeating: 0, count: Int(DOOT_CAPTURE_CHUNK_FRAMES))
     let connectionDeadline = Date().addingTimeInterval(15)
-    while !journal.isConnected {
+    while try !consumer.ready() {
       try journal.checkCancellation()
       while try capture.read(into: &scratch) != nil {}
       guard Date() < connectionDeadline else {
@@ -310,12 +347,12 @@ enum LiveSession {
             progress("Listening to system audio.")
           }
           if !hadAudible && activity.receivedAudible && warnedQuiet { progress("Listening to system audio.") }
-          try engine.pushAudio(samples: chunk, sampleRate: capture.sampleRate)
+          try consumer.push(chunk, sampleRate: capture.sampleRate)
           pending.removeFirst(chunkSize)
           pendingStart += UInt64(Double(chunkSize) / Double(capture.sampleRate) * 1_000_000_000)
         }
       }
-      if !activity.receivedAudible && listened >= silenceWarningDelay {
+      if !journal.isPaused && !activity.receivedAudible && listened >= silenceWarningDelay {
         if !activity.receivedSignal, !warnedNoSignal {
           // Exact zeros: nothing is playing, or macOS is withholding the audio.
           warnedNoSignal = true

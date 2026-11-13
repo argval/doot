@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 /// Lists the destination app's settings and the terms used by sidebar search.
-private enum SettingsPage: String, CaseIterable, Identifiable {
+enum SettingsPage: String, CaseIterable, Identifiable {
     case setup = "Setup", general = "General", captions = "Captions"
     case history = "History", connection = "Connection", about = "About"
 
@@ -33,10 +33,10 @@ private enum SettingsPage: String, CaseIterable, Identifiable {
     /// Matches page names and the controls that appear on each page.
     func matches(_ query: String) -> Bool {
         let terms: String = switch self {
-        case .setup: "Preview sample captions demo try Gemini API key Keychain language auto detect translate translation target what's playing hint show match names spelling audio permission privacy billing advanced model names Live Translate Transcribe Live"
+        case .setup: "Preview sample captions demo try Gemini Apple on-device experimental speech download languages API key Keychain language auto detect translate translation target what's playing hint show match names spelling audio permission privacy billing advanced model names Live Translate Transcribe Live"
         case .general: "overlay show hide click-through position size reset"
-        case .captions: "appearance preview transparency opacity font text size original speech"
-        case .history: "saved sessions transcript captions save keep retention days delete old search rename copy export txt srt vtt webvtt json"
+        case .captions: "appearance preview transparency opacity font text size original speech sound cues applause laughter music experimental"
+        case .history: "saved sessions transcript captions save keep retention days delete old search rename copy export txt srt vtt webvtt json import file audio video subtitles cancel"
         case .connection: "Core Audio capture status failure notice delay latency lag p50 p95 median events log usage sent minutes month cost estimate price pause after limit session silence gate billing"
         case .about: "Doot version SwiftUI AppKit Rust"
         }
@@ -54,6 +54,11 @@ struct DootSettingsView: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @State private var page: SettingsPage? = .setup
     @State private var search = ""
+
+    init(model: AppModel, page: SettingsPage = .setup) {
+        self.model = model
+        _page = State(initialValue: page)
+    }
 
     private var pages: [SettingsPage] {
         SettingsPage.allCases.filter { $0.matches(search) }
@@ -107,6 +112,14 @@ struct DootSettingsView: View {
         .frame(minWidth: 760, minHeight: 520)
         .onChange(of: search) { _, query in
             if page?.matches(query) != true { page = pages.first }
+        }
+        .onChange(of: model.settingsPage) { _, destination in
+            guard page != destination else { return }
+            search = ""
+            page = destination
+        }
+        .onChange(of: page) { _, destination in
+            if let destination { model.settingsPage = destination }
         }
     }
 
@@ -220,6 +233,13 @@ struct DootSettingsView: View {
                 Text("The preview uses the current overlay appearance. macOS accessibility settings can make the background opaque.")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            Section("Sound cues") {
+                Toggle("Caption applause, laughter, and music", isOn: preference(\.soundCues))
+                    .frame(minHeight: 44)
+                    .accessibilityLabel("Caption applause, laughter, and music")
+                Text("Runs on this Mac. Experimental: it can be wrong on mixed audio. Applies to the next capture.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }
         .formStyle(.grouped)
     }
@@ -228,7 +248,7 @@ struct DootSettingsView: View {
         Form {
             Section("This Mac") {
                 LabeledContent("Capture backend", value: "Core Audio process tap")
-                LabeledContent("Speech service", value: "Gemini Live")
+                LabeledContent("Speech service", value: model.onDevice ? "Apple · On-device" : "Gemini Live")
                 LabeledContent("Capture", value: model.snapshot.phase.rawValue.capitalized)
                 LabeledContent("Caption lag", value: model.captionLag.text)
                 Text("Caption lag is the time from a sound that starts after a short pause to the first text of the next new caption. It uses the latest 40 samples. It does not detect speech. Music before speech makes it too high.")
@@ -244,8 +264,13 @@ struct DootSettingsView: View {
                     .disabled(model.snapshot.phase == .stopping || model.quitting)
             }
             Section {
-                LabeledContent("Sent this session", value: usageText(model.sessionSentSeconds))
+                LabeledContent("Sent this session", value: usageText(model.onDevice ? 0 : model.sessionSentSeconds))
                 LabeledContent("Sent this month", value: usageText(model.monthSentSeconds))
+                if model.onDevice {
+                    Text("On-device: no audio is sent or billed. The monthly total does not grow. The session limit and silence gate apply only to Gemini.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Group {
                 Picker("Pause after", selection: preference(\.sessionLimitMinutes)) {
                     Text("Off").tag(0)
                     ForEach(SessionLimit.choices.dropFirst(), id: \.self) { Text("\($0) minutes").tag($0) }
@@ -261,6 +286,8 @@ struct DootSettingsView: View {
                 }
                 Text("Optional. Enter the price from your Google bill, in your own currency. Doot does not know the price. The cost shown is an estimate: minutes sent times this number.")
                     .font(.caption).foregroundStyle(.secondary)
+                }
+                .disabled(model.onDevice)
             } header: {
                 Text("Usage")
             }
@@ -304,14 +331,16 @@ struct DootSettingsView: View {
 
 /// Edits the key and next-session settings without contacting Gemini.
 @MainActor
-private struct SetupView: View {
+struct SetupView: View {
     @ObservedObject var model: AppModel
     @State private var sourceLanguageOpen = false
     @State private var targetLanguageOpen = false
     @State private var checkedSetup = false
+    @State var advancedExpanded = false
 
     var body: some View {
         Form {
+            if model.preferences.speechRoute == .gemini {
             Section {
                 SecureField("Gemini API key", text: $model.geminiKey)
                     .textContentType(.password).privacySensitive()
@@ -336,11 +365,13 @@ private struct SetupView: View {
                 Text("Gemini receives the system audio during capture. Usage is billed to your Google account.")
             }
             .disabled(model.languagesLocked)
+            }
 
             Section("Your captions") {
                 LabeledContent("Source language") {
                     OverlayLanguagePicker(
                         selection: model.preferences.sourceLanguage, allowingAuto: true, transcribing: !model.preferences.translates,
+                        choices: model.languageChoices(source: true),
                         help: "Source language", disabled: model.languagesLocked,
                         isOpen: $sourceLanguageOpen
                     ) { value in model.updatePreferences { $0.sourceLanguage = value } }
@@ -349,15 +380,23 @@ private struct SetupView: View {
                 LabeledContent("Target language") {
                     OverlayLanguagePicker(
                         selection: model.preferences.targetLanguage, allowingAuto: false,
+                        choices: model.languageChoices(source: false),
                         help: "Target language", disabled: model.languagesLocked || !model.preferences.translateEnabled,
                         isOpen: $targetLanguageOpen
                     ) { value in model.updatePreferences { $0.targetLanguage = value } }
                 }
-                Text("Language changes apply to the next capture. Auto detect lets the service pick the spoken language.")
+                Text(model.preferences.speechRoute == .apple
+                     ? "Choose a supported speech language. Language changes apply to the next capture."
+                     : "Language changes apply to the next capture. Auto detect lets the service pick the spoken language.")
                     .font(.caption).foregroundStyle(.secondary)
+                if model.preferences.speechRoute == .apple, model.preferences.sourceLanguage == "auto" {
+                    Label("Choose a speech language. Apple cannot detect it automatically.", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(DootStyle.warning)
+                }
             }
             .disabled(model.languagesLocked)
 
+            if model.preferences.speechRoute == .gemini {
             Section {
                 TextField("What's playing?", text: preference(\.contextHint), prompt: Text("Real Madrid vs Barcelona"))
             } header: {
@@ -366,13 +405,29 @@ private struct SetupView: View {
                 Text("A show, film, or match name helps Gemini spell names. Applies to the next capture.")
             }
             .disabled(model.languagesLocked)
+            }
 
             Section {
-                DisclosureGroup("Advanced") {
+                DisclosureGroup("Advanced", isExpanded: $advancedExpanded) {
+                    Picker("Speech", selection: preference(\.speechRoute)) {
+                        Text(SpeechRoute.gemini.label).tag(SpeechRoute.gemini)
+                        Text(SpeechRoute.apple.label).tag(SpeechRoute.apple)
+                            .disabled(!SpeechRoute.appleAvailable)
+                    }
+                    .accessibilityLabel("Speech route")
+                    .frame(minHeight: 44)
+                    if !SpeechRoute.appleAvailable {
+                        Text("Apple captions need macOS 26 or later.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if model.preferences.speechRoute == .apple {
+                        if #available(macOS 26, *) { AppleLanguageSettings(model: model) }
+                    } else {
                     TextField("Live Translate model", text: preference(\.liveTranslateModel), prompt: Text("Default"))
                     TextField("Transcribe Live model", text: preference(\.transcribeModel), prompt: Text("Default"))
                     Text("Preview model names change. Leave these empty unless Google renames a model. Doot uses the Live Translate field when translation is on, and the Transcribe Live field when it is off. Applies to the next capture.")
                         .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
             }
             .disabled(model.languagesLocked)
@@ -418,13 +473,24 @@ private struct SetupView: View {
         .onChange(of: model.languagesLocked) { _, locked in
             if locked { sourceLanguageOpen = false; targetLanguageOpen = false }
         }
+        .onChange(of: model.preferences.speechRoute) { _, route in
+            sourceLanguageOpen = false
+            targetLanguageOpen = false
+            if route == .gemini, !model.keysLoaded { model.loadKeys() }
+        }
+        .task { await model.refreshAppleChoices() }
     }
 
     private var setupIssues: [String] {
         var issues: [String] = []
-        if !model.keysLoaded { issues.append("Load the saved key.") }
-        if model.geminiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            issues.append("Enter a Gemini API key.")
+        if model.preferences.speechRoute == .gemini {
+            if !model.keysLoaded { issues.append("Load the saved key.") }
+            if model.geminiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                issues.append("Enter a Gemini API key.")
+            }
+        } else {
+            if !SpeechRoute.appleAvailable { issues.append("Apple captions need macOS 26 or later.") }
+            if model.preferences.sourceLanguage == "auto" { issues.append("Choose a speech language. Apple cannot detect it automatically.") }
         }
         if model.preferences.sourceLanguage.isEmpty { issues.append("Choose a source language.") }
         if model.preferences.translateEnabled && model.preferences.targetLanguage.isEmpty {

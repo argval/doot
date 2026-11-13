@@ -37,6 +37,26 @@ final class CaptionPreferencesTests: XCTestCase {
     XCTAssertEqual(value.liveTranslateModel, "")
     XCTAssertEqual(value.transcribeModel, "")
     XCTAssertEqual(value.historyRetention, .forever)
+    XCTAssertEqual(value.speechRoute, .gemini)
+    XCTAssertFalse(value.soundCues)
+  }
+
+  func testAppleRouteAndCuesRoundTripWithoutReplacingAuto() throws {
+    var preferences = CaptionPreferences()
+    preferences.speechRoute = .apple
+    preferences.soundCues = true
+    preferences.sourceLanguage = "auto"
+    preferences.normalize()
+    let saved = try JSONEncoder().encode(preferences)
+    let back = try JSONDecoder().decode(CaptionPreferences.self, from: saved)
+    XCTAssertEqual(back, preferences)
+    XCTAssertEqual(back.sourceLanguage, "auto", "Setup must ask for a language instead of silently choosing one.")
+    preferences.sourceLanguage = "nb"
+    preferences.normalize()
+    XCTAssertEqual(preferences.sourceLanguage, "nb", "Apple languages must not be limited to Gemini's list.")
+    let future = try JSONDecoder().decode(CaptionPreferences.self, from: Data(#"{"speechRoute":"future","fontSize":31}"#.utf8))
+    XCTAssertEqual(future.speechRoute, .gemini)
+    XCTAssertEqual(future.fontSize, 31)
   }
 
   func testNewPreferencesRoundTripAndBadValuesAreRepaired() throws {

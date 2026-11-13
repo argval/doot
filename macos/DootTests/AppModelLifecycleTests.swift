@@ -33,6 +33,75 @@ final class AppModelLifecycleTests: XCTestCase {
     XCTAssertNil(model.snapshot.failure)
   }
 
+  func testAppleStartNeedsNoKeyAndNeverCountsUsageOrPausesForTheLimit() async throws {
+    let defaults = try throwawayDefaults(), engine = FakeEngine()
+    engine.sent = 3_600
+    let model = AppModel(appleRunner: { _, journal, ready, _ in
+      journal.attach(engine.control)
+      try ready()
+      try Self.waitForCancel(journal)
+    }, defaults: defaults)
+    model.usagePollInterval = .milliseconds(10)
+    model.updatePreferences { $0.speechRoute = .apple; $0.sessionLimitMinutes = 15 }
+    model.loadKeys()
+    XCTAssertFalse(model.keysLoaded, "Apple must not read the Keychain.")
+    XCTAssertTrue(model.geminiKey.isEmpty)
+    XCTAssertFalse(model.saveKeys(), "Apple must not save a key.")
+    model.toggleCapture()
+    try await until("Apple capturing") { model.snapshot.phase == .capturing }
+    try await Task.sleep(for: .milliseconds(40))
+    XCTAssertTrue(model.onDevice)
+    XCTAssertEqual(model.sessionSentSeconds, 0)
+    XCTAssertEqual(model.monthSentSeconds, 0)
+    XCTAssertEqual(model.snapshot.phase, .capturing)
+    model.pause()
+    XCTAssertTrue(engine.paused)
+    model.resume()
+    XCTAssertFalse(engine.paused)
+    model.stop()
+    try await until("idle") { model.snapshot.phase == .idle }
+    XCTAssertEqual(model.monthSentSeconds, 0)
+  }
+
+  func testMissingAppleAssetsOffersSettingsWithoutStartingCapture() async throws {
+    let model = AppModel(appleRunner: { settings, _, _, _ in
+      guard #available(macOS 26, *) else { throw SessionError.settings("Apple captions need macOS 26 or later.") }
+      try AppleRoute.validate(settings, report: AppleLanguageReport(speech: .supported))
+    }, defaults: try throwawayDefaults())
+    model.updatePreferences { $0.speechRoute = .apple }
+    model.toggleCapture()
+    try await until("missing asset failure") { model.snapshot.phase == .failed }
+    XCTAssertTrue(model.snapshot.failure?.message.contains("Download the Apple speech language") == true)
+    XCTAssertNil(model.snapshot.failure?.recovery, "The existing nil recovery opens Settings.")
+    XCTAssertFalse(model.keysLoaded)
+  }
+
+  func testCueDoesNotClearAnUntranslatedLineOrProviderNotice() async throws {
+    let seen = JournalBox()
+    let model = AppModel(runner: { _, journal, ready, _ in
+      seen.journal = journal
+      try ready()
+      try Self.waitForCancel(journal)
+    }, defaults: try throwawayDefaults())
+    model.start()
+    try await until("capturing") { model.snapshot.phase == .capturing }
+    let journal = try XCTUnwrap(seen.journal)
+    for (id, warning) in ["The last line was not translated. It shows the original speech.", "Provider warning."].enumerated() {
+      journal.captureStatus(warning)
+      try await until("notice") { model.snapshot.notice == warning }
+      journal.expectCue("[laughter]")
+      journal.onEvent(event: .sourceFinal(segment: UInt64(id + 1), text: ""))
+      journal.onEvent(event: .translation(segment: UInt64(id + 1), committed: "[laughter]", tentative: "", status: .final, revision: 1))
+      try await until("cue") { model.snapshot.lines.last?.id == UInt64(id + 1) }
+      XCTAssertEqual(model.snapshot.notice, warning)
+    }
+    journal.onEvent(event: .sourceFinal(segment: 3, text: "hello"))
+    journal.onEvent(event: .translation(segment: 3, committed: "Hallo", tentative: "", status: .final, revision: 1))
+    try await until("translated speech clears notice") { model.snapshot.notice == nil }
+    model.stop()
+    try await until("idle") { model.snapshot.phase == .idle }
+  }
+
   func testSecondStartWhileActiveIsIgnored() async throws {
     let calls = Counter()
     let model = AppModel { _, journal, _, _ in

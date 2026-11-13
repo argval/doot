@@ -38,6 +38,12 @@ enum OverlayCaptionClip: Equatable, Sendable {
     case leading(maxLines: Int)
 }
 
+/// Visible heights of the translation and source parts of an overflowing caption. 0 source = hidden.
+struct OverlayCaptionTail: Equatable, Sendable {
+    let translation: Double
+    let source: Double
+}
+
 struct OverlayCaptionPlacement: Equatable, Sendable {
     let index: Int
     let clip: OverlayCaptionClip
@@ -119,6 +125,29 @@ enum OverlayCaptionLayout {
         )
         let measured = ceil(Double(bounds.height))
         return measured.isFinite && measured > 0 ? measured : singleLine
+    }
+
+    /// Splits the visible tail of an overflowing latest caption between its translation and
+    /// its source line. The source keeps its last one or two lines; the translation gets whole
+    /// lines, so no row is cut through. A bar too short for both drops the source.
+    static func tailSplit(
+        maxHeight: Double, lineHeight: Double,
+        sourceHeight: Double, sourceLineHeight: Double, gap: Double
+    ) -> OverlayCaptionTail {
+        let room = maxHeight.isFinite ? max(0, maxHeight) : 0
+        let whole = { (space: Double) -> Double in
+            guard lineHeight > 0, space >= lineHeight else { return max(0, space) }
+            return floor(space / lineHeight + 0.001) * lineHeight
+        }
+        guard sourceHeight > 0, sourceLineHeight > 0, lineHeight > 0 else {
+            return OverlayCaptionTail(translation: whole(room), source: 0)
+        }
+        for sourceLines in [2.0, 1.0] {
+            let source = min(sourceHeight, sourceLines * sourceLineHeight)
+            let translation = whole(room - gap - source)
+            if translation + 0.001 >= lineHeight { return OverlayCaptionTail(translation: translation, source: source) }
+        }
+        return OverlayCaptionTail(translation: whole(room), source: 0)
     }
 
     private static func tail(_ height: Double, _ room: Double) -> OverlayCaptionClip {

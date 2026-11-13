@@ -72,6 +72,7 @@ struct CaptionOverlayView: View {
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: showsChrome)
         .onHover { pointerInside = $0 }
+        .dropDestination(for: URL.self) { urls, _ in model.importDroppedFiles(urls) }
         .onChange(of: model.languagesLocked) { _, locked in
             if locked {
                 sourceLanguageOpen = false
@@ -133,14 +134,15 @@ struct CaptionOverlayView: View {
         let spacing = isLooseScript ? 5.0 : 2.0
         return GeometryReader { geo in
             let textWidth = max(1, Double(geo.size.width) - Self.captionTextInset)
-            let heights = lines.map {
-                let translatedHeight = OverlayCaptionLayout.textHeight(
-                    text: $0.text, width: textWidth,
+            let sources = lines.map {
+                showsOriginal($0) ? OverlayCaptionLayout.textHeight(
+                    text: $0.sourceText, width: textWidth, fontSize: model.preferences.fontSize * 0.7, lineSpacing: 0) : 0
+            }
+            let heights = lines.indices.map {
+                OverlayCaptionLayout.textHeight(
+                    text: lines[$0].text, width: textWidth,
                     fontSize: model.preferences.fontSize, lineSpacing: spacing)
-                return translatedHeight + (showsOriginal($0)
-                    ? 2 + OverlayCaptionLayout.textHeight(
-                        text: $0.sourceText, width: textWidth, fontSize: model.preferences.fontSize * 0.7, lineSpacing: 0)
-                    : 0)
+                    + (sources[$0] > 0 ? 2 + sources[$0] : 0)
             }
             let placements = OverlayCaptionLayout.placements(
                 heights: heights,
@@ -152,7 +154,8 @@ struct CaptionOverlayView: View {
                     clippedCaption(
                         lines[placement.index],
                         clip: placement.clip,
-                        measuredHeight: heights[placement.index])
+                        measuredHeight: heights[placement.index],
+                        sourceHeight: sources[placement.index])
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height, alignment: .bottomLeading)
@@ -176,10 +179,14 @@ struct CaptionOverlayView: View {
             && !line.sourceText.isEmpty && line.sourceText != line.text
     }
 
-    private func clippedCaption(_ line: CaptionLine, clip: OverlayCaptionClip, measuredHeight: Double) -> some View {
+    /// `sourceHeight` is the wrapped height of the source line, or 0 when it is not shown.
+    private func clippedCaption(
+        _ line: CaptionLine, clip: OverlayCaptionClip, measuredHeight: Double, sourceHeight: Double
+    ) -> some View {
         let latest = line.id == model.snapshot.lines.last?.id
         let height: Double
         let alignment: Alignment
+        var tail: OverlayCaptionTail?
         switch clip {
         case .full:
             height = measuredHeight
@@ -188,31 +195,58 @@ struct CaptionOverlayView: View {
             height = min(measuredHeight, Double(maxLines) * captionLineHeight)
             alignment = .topLeading
         case .latestTail(let maxHeight):
-            height = maxHeight
+            // The newest words of both lines stay in view, so the source line does not
+            // vanish once a caption grows taller than the bar.
+            let split = OverlayCaptionLayout.tailSplit(
+                maxHeight: maxHeight, lineHeight: captionLineHeight,
+                sourceHeight: sourceHeight,
+                sourceLineHeight: sourceLineHeight, gap: 2)
+            tail = split
+            height = split.translation + (split.source > 0 ? 2 + split.source : 0)
             alignment = .bottomLeading
         }
+        // An older caption cut to its opening lines has no room for its source line.
+        let showSource = tail.map { $0.source > 0 } ?? (clip == .full && showsOriginal(line))
         return Color.clear
             .frame(maxWidth: .infinity)
             .frame(height: max(1, CGFloat(height)))
             .overlay(alignment: alignment) {
-                // When a row overflows, keep the newest translated words in view,
-                // not the smaller original-language line below them.
-                captionBody(line, showSource: clip == .full && showsOriginal(line))
+                captionBody(line, showSource: showSource, tail: tail)
             }
             .clipped()
     }
 
-    private func captionBody(_ line: CaptionLine, showSource: Bool) -> some View {
+    private var sourceLineHeight: Double {
+        let font = NSFont.systemFont(ofSize: model.preferences.fontSize * 0.7)
+        return Double(font.ascender - font.descender + font.leading)
+    }
+
+    /// Shows only the newest lines of `content` that fit in `height`; `nil` shows all of it.
+    @ViewBuilder
+    private func newestLines<Content: View>(_ content: Content, height: Double?) -> some View {
+        if let height {
+            Color.clear
+                .frame(maxWidth: .infinity)
+                .frame(height: max(1, CGFloat(height)))
+                .overlay(alignment: .bottomLeading) { content }
+                .clipped()
+        } else {
+            content
+        }
+    }
+
+    /// `tail` limits each part to its newest lines; `nil` shows both parts whole.
+    private func captionBody(_ line: CaptionLine, showSource: Bool, tail: OverlayCaptionTail? = nil) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            captionText(line)
+            newestLines(captionText(line)
                 .font(.system(size: model.preferences.fontSize, weight: .medium))
                 .lineSpacing(isLooseScript ? 5 : 2)
-                .fixedSize(horizontal: false, vertical: true)
+                .fixedSize(horizontal: false, vertical: true), height: tail?.translation)
             if showSource {
-                Text(line.sourceText)
+                newestLines(Text(line.sourceText)
                     .font(.system(size: model.preferences.fontSize * 0.7))
                     .foregroundStyle(DootStyle.ink.opacity(0.6))
-                    .fixedSize(horizontal: false, vertical: true)
+                    .fixedSize(horizontal: false, vertical: true), height: tail?.source)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -264,6 +298,9 @@ struct CaptionOverlayView: View {
     /// Buttons that match what the user can do: permission problems open Privacy settings.
     private func actions(for failure: CaptionFailure) -> [OverlayStatusAction] {
         switch failure.recovery {
+        case .history:
+            return [OverlayStatusAction(title: "History", label: "Open History settings",
+                                        run: { model.recover(.history) }, minimumHeight: 44)]
         case .audioPermissions:
             var list = [OverlayStatusAction(title: "Privacy Settings", label: "Open Privacy Settings",
                                             run: { model.recover(.audioPermissions) })]
@@ -281,10 +318,13 @@ struct CaptionOverlayView: View {
 
     private func statusRow(_ message: String, lineLimit: Int = 2) -> some View {
         let busy = model.snapshot.phase == .starting || model.snapshot.phase == .stopping
+            || model.snapshot.phase == .preparingImport || model.snapshot.phase == .finishingImport
+        let actions = model.snapshot.fileImport == nil ? [] : [OverlayStatusAction(
+            title: "Cancel", label: "Cancel file import", run: model.stop, minimumHeight: 44)]
         return OverlayStatusRow(message: message,
                                 symbol: model.clickThrough ? "cursorarrow.slash"
-                                    : (model.snapshot.phase == .paused ? "pause.fill" : "ellipsis"),
-                                busy: busy, lineLimit: lineLimit)
+                                    : (model.snapshot.phase.isPaused ? "pause.fill" : "ellipsis"),
+                                busy: busy, lineLimit: lineLimit, actions: actions)
             .padding(.trailing, OverlayMetrics.resizeHandle)
     }
 
@@ -304,6 +344,7 @@ struct CaptionOverlayView: View {
                     selection: model.preferences.sourceLanguage,
                     allowingAuto: true,
                     transcribing: !model.preferences.translates,
+                    choices: model.languageChoices(source: true),
                     help: "Speech language",
                     disabled: model.languagesLocked,
                     isOpen: $sourceLanguageOpen
@@ -315,6 +356,7 @@ struct CaptionOverlayView: View {
                 OverlayLanguagePicker(
                 selection: model.preferences.targetLanguage,
                 allowingAuto: false,
+                choices: model.languageChoices(source: false),
                 help: "Translate to",
                 disabled: model.languagesLocked,
                 isOpen: $targetLanguageOpen
@@ -334,7 +376,7 @@ struct CaptionOverlayView: View {
                       || model.quitting)
             if let pauseLabel = model.pauseLabel {
                 Button(action: model.togglePause) {
-                    Image(systemName: model.snapshot.phase == .paused ? "play.fill" : "pause.fill")
+                    Image(systemName: model.snapshot.phase.isPaused ? "play.fill" : "pause.fill")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(DootStyle.accent)
                 }
@@ -367,6 +409,16 @@ struct CaptionOverlayView: View {
     }
 
     private var status: String? {
+        if let progress = model.snapshot.fileImport {
+            let prefix = switch model.snapshot.phase {
+            case .preparingImport: "Preparing · "
+            case .finishingImport: "Finishing captions · "
+            case .importPaused: (model.snapshot.pauseReason ?? "Paused") + " · "
+            case .stopping: "Cancelling · "
+            default: ""
+            }
+            return prefix + progress.text
+        }
         if model.clickThrough { return "Click-through enabled · Use the menu bar to unlock" }
         switch model.snapshot.phase {
         case .starting: return "Starting captions…"
@@ -401,6 +453,7 @@ struct OverlayStatusAction {
     let title: String
     let label: String
     let run: () -> Void
+    var minimumHeight: CGFloat = 0
 }
 
 /// Status stays in the layout, so it cannot cover the newest caption.
@@ -436,6 +489,7 @@ struct OverlayStatusRow: View {
                     .foregroundStyle(DootStyle.ink)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 2)
+                    .frame(minHeight: action.minimumHeight)
                     .background(DootStyle.ink.opacity(0.1), in: Capsule())
                     .contentShape(Capsule())
                     .accessibilityLabel(action.label)
@@ -470,6 +524,7 @@ struct OverlayLanguagePicker: View {
     let allowingAuto: Bool
     /// Translation is off, so only languages Transcribe Live lists are offered.
     var transcribing = false
+    var choices: [CaptionLanguage]?
     let help: String
     let disabled: Bool
     @Binding var isOpen: Bool
@@ -478,7 +533,7 @@ struct OverlayLanguagePicker: View {
     @FocusState private var searchFocused: Bool
 
     private var results: [CaptionLanguage] {
-        CaptionLanguage.choices(allowingAuto: allowingAuto, transcribing: transcribing)
+        (choices ?? CaptionLanguage.choices(allowingAuto: allowingAuto, transcribing: transcribing))
             .filter { $0.matches(query) }
     }
 
