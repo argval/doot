@@ -317,7 +317,7 @@ private struct SetupView: View {
             Section("Your captions") {
                 LabeledContent("Source language") {
                     OverlayLanguagePicker(
-                        selection: model.preferences.sourceLanguage, allowingAuto: true,
+                        selection: model.preferences.sourceLanguage, allowingAuto: true, transcribing: !model.preferences.translates,
                         help: "Source language", disabled: model.languagesLocked,
                         isOpen: $sourceLanguageOpen
                     ) { value in model.updatePreferences { $0.sourceLanguage = value } }

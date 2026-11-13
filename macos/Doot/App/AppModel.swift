@@ -241,6 +241,8 @@ final class AppModel: ObservableObject {
         if connected { snapshot.failure = nil }
       }
     case .translation(_, let committed, _, let status, _) where accepted && status == .final:
+      // A translated line shows the service works again, so an old notice is out of date.
+      if snapshot.phase != .stopping { snapshot.notice = nil }
       overlay?.announce(committed)
     default: break
     }

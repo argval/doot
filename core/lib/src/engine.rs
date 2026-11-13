@@ -10,7 +10,7 @@ use crate::audio::{Chunk, run_audio};
 use crate::captions::Captions;
 use crate::config::EngineConfig;
 use crate::event::{CaptionEvent, CaptionListener};
-use crate::gemini::GeminiLive;
+use crate::gemini::{FLUSH_CAP, GeminiLive};
 use crate::provider::{ProviderConnection, ProviderError, ProviderEvent, SpeechProvider, Timed};
 use crate::queue::DropOldest;
 use std::sync::{Arc, Mutex};
@@ -64,13 +64,14 @@ impl Engine {
         self.ingest.push(Chunk { samples, sample_rate });
     }
 
-    /// Stops the pipeline. The open caption is finished and saved first.
-    /// Blocks up to 2 s. Do not call from inside an async runtime.
+    /// Stops the pipeline. The open caption gets its last words (up to
+    /// `FLUSH_CAP`), then is finished and saved. Blocks up to 4 s. Do not call
+    /// from inside an async runtime.
     pub fn stop(&self) {
         self.ingest.close();
         let taken = self.runtime.lock().ok().and_then(|mut r| r.take());
         if let Some((runtime, dispatcher)) = taken {
-            let _ = runtime.block_on(async { timeout(Duration::from_millis(1_500), dispatcher).await });
+            let _ = runtime.block_on(async { timeout(FLUSH_CAP + Duration::from_millis(500), dispatcher).await });
             runtime.shutdown_timeout(Duration::from_millis(500));
         }
     }

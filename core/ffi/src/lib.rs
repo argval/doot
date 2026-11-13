@@ -82,6 +82,12 @@ pub fn connected_status() -> String {
     doot_core::CONNECTED.into()
 }
 
+/// False for a source language that needs translation on (Transcribe Live does not list it).
+#[uniffi::export]
+pub fn transcribe_live_supports(language: String) -> bool {
+    doot_core::gemini::transcribe_live_supports(&language)
+}
+
 // ---------- settings ----------
 
 /// What the app can set. No `Debug`: this record holds the API key.
@@ -187,8 +193,8 @@ impl Engine {
         Ok(())
     }
 
-    /// Stops the pipeline (blocks up to 2 s). The open caption is finished and
-    /// saved first. Safe to call twice. Called from inside `on_event` it cannot
+    /// Stops the pipeline (blocks up to 4 s). The open caption gets its last
+    /// words, then is finished and saved. Safe to call twice. Called from inside `on_event` it cannot
     /// block the engine's own thread, so it stops on a helper thread and returns at once.
     pub fn stop(&self) {
         stop_off_runtime(&self.inner);

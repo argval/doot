@@ -7,6 +7,9 @@ use crate::history::{HistorySegment, HistoryWriter};
 use crate::provider::ProviderEvent;
 use tokio::time::Instant;
 
+/// Status for a line that ended with source text only. The app clears it at the next translated line.
+pub const UNTRANSLATED: &str = "Gemini did not translate the last line. It shows the original speech.";
+
 struct Open {
     id: u64,
     source: String,
@@ -69,6 +72,7 @@ impl Captions {
                 } else {
                     if translation.is_empty() {
                         tracing::warn!(segment, "the speech service finished a line without a translation");
+                        out.push(CaptionEvent::Status { message: UNTRANSLATED.into() });
                     } else {
                         let committed = translation.clone();
                         out.push(CaptionEvent::Translation { segment, committed, tentative: String::new(), status: TranslationStatus::Final, revision });
@@ -131,8 +135,11 @@ mod tests {
             vec![CaptionEvent::SourceFinal { segment: 1, text: "Hola mundo.".into() }, translation(1, "Hello world.", Final, 3)],
             "the source final comes before the final translation"
         );
-        // A final without a partial still gets its own segment; a missing translation is no error.
-        assert_eq!(captions.apply(done("ruido", "")), vec![CaptionEvent::SourceFinal { segment: 2, text: "ruido".into() }]);
+        // A final without a partial still gets its own segment; a missing translation is a status, not an error.
+        assert_eq!(
+            captions.apply(done("ruido", "")),
+            vec![CaptionEvent::SourceFinal { segment: 2, text: "ruido".into() }, CaptionEvent::Status { message: UNTRANSLATED.into() }]
+        );
         assert_eq!(captions.apply(ProviderEvent::Warning("slow".into())), vec![CaptionEvent::Status { message: "slow".into() }]);
     }
 
