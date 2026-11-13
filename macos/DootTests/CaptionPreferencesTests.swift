@@ -21,6 +21,70 @@ final class CaptionPreferencesTests: XCTestCase {
     XCTAssertEqual(value.contextHint, "")
   }
 
+  func testPreferencesSavedBeforeThisChangeKeepTheirValuesAndGetNewDefaults() throws {
+    let old = """
+      {"sourceLanguage":"fr","targetLanguage":"it","translateEnabled":true,"showOriginalText":true,
+       "fontSize":30,"idleOpacity":0.6,"saveHistory":false,"contextHint":"Le Tour"}
+      """
+    let value = try JSONDecoder().decode(CaptionPreferences.self, from: Data(old.utf8))
+    XCTAssertEqual(value.sourceLanguage, "fr")
+    XCTAssertEqual(value.targetLanguage, "it")
+    XCTAssertFalse(value.saveHistory)
+    XCTAssertEqual(value.contextHint, "Le Tour")
+    XCTAssertTrue(value.silenceGate)
+    XCTAssertEqual(value.sessionLimitMinutes, 0)
+    XCTAssertNil(value.costPerMinute, "Doot never fills in a price.")
+    XCTAssertEqual(value.liveTranslateModel, "")
+    XCTAssertEqual(value.transcribeModel, "")
+    XCTAssertEqual(value.historyRetention, .forever)
+  }
+
+  func testNewPreferencesRoundTripAndBadValuesAreRepaired() throws {
+    var value = CaptionPreferences()
+    value.silenceGate = false
+    value.sessionLimitMinutes = 60
+    value.costPerMinute = 0.5
+    value.historyRetention = .month
+    let back = try JSONDecoder().decode(CaptionPreferences.self, from: JSONEncoder().encode(value))
+    XCTAssertEqual(back, value)
+    value.sessionLimitMinutes = 45
+    value.costPerMinute = -1
+    value.normalize()
+    XCTAssertEqual(value.sessionLimitMinutes, 0)
+    XCTAssertNil(value.costPerMinute)
+    let future = #"{"fontSize":31,"historyRetention":365}"#
+    let kept = try JSONDecoder().decode(CaptionPreferences.self, from: Data(future.utf8))
+    XCTAssertEqual(kept.fontSize, 31, "An unknown retention value must not drop other settings.")
+    XCTAssertEqual(kept.historyRetention, .forever)
+  }
+
+  func testRetentionMapsToDaysAndOnlyAShorterPeriodNeedsConfirmation() {
+    XCTAssertEqual(HistoryRetention.allCases.map(\.rawValue), [0, 7, 30, 90])
+    XCTAssertTrue(HistoryRetention.week.needsConfirmation(replacing: .forever))
+    XCTAssertTrue(HistoryRetention.week.needsConfirmation(replacing: .month))
+    XCTAssertFalse(HistoryRetention.quarter.needsConfirmation(replacing: .week), "A longer period deletes nothing.")
+    XCTAssertFalse(HistoryRetention.forever.needsConfirmation(replacing: .week))
+    XCTAssertFalse(HistoryRetention.week.needsConfirmation(replacing: .week))
+  }
+
+  func testModelFieldFollowsTheModeAndIsTrimmedAndCapped() {
+    var value = CaptionPreferences()
+    value.liveTranslateModel = "translate-x"
+    value.transcribeModel = " transcribe-y "
+    XCTAssertEqual(value.activeModel, "transcribe-y".trimmingCharacters(in: .whitespaces), "Translation is off.")
+    value.translateEnabled = true
+    value.sourceLanguage = "es"
+    value.targetLanguage = "en"
+    XCTAssertEqual(value.activeModel, "translate-x")
+    value.liveTranslateModel = "  "
+    XCTAssertNil(value.activeModel, "A blank field means the default model.")
+    value.transcribeModel = String(repeating: "m", count: 150)
+    value.normalize()
+    XCTAssertEqual(value.transcribeModel.count, CaptionPreferences.modelNameLimit)
+    value.translateEnabled = false
+    XCTAssertEqual(value.activeModel?.count, CaptionPreferences.modelNameLimit)
+  }
+
   func testTranslatingIntoTheSpokenLanguageOnlyTranscribes() {
     var value = CaptionPreferences()
     value.translateEnabled = true

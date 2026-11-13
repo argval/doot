@@ -32,6 +32,7 @@ pub enum CaptionEvent {
 pub enum ExportFormat {
     Txt,
     Srt,
+    Vtt,
     Json,
 }
 
@@ -102,6 +103,12 @@ pub struct EngineSettings {
     /// "What's playing?": a show, film, or match name. Helps Gemini spell names.
     #[uniffi(default)]
     pub context_hint: Option<String>,
+    /// Replaces the default Gemini model. `None`, empty, or blank = the default.
+    #[uniffi(default)]
+    pub model: Option<String>,
+    /// Stop sending audio after about 2 s of digital silence; resume when sound returns.
+    #[uniffi(default = false)]
+    pub silence_gate: bool,
 }
 
 /// Messages name the bad field, never its value, so keys cannot leak into logs.
@@ -127,6 +134,8 @@ fn check_lang(field: &str, value: &str) -> Result<(), EngineError> {
 
 /// Longest hint accepted before it is cut to the core's 80 characters (doot's limit).
 const MAX_HINT_CHARS: usize = 200;
+/// Longest model name accepted.
+const MAX_MODEL_CHARS: usize = 100;
 
 /// History lives in a folder the app names with an absolute path.
 fn check_dir(dir: &str) -> Option<&Path> {
@@ -153,9 +162,17 @@ impl EngineSettings {
         if hint.chars().count() > MAX_HINT_CHARS || hint.chars().any(|c| c.is_control() && !c.is_whitespace()) {
             return Err(invalid(format!("context_hint must be at most {MAX_HINT_CHARS} characters of text")));
         }
+        let model = self.model.map(|m| m.trim().to_owned()).filter(|m| !m.is_empty());
+        if let Some(m) = &model
+            && (m.chars().count() > MAX_MODEL_CHARS || m.chars().any(char::is_control))
+        {
+            return Err(invalid(format!("model must be at most {MAX_MODEL_CHARS} characters with no control characters")));
+        }
         let mut config = EngineConfig::new(src_lang, dst_lang, Secret::new(self.api_key));
         config.history_dir = history_dir;
         config.context_hint = doot_core::config::normalize_hint(&hint);
+        config.model = model;
+        config.silence_gate = self.silence_gate;
         Ok(config)
     }
 }
@@ -191,6 +208,18 @@ impl Engine {
         }
         self.inner.push_audio(samples, sample_rate);
         Ok(())
+    }
+
+    /// Pauses or resumes sending audio. On pause the open caption gets its last words
+    /// and is saved, as on Stop. Audio pushed while paused is dropped. Never blocks;
+    /// safe to call repeatedly and after `stop`.
+    pub fn set_paused(&self, paused: bool) {
+        self.inner.set_paused(paused);
+    }
+
+    /// Seconds of audio sent to Gemini since start, across reconnects: what is billed.
+    pub fn sent_audio_seconds(&self) -> f64 {
+        self.inner.sent_audio_seconds()
     }
 
     /// Stops the pipeline (blocks up to 4 s). The open caption gets its last
@@ -267,6 +296,13 @@ pub fn history_delete(dir: String, id: String) -> Result<(), HistoryError> {
     Ok(history::delete(history_dir(&dir)?, &id)?)
 }
 
+/// Deletes sessions that started more than `max_age_days` days ago and returns
+/// how many it deleted. 0 deletes nothing. A missing folder returns 0.
+#[uniffi::export]
+pub fn history_prune(dir: String, max_age_days: u32) -> Result<u32, HistoryError> {
+    Ok(history::prune(history_dir(&dir)?, max_age_days, history::now_ms())?)
+}
+
 /// The session as text in the given format, for the app to save.
 #[uniffi::export]
 pub fn history_export(dir: String, id: String, format: ExportFormat) -> Result<String, HistoryError> {
@@ -279,7 +315,7 @@ mod tests {
     use std::sync::Mutex;
 
     fn settings() -> EngineSettings {
-        EngineSettings { src_lang: " es ".into(), dst_lang: Some("en".into()), api_key: "gemini-secret-key".into(), history_dir: Some("/tmp/doot-history".into()), context_hint: Some(" El\n Clásico ".into()) }
+        EngineSettings { src_lang: " es ".into(), dst_lang: Some("en".into()), api_key: "gemini-secret-key".into(), history_dir: Some("/tmp/doot-history".into()), context_hint: Some(" El\n Clásico ".into()), model: None, silence_gate: false }
     }
 
     #[test]
@@ -290,6 +326,11 @@ mod tests {
         assert_eq!(config.history_dir.as_deref(), Some(Path::new("/tmp/doot-history")));
         assert_eq!(config.model, None, "the provider default model is kept");
         assert_eq!(config.context_hint, "El Clásico");
+        assert!(!config.silence_gate);
+
+        let custom = EngineSettings { model: Some(" gemini-x ".into()), silence_gate: true, ..settings() }.into_config().unwrap();
+        assert_eq!((custom.model.as_deref(), custom.silence_gate), (Some("gemini-x"), true));
+        assert_eq!(EngineSettings { model: Some(" \t ".into()), ..settings() }.into_config().unwrap().model, None, "a blank model is the default");
 
         let plain = EngineSettings { dst_lang: Some("  ".into()), history_dir: None, ..settings() }.into_config().unwrap();
         assert_eq!((plain.dst_lang, plain.history_dir), (None, None), "a blank target means transcription only");
@@ -297,7 +338,7 @@ mod tests {
 
     #[test]
     fn bad_settings_are_rejected_without_leaking_the_key() {
-        let cases: [fn(&mut EngineSettings); 7] = [
+        let cases: [fn(&mut EngineSettings); 9] = [
             |s| s.api_key = "gemini-secret key".into(),
             |s| s.api_key = "gemini-secret-key\n".into(),
             |s| s.src_lang = "".into(),
@@ -305,6 +346,8 @@ mod tests {
             |s| s.history_dir = Some("relative/gemini-secret-key".into()),
             |s| s.context_hint = Some("gemini-secret\u{0}".into()),
             |s| s.context_hint = Some("gemini-secret".repeat(20)),
+            |s| s.model = Some("gemini-secret\u{7}".into()),
+            |s| s.model = Some("gemini-secret".repeat(10)),
         ];
         for edit in cases {
             let mut s = settings();
@@ -325,7 +368,9 @@ mod tests {
         assert_eq!(history_list(dir.clone(), String::new()).unwrap(), Vec::new(), "a missing folder is an empty History");
         assert!(matches!(history_load(dir.clone(), "../x".into()), Err(HistoryError::Invalid { .. })));
         assert!(matches!(history_export(dir.clone(), "1".into(), ExportFormat::Srt), Err(HistoryError::NotFound)));
-        assert!(matches!(history_delete(dir, "1".into()), Err(HistoryError::NotFound)));
+        assert!(matches!(history_delete(dir.clone(), "1".into()), Err(HistoryError::NotFound)));
+        assert_eq!(history_prune(dir, 30).unwrap(), 0, "a missing folder has nothing to prune");
+        assert!(matches!(history_prune("relative".into(), 30), Err(HistoryError::Invalid { .. })));
     }
 
     struct Recorder(Mutex<Vec<CaptionEvent>>);

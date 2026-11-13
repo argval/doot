@@ -4,8 +4,12 @@ use crate::provider::Timed;
 use crate::queue::DropOldest;
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Resampler};
+use std::collections::VecDeque;
+use std::mem::replace;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 pub const SAMPLE_RATE: u32 = 16_000;
@@ -83,18 +87,96 @@ impl To16k {
     }
 }
 
-/// Drains `ingest`, resamples, and forwards 16 kHz audio to the provider queue.
+/// Root mean square level of a chunk. 0 for an empty chunk.
+pub fn rms(samples: &[f32]) -> f32 {
+    (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32).sqrt()
+}
+
+// ponytail: the three silence gate values are calibration guesses, not yet tuned
+// on real audio. The level is far below speech (-40 dBFS): it is meant to catch
+// "nothing is playing", not quiet speech.
+/// A chunk below this level (about -54 dBFS) is quiet.
+const GATE_RMS: f32 = 0.002;
+/// Quiet this long closes the gate. Clearly longer than Gemini's 700 ms end of
+/// speech, so the open caption finishes first.
+const GATE_CLOSE_SAMPLES: usize = 2 * SAMPLE_RATE as usize;
+/// Quiet audio kept while closed and sent first on reopening, so the first word is not clipped.
+const GATE_PREROLL_SAMPLES: usize = SAMPLE_RATE as usize / 2;
+
+/// Decides which audio leaves the machine. It closes on a pause, or (with the
+/// silence gate on) after `GATE_CLOSE_SAMPLES` of quiet audio. Closing emits one
+/// end marker (a frame with no samples); audio after a pause, or audible audio, reopens it.
+pub struct Gate {
+    silence_gate: bool,
+    closed: bool,
+    quiet: usize,
+    preroll: VecDeque<Timed>,
+    preroll_samples: usize,
+}
+
+impl Gate {
+    pub fn new(silence_gate: bool) -> Self {
+        Self { silence_gate, closed: false, quiet: 0, preroll: VecDeque::new(), preroll_samples: 0 }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// The frames to send for one chunk. While `paused`, `frame` is ignored and nothing is kept.
+    pub fn push(&mut self, paused: bool, frame: Timed) -> Vec<Timed> {
+        if paused {
+            self.quiet = 0;
+            self.preroll.clear();
+            self.preroll_samples = 0;
+            return self.close();
+        }
+        if frame.1.is_empty() {
+            return Vec::new();
+        }
+        let quiet = self.silence_gate && rms(&frame.1) < GATE_RMS;
+        if self.closed {
+            if quiet {
+                self.preroll_samples += frame.1.len();
+                self.preroll.push_back(frame);
+                while self.preroll_samples > GATE_PREROLL_SAMPLES && let Some((_, old)) = self.preroll.pop_front() {
+                    self.preroll_samples -= old.len();
+                }
+                return Vec::new();
+            }
+            self.closed = false;
+            self.quiet = 0;
+            self.preroll_samples = 0;
+            return self.preroll.drain(..).chain([frame]).collect();
+        }
+        self.quiet = if quiet { self.quiet + frame.1.len() } else { 0 };
+        let mut out = vec![frame];
+        if self.quiet >= GATE_CLOSE_SAMPLES {
+            out.extend(self.close());
+        }
+        out
+    }
+
+    fn close(&mut self) -> Vec<Timed> {
+        if replace(&mut self.closed, true) { Vec::new() } else { vec![(Instant::now(), Vec::new())] }
+    }
+}
+
+/// Drains `ingest`, resamples, and forwards 16 kHz audio to the provider queue
+/// through the `Gate`. `closed` tells the provider task when no audio flows.
 /// Ends (and closes the provider queue) when `ingest` closes.
-/// ponytail: silence is forwarded too, and the provider bills it. Add a loudness
-/// gate here if idle capture time costs too much.
-pub async fn run_audio(ingest: Arc<DropOldest<Chunk>>, out: Arc<DropOldest<Timed>>) {
+pub async fn run_audio(ingest: Arc<DropOldest<Chunk>>, out: Arc<DropOldest<Timed>>, silence_gate: bool, paused: Arc<AtomicBool>, closed: watch::Sender<bool>) {
     let mut resampler = To16k::new();
+    let mut gate = Gate::new(silence_gate);
     let (mut last_report, mut reported) = (Instant::now(), 0u64);
     while let Some(chunk) = ingest.recv().await {
-        let samples = resampler.process(&chunk.samples, chunk.sample_rate);
-        if !samples.is_empty() {
-            out.push((Instant::now(), samples));
+        let paused = paused.load(Ordering::Relaxed);
+        let samples = if paused { Vec::new() } else { resampler.process(&chunk.samples, chunk.sample_rate) };
+        for frame in gate.push(paused, (Instant::now(), samples)) {
+            out.push(frame);
         }
+        let now_closed = gate.is_closed();
+        closed.send_if_modified(|c| replace(c, now_closed) != now_closed);
         if last_report.elapsed() >= Duration::from_secs(5) {
             last_report = Instant::now();
             let dropped = ingest.dropped() + out.dropped();
@@ -128,5 +210,36 @@ mod tests {
         assert_eq!(r.process(&[0.5; 100], 16_000).len(), 100);
         assert!(r.process(&vec![0.1; 4410], 44_100).len() <= 1600);
         assert_eq!(r.process(&[0.5; 10], 0).len(), 0);
+    }
+
+    /// Lengths of the frames sent; 0 is the end marker.
+    fn sent(out: Vec<Timed>) -> Vec<usize> {
+        out.into_iter().map(|(_, samples)| samples.len()).collect()
+    }
+
+    #[test]
+    fn the_gate_closes_after_quiet_and_reopens_with_the_preroll_first() {
+        let tenth = SAMPLE_RATE as usize / 10; // 100 ms
+        let now = Instant::now;
+        let mut gate = Gate::new(true);
+        assert_eq!(sent(gate.push(false, (now(), vec![0.1; tenth]))), [tenth]);
+        assert_eq!(sent(gate.push(false, (now(), vec![0.005; tenth]))), [tenth], "quiet speech is not silence");
+        let quiet: Vec<usize> = (0..30).flat_map(|_| sent(gate.push(false, (now(), vec![0.0; tenth])))).collect();
+        assert_eq!(quiet.len(), 21, "2 s of quiet is sent, then one end marker, then nothing");
+        assert_eq!(quiet.iter().filter(|&&n| n == 0).count(), 1);
+        assert_eq!(quiet.last(), Some(&0));
+        assert!(gate.is_closed());
+        assert_eq!(sent(gate.push(false, (now(), vec![0.1; 7]))), [tenth, tenth, tenth, tenth, tenth, 7], "the last 500 ms of quiet goes first");
+        assert!(!gate.is_closed());
+
+        // A pause closes at once, sends nothing, and forgets the pre-roll.
+        assert_eq!(sent(gate.push(true, (now(), Vec::new()))), [0]);
+        assert!(gate.push(true, (now(), Vec::new())).is_empty(), "one marker per close");
+        assert_eq!(sent(gate.push(false, (now(), vec![0.1; 7]))), [7], "resume sends only new audio");
+
+        let mut off = Gate::new(false);
+        assert!((0..50).all(|_| sent(off.push(false, (now(), vec![0.0; tenth]))) == [tenth]), "without the gate, silence is sent");
+        assert_eq!(sent(off.push(true, (now(), Vec::new()))), [0]);
+        assert_eq!(sent(off.push(false, (now(), vec![0.0; 7]))), [7], "without the gate, any audio resumes");
     }
 }

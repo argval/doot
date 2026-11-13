@@ -16,4 +16,6 @@ make() { # name voice text
 make en "Samantha" "Hello everyone, and welcome to the show. Today we are going to talk about how computers learn to understand speech. It is a hard problem, but it is also a very interesting one. Thank you for listening."
 make de "Anna" "Guten Tag zusammen, und willkommen zur Sendung. Heute sprechen wir darüber, wie Computer lernen, Sprache zu verstehen. Das ist ein schwieriges Problem, aber auch ein sehr spannendes. Vielen Dank fürs Zuhören."
 make es "Flo (Spanish (Spain))" "Hola a todos, y bienvenidos al programa. Hoy vamos a hablar de cómo aprenden los ordenadores a entender el habla. Es un problema difícil, pero también muy interesante. Gracias por escuchar."
+# Two parts with 4 s of digital silence between them, long enough to close the silence gate.
+make gap "Flo (Spanish (Spain))" "Hola a todos, y bienvenidos al programa. [[slnc 4000]] Hoy vamos a hablar de cómo aprenden los ordenadores a entender el habla."
 ls -l "$out"

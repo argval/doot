@@ -282,7 +282,8 @@ struct CaptionOverlayView: View {
     private func statusRow(_ message: String, lineLimit: Int = 2) -> some View {
         let busy = model.snapshot.phase == .starting || model.snapshot.phase == .stopping
         return OverlayStatusRow(message: message,
-                                symbol: model.clickThrough ? "cursorarrow.slash" : "ellipsis",
+                                symbol: model.clickThrough ? "cursorarrow.slash"
+                                    : (model.snapshot.phase == .paused ? "pause.fill" : "ellipsis"),
                                 busy: busy, lineLimit: lineLimit)
             .padding(.trailing, OverlayMetrics.resizeHandle)
     }
@@ -323,7 +324,7 @@ struct CaptionOverlayView: View {
             }
             Rectangle().fill(DootStyle.ink.opacity(0.28)).frame(width: 1, height: 12)
             Button(action: model.toggleCapture) {
-                Image(systemName: model.snapshot.phase.isActive ? "stop.fill" : "record.circle")
+                Image(systemName: model.snapshot.phase.isRunning ? "stop.fill" : "record.circle")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(DootStyle.accent)
             }
@@ -331,6 +332,16 @@ struct CaptionOverlayView: View {
             .accessibilityLabel(model.captureLabel)
             .disabled((model.snapshot.phase == .stopping)
                       || model.quitting)
+            if let pauseLabel = model.pauseLabel {
+                Button(action: model.togglePause) {
+                    Image(systemName: model.snapshot.phase == .paused ? "play.fill" : "pause.fill")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(DootStyle.accent)
+                }
+                .help(pauseLabel)
+                .accessibilityLabel(pauseLabel)
+                .disabled(model.quitting)
+            }
         }
         .font(.system(size: 11, weight: .medium))
         .buttonStyle(.plain)
@@ -360,6 +371,8 @@ struct CaptionOverlayView: View {
         switch model.snapshot.phase {
         case .starting: return "Starting captions…"
         case .stopping: return "Stopping…"
+        case .demo: return "Sample captions · no audio is captured"
+        case .paused: return ["Paused · no audio is sent", model.snapshot.pauseReason].compactMap { $0 }.joined(separator: " ")
         default: return model.snapshot.notice
         }
     }

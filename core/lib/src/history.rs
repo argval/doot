@@ -47,6 +47,7 @@ pub struct HistorySession {
 pub enum ExportFormat {
     Txt,
     Srt,
+    Vtt,
     Json,
 }
 
@@ -80,7 +81,7 @@ pub struct HistoryWriter {
 
 impl HistoryWriter {
     pub fn new(dir: PathBuf, src_lang: &str, dst_lang: Option<&str>) -> Self {
-        let started_at_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        let started_at_ms = now_ms();
         let header = Line::Header { src_lang: src_lang.to_owned(), dst_lang: dst_lang.map(str::to_owned), started_at_ms };
         Self { dir, header, started_at_ms, path: None }
     }
@@ -110,6 +111,11 @@ impl HistoryWriter {
         append_line(&path, &self.header)?;
         Ok(path)
     }
+}
+
+/// Unix time in milliseconds.
+pub fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
 /// Opens the file for each line, so a rename or delete never fights a held handle.
@@ -207,26 +213,52 @@ pub fn delete(dir: &Path, id: &str) -> Result<(), HistoryError> {
     fs::remove_file(session_path(dir, id)?).map_err(|e| if e.kind() == ErrorKind::NotFound { HistoryError::NotFound } else { e.into() })
 }
 
-/// The session as plain text, SubRip subtitles, or JSON. Captions without text are left out.
+/// Deletes the sessions that started more than `max_age_days` days before `now_ms`
+/// and returns how many it deleted. 0 days deletes nothing. A missing folder is empty.
+pub fn prune(dir: &Path, max_age_days: u32, now_ms: u64) -> Result<u32, HistoryError> {
+    if max_age_days == 0 {
+        return Ok(0);
+    }
+    let cutoff = now_ms.saturating_sub(u64::from(max_age_days) * 86_400_000);
+    let mut deleted = 0;
+    for session in list(dir, "")?.into_iter().filter(|s| s.started_at_ms < cutoff) {
+        match delete(dir, &session.id) {
+            Ok(()) => deleted += 1,
+            // Gone already, or a file this app did not name: keep going.
+            Err(HistoryError::NotFound | HistoryError::Invalid(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(deleted)
+}
+
+/// The session as plain text, SubRip or WebVTT subtitles, or JSON. Captions without text are left out.
 pub fn export(session: &HistorySession, format: ExportFormat) -> String {
     let captions = || session.segments.iter().filter(|s| !s.text.trim().is_empty());
     match format {
         ExportFormat::Txt => captions().map(|s| format!("{}\n", normalize(&s.text))).collect::<Vec<_>>().join("\n"),
-        ExportFormat::Srt => captions()
-            .enumerate()
-            .map(|(i, s)| {
-                let end = if s.end_ms > s.start_ms { s.end_ms } else { s.start_ms + 1_000 };
-                format!("{}\n{} --> {}\n{}\n", i + 1, srt_time(s.start_ms), srt_time(end), normalize(&s.text))
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
+        // WebVTT differs only in its header, the "." before milliseconds, and cues without numbers.
+        ExportFormat::Srt | ExportFormat::Vtt => {
+            let vtt = format == ExportFormat::Vtt;
+            let cues = captions()
+                .enumerate()
+                .map(|(i, s)| {
+                    let end = if s.end_ms > s.start_ms { s.end_ms } else { s.start_ms + 1_000 };
+                    let number = if vtt { String::new() } else { format!("{}\n", i + 1) };
+                    format!("{number}{} --> {}\n{}\n", cue_time(s.start_ms, vtt), cue_time(end, vtt), normalize(&s.text))
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            if vtt { format!("WEBVTT\n\n{cues}") } else { cues }
+        }
         // Plain strings and numbers: serialization cannot fail.
         ExportFormat::Json => serde_json::to_string_pretty(session).map(|json| json + "\n").unwrap_or_default(),
     }
 }
 
-fn srt_time(ms: u64) -> String {
-    format!("{:02}:{:02}:{:02},{:03}", ms / 3_600_000, ms % 3_600_000 / 60_000, ms % 60_000 / 1_000, ms % 1_000)
+fn cue_time(ms: u64, vtt: bool) -> String {
+    let separator = if vtt { '.' } else { ',' };
+    format!("{:02}:{:02}:{:02}{separator}{:03}", ms / 3_600_000, ms % 3_600_000 / 60_000, ms % 60_000 / 1_000, ms % 1_000)
 }
 
 #[cfg(test)]
@@ -268,6 +300,8 @@ mod tests {
         assert_eq!(export(&session, ExportFormat::Txt), "Hello everyone\n\nThanks for listening\n\nafter the rename\n");
         let srt = export(&session, ExportFormat::Srt);
         assert!(srt.starts_with("1\n00:00:00,000 --> 00:00:01,500\nHello everyone\n\n2\n01:01:01,000 --> 01:01:02,000\nThanks for listening\n"), "{srt}");
+        let vtt = export(&session, ExportFormat::Vtt);
+        assert!(vtt.starts_with("WEBVTT\n\n00:00:00.000 --> 00:00:01.500\nHello everyone\n\n01:01:01.000 --> 01:01:02.000\nThanks for listening\n"), "{vtt}");
         assert!(export(&session, ExportFormat::Json).contains("\"title\": \"Football\""));
 
         delete(&dir, &id).unwrap();
@@ -295,6 +329,24 @@ mod tests {
         let sessions = list(&dir, "").unwrap();
         assert_eq!(sessions.len(), 1, "the broken file is skipped");
         assert_eq!((sessions[0].segment_count, sessions[0].dst_lang.clone()), (1, None));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_deletes_old_sessions_only() {
+        let dir = temp_dir("prune");
+        let day = 86_400_000;
+        let now = 100 * day;
+        assert_eq!(prune(&dir, 30, now).unwrap(), 0, "a missing folder is not an error");
+        for started_at_ms in [now - 31 * day, now - 29 * day] {
+            let header = Line::Header { src_lang: "en".into(), dst_lang: None, started_at_ms };
+            HistoryWriter { dir: dir.clone(), header, started_at_ms, path: None }.append(&segment("", "kept", 0, 1)).unwrap();
+        }
+        assert_eq!(prune(&dir, 0, now).unwrap(), 0, "0 days deletes nothing");
+        assert_eq!(list(&dir, "").unwrap().len(), 2);
+        assert_eq!(prune(&dir, 30, now).unwrap(), 1);
+        let left = list(&dir, "").unwrap();
+        assert_eq!((left.len(), left[0].started_at_ms), (1, now - 29 * day), "the newer session is kept");
         let _ = fs::remove_dir_all(&dir);
     }
 }

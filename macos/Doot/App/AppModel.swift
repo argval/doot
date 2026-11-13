@@ -29,7 +29,12 @@ final class AppModel: ObservableObject {
   @Published private(set) var clickThrough = false
   @Published private(set) var quitting = false
   @Published private(set) var eventLog: [String] = []
-  @Published private(set) var firstSourceDelayMilliseconds: Double?
+  @Published private(set) var captionLag = CaptionLagSummary()
+  /// Seconds of audio sent to the service in the current or last capture.
+  @Published private(set) var sessionSentSeconds = 0.0
+  /// Bumped when a History prune finishes, so the History page reloads its list.
+  @Published private(set) var historyRevision = 0
+  @Published private(set) var historyPruneError: String?
   /// Folder for saved sessions. Capture writes it and the History page reads it.
   let historyDirectory: URL
   private let preview: Bool
@@ -42,26 +47,57 @@ final class AppModel: ObservableObject {
   private var shortcut: CaptureShortcut?
   private var eventTask: Task<Void, Never>?
   private var logTask: Task<Void, Never>?
+  private var demoTask: Task<Void, Never>?
+  private var usageTask: Task<Void, Never>?
   private let runner: SessionRunner
+  private let ledger: UsageLedger
+  private let defaults: UserDefaults
+  private var limit = SessionLimit()
+  /// "Pause after" as it was when the capture started.
+  private var limitMinutes = 0
+  private var lastSentSeconds = 0.0
   /// How long a stop may take before the UI says what it is waiting for.
   var stopNoticeDelay = Duration.seconds(4)
+  /// Scales the pauses of the sample captions. Tests use a small value.
+  var demoTimeScale = 1.0
+  /// How often the usage meter reads the sent audio. Tests use a small value.
+  var usagePollInterval = Duration.seconds(1)
 
-  init(preview: Bool = false, runner: @escaping SessionRunner = AppModel.liveRunner) {
+  /// Tests pass a throwaway `defaults` suite and a fixed `now`, so the real defaults stay untouched.
+  init(
+    preview: Bool = false, runner: @escaping SessionRunner = AppModel.liveRunner,
+    defaults: UserDefaults = .standard, now: @escaping () -> Date = Date.init
+  ) {
     self.preview = preview
     self.runner = runner
+    self.defaults = defaults
+    ledger = UsageLedger(defaults: defaults, now: now)
     historyDirectory = URL.applicationSupportDirectory
       .appending(path: Bundle.main.bundleIdentifier ?? "dev.doot.phase2", directoryHint: .isDirectory)
       .appending(path: "History", directoryHint: .isDirectory)
-    preferences = preview ? CaptionPreferences() : CaptionPreferences.load()
+    preferences = preview ? CaptionPreferences() : CaptionPreferences.load(from: defaults)
   }
 
-  var languagesLocked: Bool { snapshot.phase.isActive || quitting }
+  var languagesLocked: Bool { snapshot.phase.isRunning || quitting }
   var captureLabel: String {
     switch snapshot.phase {
     case .idle, .failed: return "Start Capturing"
     case .starting: return "Cancel Starting"
-    case .capturing: return "Stop Capturing"
+    case .capturing, .paused: return "Stop Capturing"
     case .stopping: return "Stopping…"
+    case .demo: return "Stop Preview"
+    }
+  }
+
+  /// Seconds sent to the service in this calendar month, over all captures.
+  var monthSentSeconds: Double { ledger.monthSeconds }
+
+  /// The menu and overlay label for pause. `nil` when there is nothing to pause or resume.
+  var pauseLabel: String? {
+    switch snapshot.phase {
+    case .capturing: return "Pause Captions"
+    case .paused: return "Resume Captions"
+    default: return nil
     }
   }
 
@@ -77,11 +113,12 @@ final class AppModel: ObservableObject {
       loadKeys()
       shortcut = CaptureShortcut { [weak self] in self?.toggleCapture() }
       if shortcut?.registered == false { message = "⌘⇧D is unavailable. Use the menu bar capture control." }
+      pruneHistory()
     }
     expiryTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
       Task { @MainActor in
         guard let self, !self.preview else { return }
-        self.store.expire(now: Date(), translating: self.preferences.translates, running: self.snapshot.phase.isActive)
+        self.store.expire(now: Date(), translating: self.preferences.translates, running: self.snapshot.phase.isRunning)
         if self.snapshot.lines != self.store.lines { self.snapshot.lines = self.store.lines }
       }
     }
@@ -95,7 +132,7 @@ final class AppModel: ObservableObject {
     preferences = next
     guard !preview else { return }
     do {
-      UserDefaults.standard.set(try JSONEncoder().encode(next), forKey: "phase4.preferences")
+      defaults.set(try JSONEncoder().encode(next), forKey: "phase4.preferences")
     } catch { message = "Could not save app preferences." }
   }
 
@@ -127,6 +164,7 @@ final class AppModel: ObservableObject {
 
   func toggleCapture() {
     guard !preview, !quitting, snapshot.phase != .stopping else { return }
+    if snapshot.phase == .demo { stopDemo(); return }
     if snapshot.phase.isActive { stop(); return }
     guard keysLoaded, !geminiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
       message = "Save a Gemini API key in Setup before starting."
@@ -139,19 +177,23 @@ final class AppModel: ObservableObject {
 
   /// Uses the existing capture worker and preserves the serial callback order on the main queue.
   func start() {
-    // A second session would orphan the first worker and its capture.
-    guard !snapshot.phase.isActive else { return }
+    // A second session would orphan the first worker and its capture. The sample captions run alone.
+    guard !snapshot.phase.isRunning else { return }
     let id = UUID()
     sessionID = id
     store = CaptionStore()
     snapshot = SessionSnapshot(phase: .starting)
     eventLog = []
-    firstSourceDelayMilliseconds = nil
+    captionLag = CaptionLagSummary()
+    sessionSentSeconds = 0
+    lastSentSeconds = 0
+    limit = SessionLimit()
     let options = preferences
+    limitMinutes = options.sessionLimitMinutes
     let settings = EngineSettings(
       srcLang: options.sourceLanguage, dstLang: options.translates ? options.targetLanguage : nil,
       apiKey: geminiKey, historyDir: options.saveHistory && !preview ? historyDirectory.path : nil,
-      contextHint: options.contextHint)
+      contextHint: options.contextHint, model: options.activeModel, silenceGate: options.silenceGate)
     // A blocked UI drops old display updates instead of queuing work without a bound.
     let events = AsyncStream<DootCore.CaptionEvent>.makeStream(bufferingPolicy: .bufferingNewest(128))
     let logs = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1_000))
@@ -164,7 +206,7 @@ final class AppModel: ObservableObject {
       for await event in events.stream {
         guard let self, self.sessionID == id, !Task.isCancelled else { return }
         self.accept(event)
-        if let delay = self.journal?.firstSourceDelayMilliseconds { self.firstSourceDelayMilliseconds = delay }
+        if let lag = self.journal?.captionLag, lag != self.captionLag { self.captionLag = lag }
       }
     }
     logTask = Task { [weak self] in
@@ -185,6 +227,14 @@ final class AppModel: ObservableObject {
       }
     }
     journal = listener
+    usageTask?.cancel()
+    usageTask = Task { [weak self] in
+      while !Task.isCancelled {
+        try? await Task.sleep(for: self?.usagePollInterval ?? .seconds(1))
+        guard let self, self.sessionID == id, self.journal != nil, !Task.isCancelled else { return }
+        self.pollUsage()
+      }
+    }
     let runner = runner
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       defer {
@@ -210,11 +260,14 @@ final class AppModel: ObservableObject {
       } catch {
         if listener.isCancelled {
           // After a user stop, a banner would only confuse; the bounded event log keeps the error.
-          listener.captureStatus("Stopped with error: \(error.localizedDescription)")
+          listener.captureStatus("Stopped with error: \(Self.describe(error))")
         } else if case SessionError.audioAccess(let message) = error {
           failure = CaptionFailure(message: message, recovery: .audioPermissions)
         } else {
-          failure = CaptionFailure(message: error.localizedDescription, recovery: .retry)
+          // A rejected setting (for example a model name) is fixed in Settings, not by Retry.
+          var recovery: FailureRecovery? = .retry
+          if case .InvalidSettings? = error as? EngineError { recovery = nil }
+          failure = CaptionFailure(message: Self.describe(error), recovery: recovery)
         }
       }
       let completedFailure = failure
@@ -223,10 +276,75 @@ final class AppModel: ObservableObject {
         self.snapshot.phase = completedFailure == nil ? .idle : .failed
         self.snapshot.notice = nil
         self.snapshot.audioWarning = nil
+        self.snapshot.pauseReason = nil
         if let completedFailure { self.snapshot.failure = completedFailure }
+        // The engine has stopped, so this last read counts everything that was sent.
+        self.pollUsage()
         self.journal = nil
       }
     }
+  }
+
+  /// Plain text for an error. The generated `EngineError` text repeats the Swift type names.
+  nonisolated static func describe(_ error: Error) -> String {
+    switch error as? EngineError {
+    case .InvalidSettings(let message), .InvalidAudio(let message), .Start(let message): message
+    case nil: error.localizedDescription
+    }
+  }
+
+  /// Reads the sent audio, adds the new part to this month, and enforces the session limit.
+  private func pollUsage() {
+    guard let journal else { return }
+    let sent = journal.sentSeconds
+    if sent > lastSentSeconds {
+      ledger.add(sent - lastSentSeconds)
+      lastSentSeconds = sent
+    }
+    if sent != sessionSentSeconds { sessionSentSeconds = sent }
+    if snapshot.phase == .capturing, limit.reached(sent: sent, minutes: limitMinutes) {
+      pause(reason: "Session limit reached (\(limitMinutes) min). Resume to continue.")
+    }
+  }
+
+  /// Deletes saved sessions older than the retention setting, off the main thread, then asks the
+  /// History page to reload. A failure stays in `historyPruneError`.
+  func pruneHistory() {
+    guard !preview else { return }
+    let days = UInt32(preferences.historyRetention.rawValue)
+    let directory = historyDirectory.path
+    guard days > 0 else { historyPruneError = nil; return }
+    Task {
+      do {
+        _ = try await HistoryIO.run { try historyPrune(dir: directory, maxAgeDays: days) }
+        historyPruneError = nil
+      } catch {
+        historyPruneError = "Could not delete old sessions. \(HistoryIO.message(for: error))"
+      }
+      historyRevision += 1
+    }
+  }
+
+  /// Stops sending audio. The core saves the open caption. The same History session continues on
+  /// resume. `reason` is shown when Doot, not the user, pauses.
+  func pause(reason: String? = nil) {
+    guard snapshot.phase == .capturing, !quitting else { return }
+    snapshot.pauseReason = reason
+    snapshot.phase = .paused
+    journal?.setPaused(true)
+  }
+
+  /// Sends audio again and grants a full new interval of the session limit.
+  func resume() {
+    guard snapshot.phase == .paused, !quitting else { return }
+    limit.restart(at: journal?.sentSeconds ?? 0)
+    snapshot.pauseReason = nil
+    snapshot.phase = .capturing
+    journal?.setPaused(false)
+  }
+
+  func togglePause() {
+    if snapshot.phase == .paused { resume() } else { pause() }
   }
 
   private func accept(_ event: DootCore.CaptionEvent) {
@@ -248,9 +366,47 @@ final class AppModel: ObservableObject {
     }
   }
 
+  /// Starts or stops the sample captions. They never run beside a real capture.
+  func toggleDemo() {
+    if snapshot.phase == .demo { stopDemo() } else { startDemo() }
+  }
+
+  /// Plays `DemoCaptions` through `accept`, the path real events take. It makes no engine, reads
+  /// no key, captures no audio, and writes no History.
+  func startDemo() {
+    guard !snapshot.phase.isRunning, !quitting else { return }
+    let id = UUID()
+    sessionID = id
+    store = CaptionStore()
+    snapshot = SessionSnapshot(phase: .demo)
+    if !overlayVisible { toggleOverlay() }
+    let steps = DemoCaptions.script(translating: preferences.translates)
+    demoTask = Task { [weak self, scale = demoTimeScale] in
+      for step in steps {
+        try? await Task.sleep(for: step.delay * scale)
+        guard let self, self.sessionID == id, !Task.isCancelled else { return }
+        self.accept(step.event)
+      }
+      // The last captions stay and fade like those of a real capture.
+      guard let self, self.sessionID == id else { return }
+      self.snapshot.phase = .idle
+      self.demoTask = nil
+    }
+  }
+
+  func stopDemo() {
+    guard snapshot.phase == .demo else { return }
+    demoTask?.cancel()
+    demoTask = nil
+    sessionID = UUID()
+    store = CaptionStore()
+    snapshot = SessionSnapshot()
+  }
+
   func stop() {
     guard snapshot.phase.isActive, snapshot.phase != .stopping else { return }
     snapshot.phase = .stopping
+    snapshot.pauseReason = nil
     snapshot.notice = "Stopping…"
     journal?.cancel()
     // The worker can block in Core Audio or the engine, for example behind a permission prompt.
@@ -313,6 +469,7 @@ final class AppModel: ObservableObject {
   /// process releases the private tap and aggregate device.
   func shutdown(timeout: Duration = .seconds(5)) async {
     quitting = true
+    stopDemo()
     stop()
     let deadline = ContinuousClock.now.advanced(by: timeout)
     while snapshot.phase.isActive, ContinuousClock.now < deadline {

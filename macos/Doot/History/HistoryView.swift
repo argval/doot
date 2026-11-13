@@ -20,12 +20,13 @@ enum HistoryExport {
         case .txt: "txt"
         case .srt: "srt"
         case .json: "json"
+        case .vtt: "vtt"
         }
     }
 }
 
 /// Runs the blocking History file calls off the main actor and words their errors.
-private enum HistoryIO {
+enum HistoryIO {
     static func run<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
         try await Task.detached(priority: .userInitiated, operation: work).value
     }
@@ -62,6 +63,8 @@ struct HistoryView: View {
     @State private var refresh = 0
     @State private var load = Load.loading
     @State private var selected: HistorySummary?
+    /// A shorter retention period that waits for the user to confirm the deletion.
+    @State private var pendingRetention: HistoryRetention?
 
     private enum Load {
         case loading, loaded([HistorySummary]), failed(String)
@@ -75,14 +78,22 @@ struct HistoryView: View {
     private struct LoadKey: Hashable {
         let query: String
         let refresh: Int
+        let pruned: Int
     }
 
     var body: some View {
         Form {
             Section {
                 Toggle("Save new caption sessions", isOn: $saveHistory)
+                Picker("Keep sessions", selection: retention) {
+                    ForEach(HistoryRetention.allCases, id: \.self) { Text($0.label).tag($0) }
+                }
+                if let error = model.historyPruneError {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(DootStyle.warning).textSelection(.enabled)
+                }
             } footer: {
-                Text("Applies to the next capture. Sessions stay on this Mac in \(model.historyDirectory.path).")
+                Text("Saving applies to the next capture. Old sessions are deleted when Doot starts and when you change the period. Sessions stay on this Mac in \(model.historyDirectory.path).")
                     .textSelection(.enabled)
             }
             Section("Saved sessions") {
@@ -93,7 +104,16 @@ struct HistoryView: View {
             }
         }
         .formStyle(.grouped)
-        .task(id: LoadKey(query: query, refresh: refresh)) { await reload() }
+        .task(id: LoadKey(query: query, refresh: refresh, pruned: model.historyRevision)) { await reload() }
+        .alert("Delete old sessions?", isPresented: Binding(
+            get: { pendingRetention != nil }, set: { if !$0 { pendingRetention = nil } }),
+            presenting: pendingRetention
+        ) { period in
+            Button("Delete Old Sessions", role: .destructive) { applyRetention(period) }
+            Button("Cancel", role: .cancel) {}
+        } message: { period in
+            Text("Sessions older than \(period.rawValue) days will be deleted. This cannot be undone.")
+        }
         .onChange(of: model.snapshot.phase.isActive) { _, active in
             if !active { refresh += 1 }
         }
@@ -148,6 +168,22 @@ struct HistoryView: View {
         }
     }
 
+    /// Asks first when the new period deletes saved sessions. Cancel keeps the old period.
+    private var retention: Binding<HistoryRetention> {
+        Binding(get: { model.preferences.historyRetention }, set: { period in
+            if period.needsConfirmation(replacing: model.preferences.historyRetention) {
+                pendingRetention = period
+            } else {
+                applyRetention(period)
+            }
+        })
+    }
+
+    private func applyRetention(_ period: HistoryRetention) {
+        model.updatePreferences { $0.historyRetention = period }
+        model.pruneHistory()
+    }
+
     /// Loads the list for the current search. A newer search cancels this one.
     private func reload() async {
         if !query.isEmpty {
@@ -186,7 +222,7 @@ private struct HistoryDetailView: View {
         case idle, working, done(String), failed(String)
     }
 
-    private static let formats: [ExportFormat] = [.txt, .srt, .json]
+    private static let formats: [ExportFormat] = [.txt, .srt, .vtt, .json]
 
     private var working: Bool {
         if case .working = action { return true }

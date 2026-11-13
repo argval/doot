@@ -1,9 +1,16 @@
 import DootCore
 import Foundation
 
+/// One state for everything the app can run. `demo` plays scripted sample captions: no engine,
+/// no audio capture, no History. `isActive` is true for a real capture only.
+/// Moves: idle or failed → starting → capturing ⇄ paused → stopping → idle; starting or
+/// capturing → failed; idle → demo → idle. Stop works from starting, capturing, and paused.
 enum CapturePhase: String {
-  case idle, starting, capturing, stopping, failed
-  var isActive: Bool { self == .starting || self == .capturing || self == .stopping }
+  case idle, starting, capturing, paused, stopping, failed
+  case demo = "sample captions"
+  var isActive: Bool { self == .starting || self == .capturing || self == .paused || self == .stopping }
+  /// A real capture or the sample captions run, so the capture control means "stop".
+  var isRunning: Bool { isActive || self == .demo }
 }
 
 /// What the user can do about a failure. The UI shows a matching button.
@@ -39,8 +46,11 @@ struct SessionSnapshot {
   /// Capture runs but only digital silence arrives. Nothing may be playing, or access may be denied.
   var audioWarning: CaptionFailure?
   var notice: String?
-  /// A failure ends the session, so it wins over a warning about a running one.
-  var banner: CaptionFailure? { failure ?? audioWarning }
+  /// Why the capture is paused, when Doot paused it. The user's own pause has no reason.
+  var pauseReason: String?
+  /// A failure ends the session, so it wins over a warning about a running one. Nothing is sent
+  /// while paused, so a silence warning would mislead.
+  var banner: CaptionFailure? { failure ?? (phase == .paused ? nil : audioWarning) }
 }
 
 /// Reduces ordered UniFFI events into a bounded set of visible caption rows.

@@ -221,6 +221,8 @@ enum LiveSession {
     progress("Connecting to Gemini Live…")
     let engine = try Engine(settings: settings, listener: journal)
     activeEngine = engine
+    journal.attach(EngineControl(
+      setPaused: { engine.setPaused(paused: $0) }, sentSeconds: { engine.sentAudioSeconds() }))
     var scratch = [Float](repeating: 0, count: Int(DOOT_CAPTURE_CHUNK_FRAMES))
     let connectionDeadline = Date().addingTimeInterval(15)
     while !journal.isConnected {
@@ -242,10 +244,14 @@ enum LiveSession {
     var activity = AudioActivity()
     var warnedNoSignal = false
     var warnedQuiet = false
-    let started = Date()
+    // Time that counts toward the silence warning. Paused time does not count.
+    var listened: TimeInterval = 0
+    var lastTick = Date()
     while true {
       try journal.checkCancellation()
       let now = Date()
+      if !journal.isPaused { listened += now.timeIntervalSince(lastTick) }
+      lastTick = now
       var changed = false
       if capture.isRunning, now.timeIntervalSince(lastRouteCheck) >= 0.25 {
         lastRouteCheck = now
@@ -309,7 +315,7 @@ enum LiveSession {
           pendingStart += UInt64(Double(chunkSize) / Double(capture.sampleRate) * 1_000_000_000)
         }
       }
-      if !activity.receivedAudible && now.timeIntervalSince(started) >= silenceWarningDelay {
+      if !activity.receivedAudible && listened >= silenceWarningDelay {
         if !activity.receivedSignal, !warnedNoSignal {
           // Exact zeros: nothing is playing, or macOS is withholding the audio.
           warnedNoSignal = true

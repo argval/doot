@@ -12,9 +12,21 @@ struct CaptionPreferences: Codable, Equatable {
   var saveHistory = true
   /// "What's playing?": helps Gemini spell names. Empty means no hint.
   var contextHint = ""
+  /// Stop sending audio during silence. The service bills the audio that is sent.
+  var silenceGate = true
+  /// Pause a capture after this many minutes of sent audio. 0 is Off.
+  var sessionLimitMinutes = 0
+  /// What the user pays per minute, in their own currency. `nil` shows no cost estimate.
+  var costPerMinute: Double?
+  /// Optional model names. Empty means the default model.
+  var liveTranslateModel = ""
+  var transcribeModel = ""
+  var historyRetention = HistoryRetention.forever
 
   /// The engine keeps this many characters of the hint.
   static let contextHintLimit = 80
+  /// The engine rejects a longer model name.
+  static let modelNameLimit = 100
 
   init() {}
 
@@ -30,6 +42,13 @@ struct CaptionPreferences: Codable, Equatable {
     idleOpacity = try values.decodeIfPresent(Double.self, forKey: .idleOpacity) ?? idleOpacity
     saveHistory = try values.decodeIfPresent(Bool.self, forKey: .saveHistory) ?? saveHistory
     contextHint = try values.decodeIfPresent(String.self, forKey: .contextHint) ?? contextHint
+    silenceGate = try values.decodeIfPresent(Bool.self, forKey: .silenceGate) ?? silenceGate
+    sessionLimitMinutes = try values.decodeIfPresent(Int.self, forKey: .sessionLimitMinutes) ?? sessionLimitMinutes
+    costPerMinute = try values.decodeIfPresent(Double.self, forKey: .costPerMinute)
+    liveTranslateModel = try values.decodeIfPresent(String.self, forKey: .liveTranslateModel) ?? liveTranslateModel
+    transcribeModel = try values.decodeIfPresent(String.self, forKey: .transcribeModel) ?? transcribeModel
+    // A retention value from a newer build must not drop the other settings.
+    historyRetention = (try? values.decodeIfPresent(HistoryRetention.self, forKey: .historyRetention)) ?? historyRetention
   }
 
   /// Clamps numbers and replaces a language that Gemini Live does not offer with a default.
@@ -42,6 +61,21 @@ struct CaptionPreferences: Codable, Equatable {
     if !CaptionLanguage.targetCodes.contains(targetLanguage) { targetLanguage = "de" }
     // Not trimmed here: this runs on every keystroke, and the engine trims the hint.
     if contextHint.count > Self.contextHintLimit { contextHint = String(contextHint.prefix(Self.contextHintLimit)) }
+    if !SessionLimit.choices.contains(sessionLimitMinutes) { sessionLimitMinutes = 0 }
+    if let cost = costPerMinute, !(cost.isFinite && cost >= 0) { costPerMinute = nil }
+    liveTranslateModel = Self.cleanModelName(liveTranslateModel)
+    transcribeModel = Self.cleanModelName(transcribeModel)
+  }
+
+  /// Model names hold no spaces, so trimming on each keystroke is safe. Cuts to the engine limit.
+  private static func cleanModelName(_ name: String) -> String {
+    String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(modelNameLimit))
+  }
+
+  /// The model name for the mode that the next capture uses, trimmed. `nil` means the default.
+  var activeModel: String? {
+    let name = (translates ? liveTranslateModel : transcribeModel).trimmingCharacters(in: .whitespacesAndNewlines)
+    return name.isEmpty ? nil : name
   }
 
   mutating func toggleTranslation() { translateEnabled.toggle() }
@@ -49,8 +83,7 @@ struct CaptionPreferences: Codable, Equatable {
   /// Translation into the spoken language is only transcription; the engine uses Transcribe Live for it.
   var translates: Bool { translateEnabled && targetLanguage != sourceLanguage }
 
-  static func load() -> Self {
-    let defaults = UserDefaults.standard
+  static func load(from defaults: UserDefaults = .standard) -> Self {
     if let data = defaults.data(forKey: "phase4.preferences"),
       var value = try? JSONDecoder().decode(Self.self, from: data) {
       value.normalize()
@@ -64,6 +97,20 @@ struct CaptionPreferences: Codable, Equatable {
     value.targetLanguage = target.isEmpty ? value.targetLanguage : target
     value.normalize()
     return value
+  }
+}
+
+/// How long History keeps saved sessions. The raw value is the number of days; 0 keeps them.
+enum HistoryRetention: Int, Codable, CaseIterable {
+  case forever = 0, week = 7, month = 30, quarter = 90
+
+  var label: String {
+    self == .forever ? "Keep until deleted" : "\(rawValue) days"
+  }
+
+  /// Choosing a shorter period deletes saved sessions, so only that choice needs a confirmation.
+  func needsConfirmation(replacing old: HistoryRetention) -> Bool {
+    self != .forever && (old == .forever || rawValue < old.rawValue)
   }
 }
 

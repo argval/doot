@@ -36,12 +36,14 @@ struct Segment {
     after_final: usize,
 }
 
-/// Feeds `wav` in real time and returns the segments. Checks the event order on the way.
-fn run(wav: &str, src: &str, dst: Option<&str>) -> BTreeMap<u64, Segment> {
+/// Feeds `wav` in real time and returns the segments and the status messages.
+/// Checks the event order on the way.
+fn run(wav: &str, src: &str, dst: Option<&str>, silence_gate: bool) -> (BTreeMap<u64, Segment>, Vec<String>) {
     let _ = dotenvy::dotenv();
     let key = std::env::var("GEMINI_API_KEY").expect("set GEMINI_API_KEY (a repo-root .env works) to run the live tests");
     let mut config = EngineConfig::new(src, dst.map(String::from), Secret::new(key));
     config.model = std::env::var("GEMINI_MODEL").ok();
+    config.silence_gate = silence_gate;
 
     let (samples, rate) = read_wav(wav);
     let collected = Arc::new(Collect(Mutex::new(Vec::new())));
@@ -71,6 +73,7 @@ fn run(wav: &str, src: &str, dst: Option<&str>) -> BTreeMap<u64, Segment> {
     engine.stop();
 
     let mut segments: BTreeMap<u64, Segment> = BTreeMap::new();
+    let mut statuses = Vec::new();
     for event in events() {
         match event {
             CaptionEvent::SourcePartial { segment, .. } => {
@@ -92,7 +95,7 @@ fn run(wav: &str, src: &str, dst: Option<&str>) -> BTreeMap<u64, Segment> {
                     s.translation_final = Some(committed);
                 }
             }
-            CaptionEvent::Status { .. } => {}
+            CaptionEvent::Status { message } => statuses.push(message),
             CaptionEvent::Error { message } => panic!("engine error: {message}"),
         }
     }
@@ -102,13 +105,13 @@ fn run(wav: &str, src: &str, dst: Option<&str>) -> BTreeMap<u64, Segment> {
         assert_eq!(s.after_final, 0, "events after the final for #{id}: {s:?}");
         assert!(s.revisions.iter().copied().eq(1..=s.revisions.len() as u32), "revisions of #{id} do not grow by one: {s:?}");
     }
-    segments
+    (segments, statuses)
 }
 
 #[test]
 #[ignore = "needs GEMINI_API_KEY and costs money"]
 fn live_translate_spanish_to_english() {
-    let segments = run("es.wav", "es", Some("en"));
+    let (segments, _) = run("es.wav", "es", Some("en"), false);
     let english: String = segments.values().filter_map(|s| s.translation_final.clone()).collect::<Vec<_>>().join(" ").to_lowercase();
     println!("translation: {english}");
     // The clip says: "... cómo aprenden los ordenadores a entender el habla ..."
@@ -118,10 +121,36 @@ fn live_translate_spanish_to_english() {
 #[test]
 #[ignore = "needs GEMINI_API_KEY and costs money"]
 fn transcribe_live_english() {
-    let segments = run("en.wav", "en", None);
+    let (segments, _) = run("en.wav", "en", None, false);
     let text: String = segments.values().filter_map(|s| s.source_final.clone()).collect::<Vec<_>>().join(" ").to_lowercase();
     println!("transcript: {text}");
     assert!(text.contains("computers") && text.contains("speech"), "unexpected transcript: {text}");
     assert!(segments.values().all(|s| s.revisions.is_empty()), "transcription only sends no translation");
     assert_eq!(text.matches("welcome to the show").count(), 1, "a split sentence was shown again: {text}");
+}
+
+/// The silence gate sends `audioStreamEnd` in the 4 s gap of `gap.wav`, then more audio
+/// on the same connection. Checks that both preview models caption both parts without a
+/// reconnect (a model that ignored the audio would trip stall detection or lose part 2).
+#[test]
+#[ignore = "needs GEMINI_API_KEY and costs money"]
+fn silence_gate_resumes_audio_on_the_same_connection() {
+    let one_connection = |statuses: &[String]| {
+        assert_eq!(statuses.iter().filter(|s| *s == CONNECTED).count(), 1, "reconnected: {statuses:?}");
+        assert!(!statuses.iter().any(|s| s.contains("reconnecting")), "stall detected: {statuses:?}");
+    };
+    let (segments, statuses) = run("gap.wav", "es", Some("en"), true);
+    let english: String = segments.values().filter_map(|s| s.translation_final.clone()).collect::<Vec<_>>().join(" ").to_lowercase();
+    println!("translation: {english}");
+    one_connection(&statuses);
+    assert!(english.contains("welcome"), "part 1 missing: {english}");
+    assert!(english.contains("computer") || english.contains("speech"), "part 2 missing: {english}");
+
+    let (segments, statuses) = run("gap.wav", "es", None, true);
+    let spanish: String = segments.values().filter_map(|s| s.source_final.clone()).collect::<Vec<_>>().join(" ").to_lowercase();
+    println!("transcript: {spanish}");
+    one_connection(&statuses);
+    assert!(spanish.contains("bienvenidos"), "part 1 missing: {spanish}");
+    // Not "ordenadores": on 2026-11-13 Transcribe Live lost that word with the gate off too.
+    assert!(spanish.contains("hablar"), "part 2 missing: {spanish}");
 }

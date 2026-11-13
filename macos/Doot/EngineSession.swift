@@ -17,6 +17,87 @@ enum SessionError: LocalizedError {
   }
 }
 
+/// Percentiles of the latest caption lag samples, ready to show.
+struct CaptionLagSummary: Equatable, Sendable {
+  /// Fewer samples make a percentile meaningless.
+  static let minimumSamples = 3
+  var p50Milliseconds: Double?
+  var p95Milliseconds: Double?
+  var count = 0
+
+  var text: String {
+    guard count >= Self.minimumSamples, let p50 = p50Milliseconds, let p95 = p95Milliseconds else {
+      return "Not enough data yet · \(count) of \(Self.minimumSamples) samples"
+    }
+    return String(format: "p50 %.1f s · p95 %.1f s · %d samples", p50 / 1_000, p95 / 1_000, count)
+  }
+}
+
+/// Rolling caption lag. A sample is the time from an audible onset to the first text of the next
+/// new segment. Callers pass times in nanoseconds, so this type reads no clock.
+struct CaptionLagWindow: Equatable, Sendable {
+  static let capacity = 40
+  /// An onset is the first audible sample after this much quiet.
+  static let quietNanoseconds: UInt64 = 700_000_000
+  /// A longer lag is a missed match, not a sample.
+  static let maxLagNanoseconds: UInt64 = 15_000_000_000
+
+  private(set) var samples: [Double] = []
+  private(set) var firstSampleMilliseconds: Double?
+  private var lastAudible: UInt64?
+  private var onset: UInt64?
+  private var newestSegment: UInt64?
+
+  var summary: CaptionLagSummary {
+    CaptionLagSummary(p50Milliseconds: percentile(0.5), p95Milliseconds: percentile(0.95), count: samples.count)
+  }
+
+  /// Notes the first and last audible time of one captured chunk. A newer onset replaces an unused one.
+  mutating func recordAudible(first: UInt64, last: UInt64) {
+    let afterQuiet = lastAudible.map { first >= $0 && first - $0 >= Self.quietNanoseconds } ?? true
+    if afterQuiet { onset = first }
+    lastAudible = max(last, lastAudible ?? 0)
+  }
+
+  /// Call for each text event. Only the first text of a segment newer than all earlier ones counts.
+  /// Returns the new sample in milliseconds. Each onset makes at most one sample.
+  @discardableResult
+  mutating func recordText(segment: UInt64, at now: UInt64) -> Double? {
+    if let newestSegment, segment <= newestSegment { return nil }
+    newestSegment = segment
+    // Text before the onset belongs to earlier sound. Keep the onset for a later segment.
+    guard let start = onset, now >= start else { return nil }
+    onset = nil
+    guard now - start <= Self.maxLagNanoseconds else { return nil }
+    let milliseconds = Double(now - start) / 1_000_000
+    samples.append(milliseconds)
+    if samples.count > Self.capacity { samples.removeFirst(samples.count - Self.capacity) }
+    if firstSampleMilliseconds == nil { firstSampleMilliseconds = milliseconds }
+    return milliseconds
+  }
+
+  /// Forgets the open onset. A pause calls this, so paused time never becomes a lag sample.
+  mutating func clearOnset() {
+    onset = nil
+    lastAudible = nil
+  }
+
+  /// Nearest-rank percentile: the value at rank `ceil(fraction * count)`.
+  private func percentile(_ fraction: Double) -> Double? {
+    guard !samples.isEmpty else { return nil }
+    let sorted = samples.sorted()
+    let rank = Int((fraction * Double(sorted.count)).rounded(.up))
+    return sorted[min(max(rank, 1), sorted.count) - 1]
+  }
+}
+
+/// What the capture worker lends to the UI once the engine exists. Both calls are safe from any
+/// thread: `setPaused` never blocks, and `sentSeconds` stays valid after the engine stops.
+struct EngineControl: Sendable {
+  var setPaused: @Sendable (Bool) -> Void
+  var sentSeconds: @Sendable () -> Double
+}
+
 /// Tracks callback order on the Rust dispatcher thread before the UI receives events.
 /// Order checks cover the newest `trackedSegments` segments and keep only `maxProblems`
 /// messages, so memory stays bounded over multi-hour sessions. Events for a segment that
@@ -46,8 +127,9 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
   private var errors = 0
   private var stopped = false
   private var noSignalHandler: (@Sendable (Bool) -> Void)?
-  private var firstAudibleNanoseconds: UInt64?
-  private var firstSourceDelay: Double?
+  private var lag = CaptionLagWindow()
+  private var control: EngineControl?
+  private var paused = false
   private let start = Date()
   private let receive: @Sendable (String) -> Void
   private let receiveEvent: (@Sendable (CaptionEvent) -> Void)?
@@ -73,16 +155,7 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
         if state.sourceFinal { addProblem("Partial after source final for #\(segment)") }
         state.opened = true
       }
-      var delay = ""
-      if firstSourceDelay == nil, !text.isEmpty, let onset = firstAudibleNanoseconds {
-        let now = AudioConvertHostTimeToNanos(AudioGetCurrentHostTime())
-        if now >= onset {
-          let milliseconds = Double(now - onset) / 1_000_000
-          firstSourceDelay = milliseconds
-          delay = String(format: "  [first source delay %.0f ms from captured audio onset]", milliseconds)
-        }
-      }
-      description = "SourcePartial #\(segment)  \(text)\(delay)"
+      description = "SourcePartial #\(segment)  \(text)\(lagNote(segment, hasText: !text.isEmpty))"
     case .sourceFinal(let segment, let text):
       update(segment) { state in
         if state.sourceFinal { addProblem("Duplicate source final for #\(segment)") }
@@ -90,7 +163,7 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
         state.sourceFinal = true
       }
       sawSourceFinal = true
-      description = "SourceFinal #\(segment)  \(text)"
+      description = "SourceFinal #\(segment)  \(text)\(lagNote(segment, hasText: !text.isEmpty))"
     case .translation(let segment, let head, let tail, let status, let revision):
       update(segment) { state in
         state.opened = true
@@ -105,8 +178,9 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
           state.translationFinal = true
         }
       }
+      let note = lagNote(segment, hasText: !head.isEmpty || !tail.isEmpty)
       description =
-        "Translation #\(segment) r\(revision) \(status)  \(head)\(tail.isEmpty ? "" : " ⟨\(tail)⟩")"
+        "Translation #\(segment) r\(revision) \(status)  \(head)\(tail.isEmpty ? "" : " ⟨\(tail)⟩")\(note)"
     case .status(let message):
       connected = connected || message == connectedStatus()
       description = "Status  \(message)"
@@ -136,6 +210,15 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
     if problems.count < Self.maxProblems { problems.append(text) } else { droppedProblems += 1 }
   }
 
+  /// Must hold `lock`. Feeds the first text of a new segment to the lag window.
+  /// Returns a log note when this text made a sample.
+  private func lagNote(_ segment: UInt64, hasText: Bool) -> String {
+    guard hasText else { return "" }
+    let now = AudioConvertHostTimeToNanos(AudioGetCurrentHostTime())
+    guard let milliseconds = lag.recordText(segment: segment, at: now) else { return "" }
+    return String(format: "  [caption lag %.0f ms from audible onset]", milliseconds)
+  }
+
   /// Number of segments with live order state. Tests use it to check the bound.
   var trackedSegmentCount: Int {
     lock.lock()
@@ -143,21 +226,66 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
     return segments.count
   }
 
-  /// Records the first sample above -40 dBFS. This is an audible-onset proxy, not a speech detector.
+  /// Feeds audible onsets to the lag window. Audible means a sample at or above -40 dBFS.
+  /// This is an audible-onset proxy, not a speech detector.
   func recordCapturedAudio(_ samples: [Float], nanoseconds: UInt64, sampleRate: UInt32) {
-    guard sampleRate > 0, let first = samples.firstIndex(where: { abs($0) >= 0.01 }) else { return }
+    guard sampleRate > 0, let first = samples.firstIndex(where: { abs($0) >= 0.01 }),
+      let last = samples.lastIndex(where: { abs($0) >= 0.01 })
+    else { return }
+    func time(_ index: Int) -> UInt64 { nanoseconds + UInt64(Double(index) / Double(sampleRate) * 1_000_000_000) }
     lock.lock()
     defer { lock.unlock() }
-    if firstAudibleNanoseconds == nil {
-      firstAudibleNanoseconds = nanoseconds
-        + UInt64(Double(first) / Double(sampleRate) * 1_000_000_000)
-    }
+    // Audio heard while paused is not sent, so it must not start a lag sample.
+    guard !paused else { return }
+    lag.recordAudible(first: time(first), last: time(last))
   }
 
+  /// The worker calls this once the engine exists. Tests call it to fake an engine.
+  func attach(_ control: EngineControl) {
+    lock.lock()
+    self.control = control
+    lock.unlock()
+  }
+
+  /// Pauses or resumes sending audio. Does nothing before `attach`, so the flag stays false.
+  func setPaused(_ value: Bool) {
+    lock.lock()
+    guard let control else {
+      lock.unlock()
+      return
+    }
+    paused = value
+    if value { lag.clearOnset() }
+    lock.unlock()
+    control.setPaused(value)
+  }
+
+  var isPaused: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return paused
+  }
+
+  /// Seconds of audio sent to the service in this capture. 0 before `attach`.
+  var sentSeconds: Double {
+    lock.lock()
+    let control = control
+    lock.unlock()
+    return control?.sentSeconds() ?? 0
+  }
+
+  /// Percentiles of the latest lag samples.
+  var captionLag: CaptionLagSummary {
+    lock.lock()
+    defer { lock.unlock() }
+    return lag.summary
+  }
+
+  /// The first lag sample of this capture. The live and soak tests read it.
   var firstSourceDelayMilliseconds: Double? {
     lock.lock()
     defer { lock.unlock() }
-    return firstSourceDelay
+    return lag.firstSampleMilliseconds
   }
 
   func captureStatus(_ message: String) {

@@ -33,11 +33,11 @@ private enum SettingsPage: String, CaseIterable, Identifiable {
     /// Matches page names and the controls that appear on each page.
     func matches(_ query: String) -> Bool {
         let terms: String = switch self {
-        case .setup: "Gemini API key Keychain language auto detect translate translation target what's playing hint show match names spelling audio permission privacy billing"
+        case .setup: "Preview sample captions demo try Gemini API key Keychain language auto detect translate translation target what's playing hint show match names spelling audio permission privacy billing advanced model names Live Translate Transcribe Live"
         case .general: "overlay show hide click-through position size reset"
         case .captions: "appearance preview transparency opacity font text size original speech"
-        case .history: "saved sessions transcript captions save search rename copy export txt srt json delete"
-        case .connection: "Core Audio capture status failure notice delay latency events log"
+        case .history: "saved sessions transcript captions save keep retention days delete old search rename copy export txt srt vtt webvtt json"
+        case .connection: "Core Audio capture status failure notice delay latency lag p50 p95 median events log usage sent minutes month cost estimate price pause after limit session silence gate billing"
         case .about: "Doot version SwiftUI AppKit Rust"
         }
         return query.split(whereSeparator: { $0.isWhitespace }).allSatisfy {
@@ -230,8 +230,8 @@ struct DootSettingsView: View {
                 LabeledContent("Capture backend", value: "Core Audio process tap")
                 LabeledContent("Speech service", value: "Gemini Live")
                 LabeledContent("Capture", value: model.snapshot.phase.rawValue.capitalized)
-                LabeledContent("First source delay", value: firstSourceDelay)
-                Text("The delay starts at the first audible captured sample and ends when the first source text arrives.")
+                LabeledContent("Caption lag", value: model.captionLag.text)
+                Text("Caption lag is the time from a sound that starts after a short pause to the first text of the next new caption. It uses the latest 40 samples. It does not detect speech. Music before speech makes it too high.")
                     .font(.caption).foregroundStyle(.secondary)
                 if let failure = model.snapshot.banner {
                     Label(failure.message, systemImage: "exclamationmark.triangle.fill")
@@ -242,6 +242,27 @@ struct DootSettingsView: View {
                 }
                 Button(model.captureLabel, action: model.toggleCapture)
                     .disabled(model.snapshot.phase == .stopping || model.quitting)
+            }
+            Section {
+                LabeledContent("Sent this session", value: usageText(model.sessionSentSeconds))
+                LabeledContent("Sent this month", value: usageText(model.monthSentSeconds))
+                Picker("Pause after", selection: preference(\.sessionLimitMinutes)) {
+                    Text("Off").tag(0)
+                    ForEach(SessionLimit.choices.dropFirst(), id: \.self) { Text("\($0) minutes").tag($0) }
+                }
+                Text("Pauses the capture when this much audio has been sent. Resume allows the same time again. Applies to the next capture.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Toggle("Stop sending audio during silence", isOn: preference(\.silenceGate))
+                Text("Gemini bills the audio that is sent. Captions resume when sound returns. Applies to the next capture.")
+                    .font(.caption).foregroundStyle(.secondary)
+                LabeledContent("Cost per minute") {
+                    TextField("Cost per minute", value: preference(\.costPerMinute), format: .number, prompt: Text("Not set"))
+                        .labelsHidden().multilineTextAlignment(.trailing).frame(width: 100)
+                }
+                Text("Optional. Enter the price from your Google bill, in your own currency. Doot does not know the price. The cost shown is an estimate: minutes sent times this number.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } header: {
+                Text("Usage")
             }
             Section("Audio access") {
                 Text("macOS requests system audio recording access when capture starts. The microphone is not used. Silence alone does not prove access is denied: nothing may be playing. If speech is playing and only silence arrives, check Doot under Screen & System Audio Recording, then start again.")
@@ -266,9 +287,11 @@ struct DootSettingsView: View {
         .formStyle(.grouped)
     }
 
-    private var firstSourceDelay: String {
-        guard let delay = model.firstSourceDelayMilliseconds else { return "No sample yet" }
-        return String(format: "%.2f s", delay / 1_000)
+    /// Sent time, plus an estimated cost when the user entered a price.
+    private func usageText(_ seconds: Double) -> String {
+        let time = UsageFormat.duration(seconds)
+        guard let cost = UsageFormat.estimate(seconds: seconds, costPerMinute: model.preferences.costPerMinute) else { return time }
+        return "\(time) · estimated cost \(cost)"
     }
 
     /// Routes edits through the model so preferences can be normalized and saved.
@@ -343,6 +366,26 @@ private struct SetupView: View {
                 Text("A show, film, or match name helps Gemini spell names. Applies to the next capture.")
             }
             .disabled(model.languagesLocked)
+
+            Section {
+                DisclosureGroup("Advanced") {
+                    TextField("Live Translate model", text: preference(\.liveTranslateModel), prompt: Text("Default"))
+                    TextField("Transcribe Live model", text: preference(\.transcribeModel), prompt: Text("Default"))
+                    Text("Preview model names change. Leave these empty unless Google renames a model. Doot uses the Live Translate field when translation is on, and the Transcribe Live field when it is off. Applies to the next capture.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .disabled(model.languagesLocked)
+
+            Section {
+                Button(model.snapshot.phase == .demo ? "Stop Preview" : "Preview Sample Captions", action: model.toggleDemo)
+                    .disabled(model.snapshot.phase.isActive || model.quitting)
+                    .accessibilityHint("Shows sample captions in the overlay. No audio is captured and nothing is saved.")
+            } header: {
+                Text("Try the overlay")
+            } footer: {
+                Text("Plays a short sample in the overlay. It needs no key and no audio access. It follows the translation setting.")
+            }
 
             Section {
                 HStack {
