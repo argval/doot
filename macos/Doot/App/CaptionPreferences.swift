@@ -1,3 +1,4 @@
+import DootCore
 import Foundation
 
 /// Stores appearance and engine options. The Gemini key stays in the Keychain.
@@ -82,8 +83,11 @@ struct CaptionLanguage: Identifiable, Sendable {
     return Locale(identifier: id).localizedString(forLanguageCode: id)?.localizedStandardContains(needle) == true
   }
 
-  static func choices(allowingAuto: Bool) -> [Self] {
-    (allowingAuto ? codes : targetCodes).map { Self(id: $0) }
+  /// Source choices without translation leave out languages Transcribe Live does not list.
+  static func choices(allowingAuto: Bool, transcribing: Bool = false) -> [Self] {
+    (allowingAuto ? codes : targetCodes)
+      .filter { !transcribing || transcribeLiveSupports(language: $0) }
+      .map { Self(id: $0) }
   }
 
   // Languages that Gemini Live accepts. Source and target use the same list.

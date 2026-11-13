@@ -47,6 +47,20 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_REPLAY_SAMPLES: usize = 6 * SAMPLE_RATE as usize;
 /// Captions trail their audio by ~2 s, so keep that much after each one.
 const REPLAY_TRAIL: Duration = Duration::from_millis(2_500);
+/// After Stop, an open caption is done once its text has not changed for this long.
+/// doot uses 450 ms; live, Live Translate's pieces came up to ~0.8 s apart, which cut the last words.
+const CAPTION_QUIET: Duration = Duration::from_millis(1_000);
+/// Longest wait after Stop for the last words of an open caption.
+pub const FLUSH_CAP: Duration = Duration::from_secs(3);
+/// App languages that Gemini Transcribe Live does not list (doot's set). Live Translate takes them.
+const TRANSCRIBE_UNSUPPORTED: &[&str] = &["ak", "sq", "eu", "rw", "su", "zu", "kok", "ks", "sa", "sat", "mni", "brx", "mai", "doi"];
+
+/// False for a source language that only Live Translate accepts, so captions
+/// without translation cannot run in it.
+pub fn transcribe_live_supports(language: &str) -> bool {
+    let primary = language.split(['-', '_']).next().unwrap_or("").to_lowercase();
+    !TRANSCRIBE_UNSUPPORTED.contains(&primary.as_str())
+}
 
 pub struct GeminiLive {
     api_key: Secret,
@@ -199,6 +213,12 @@ impl GeminiLive {
 
 impl SpeechProvider for GeminiLive {
     async fn connect(&self) -> Result<ProviderConnection, ProviderError> {
+        if self.target.is_none() && !transcribe_live_supports(&self.source) {
+            return Err(ProviderError::Rejected(format!(
+                "Gemini Transcribe Live does not support the language \"{}\". Turn on translation or choose another language",
+                self.source
+            )));
+        }
         let handle = lock(&self.resume).clone();
         let result = self.open(handle.as_deref()).await;
         match result {
@@ -271,6 +291,9 @@ fn on_server(message: &Value, turn: &mut Turn, resume: &Mutex<Option<String>>) -
     Server::Events(Vec::new())
 }
 
+type Sink = futures_util::stream::SplitSink<Ws, Message>;
+type Stream = futures_util::stream::SplitStream<Ws>;
+
 /// Sends audio and reads captions until the host stops, the service asks for
 /// a new connection, or the socket fails. Always finishes the open caption first.
 /// `replay.0` is audio the previous session left unanswered; it goes out first.
@@ -279,6 +302,8 @@ async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sen
     let (mut sink, mut stream) = ws.split();
     let (replayed, leftover) = replay;
     let mut renew_at: Option<Instant> = None;
+    // A warning about this session goes out after its open caption is finished.
+    let mut warning = None;
     if !replayed.is_empty() {
         tracing::info!(frames = replayed.len(), "replaying audio the stalled session did not answer");
     }
@@ -293,14 +318,17 @@ async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sen
         loop {
             let out = tokio::select! {
                 frame = audio.recv() => {
-                    let Some(frame) = frame else { break End::Stopped };
+                    let Some(frame) = frame else {
+                        flush(&mut sink, &mut stream, &mut turn, &events, &resume).await;
+                        break End::Stopped;
+                    };
                     if let Some(problem) = turn.stall.on_audio(&frame.1) {
                         // The same stalled session state can stall again: start a new one,
                         // and give it the audio this one never answered, this frame included.
                         *lock(&resume) = None;
                         turn.replay.push(frame);
                         *lock(&leftover) = take(&mut turn.replay).into();
-                        let _ = events.send(ProviderEvent::Warning(format!("Gemini {problem}; reconnecting"))).await;
+                        warning = Some(ProviderEvent::Warning(format!("Gemini {problem}; reconnecting")));
                         break End::Renew;
                     }
                     match send(&mut sink, &mut turn, frame).await {
@@ -332,7 +360,7 @@ async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sen
             }
         }
     };
-    for event in turn.finish() {
+    for event in turn.finish().into_iter().chain(warning) {
         if events.send(event).await.is_err() {
             return;
         }
@@ -347,8 +375,49 @@ async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sen
     }
 }
 
+/// On Stop, sends a short silence and the end of the audio, then keeps reading the
+/// last words of the open caption until its text is quiet for `CAPTION_QUIET`, the
+/// turn completes, or `FLUSH_CAP` passes. With no open caption it returns at once, as in doot.
+/// Live, without the silence Live Translate dropped the last word of the speech.
+async fn flush(sink: &mut Sink, stream: &mut Stream, turn: &mut Turn, events: &mpsc::Sender<ProviderEvent>, resume: &Mutex<Option<String>>) {
+    if !turn.is_open() {
+        return;
+    }
+    let _ = timeout(FLUSH_CAP, async {
+        let silence = audio_message(&vec![0.0; (SILENCE_MS as usize + 100) * SAMPLE_RATE as usize / 1000]);
+        let end = json!({"realtimeInput": {"audioStreamEnd": true}}).to_string();
+        if sink.send(Message::Text(silence.into())).await.is_err() || sink.send(Message::Text(end.into())).await.is_err() {
+            return;
+        }
+        let mut quiet = Instant::now() + CAPTION_QUIET;
+        loop {
+            let message = tokio::select! {
+                message = stream.next() => message,
+                _ = sleep_until(quiet) => return,
+            };
+            let Some(Ok(message)) = message else { return };
+            match json_of(&message).map(|m| on_server(&m, turn, resume)) {
+                Some(Server::Events(out)) if !out.is_empty() => {
+                    for event in out {
+                        if events.send(event).await.is_err() {
+                            return;
+                        }
+                    }
+                    if !turn.is_open() {
+                        return; // the turn completed
+                    }
+                    quiet = Instant::now() + CAPTION_QUIET;
+                }
+                Some(Server::Failed(_)) => return,
+                _ => {}
+            }
+        }
+    })
+    .await;
+}
+
 /// Sends one audio frame and keeps it until a caption answers it.
-async fn send(sink: &mut futures_util::stream::SplitSink<Ws, Message>, turn: &mut Turn, (at, samples): Timed) -> Result<Vec<ProviderEvent>, End> {
+async fn send(sink: &mut Sink, turn: &mut Turn, (at, samples): Timed) -> Result<Vec<ProviderEvent>, End> {
     match timeout(SEND_TIMEOUT, sink.send(Message::Text(audio_message(&samples).into()))).await {
         Ok(Ok(())) => {
             let out = turn.on_audio(at, samples.len());
@@ -600,6 +669,10 @@ impl Turn {
         self.start = Some(end);
         self.emitted = (self.source.clone(), self.translated.clone());
         out.push(ProviderEvent::Partial { source: self.source.clone(), translation: self.translated.clone() });
+    }
+
+    fn is_open(&self) -> bool {
+        !self.source.is_empty() || !self.translated.is_empty()
     }
 
     /// Ends the open caption (Gemini's `turnComplete`, or the end of the connection).
@@ -910,8 +983,8 @@ mod tests {
         session.audio.send((Instant::now(), vec![0.5; second])).await.unwrap();
         assert_eq!(audio_samples(&mut server).await, second);
         session.audio.send((Instant::now(), vec![0.5; 3 * second])).await.unwrap();
+        assert_eq!(finals(&[session.events.recv().await.unwrap()]), vec![("Hola", "")], "the open caption is finished first");
         assert!(matches!(session.events.recv().await, Some(ProviderEvent::Warning(w)) if w.contains("stopped responding")));
-        session.events.recv().await; // the open caption is finished
         assert_eq!(session.events.recv().await, Some(ProviderEvent::Reconnect));
 
         let connecting = tokio::spawn({
@@ -938,6 +1011,33 @@ mod tests {
         });
         let result = tokio::spawn(tokio_tungstenite::connect_async(format!("wss://{address}/live"))).await;
         assert!(matches!(result, Ok(Err(_))), "expected a TLS error, not a panic");
+    }
+
+    #[tokio::test]
+    async fn stop_waits_for_the_last_words_of_the_open_caption() {
+        let (endpoint, mut sockets) = fake_service().await;
+        let gemini = provider(endpoint);
+        let connecting = tokio::spawn(async move { gemini.connect().await });
+        let mut server = sockets.recv().await.unwrap();
+        next_json(&mut server).await;
+        say(&mut server, json!({"setupComplete": {}})).await;
+        let ProviderConnection { audio, mut events } = connecting.await.unwrap().unwrap();
+        say(&mut server, json!({"serverContent": {"outputTranscription": {"text": "Hello"}}})).await;
+        assert_eq!(events.recv().await, Some(partial("", "Hello")));
+        drop(audio);
+        assert_eq!(audio_samples(&mut server).await, 800 * SAMPLE_RATE as usize / 1000, "silence lets the voice detection end the speech");
+        assert_eq!(next_json(&mut server).await, json!({"realtimeInput": {"audioStreamEnd": true}}));
+        say(&mut server, json!({"serverContent": {"outputTranscription": {"text": "there"}}})).await;
+        assert_eq!(events.recv().await, Some(partial("", "Hello there")));
+        assert_eq!(finals(&[events.recv().await.unwrap()]), vec![("", "Hello there")], "words after Stop join the caption");
+        assert_eq!(events.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn transcribe_live_rejects_a_language_it_does_not_list() {
+        let config = EngineConfig::new("ak", None, Secret::new("k"));
+        assert!(matches!(GeminiLive::new(&config).connect().await, Err(ProviderError::Rejected(m)) if m.contains("\"ak\"")));
+        assert!(transcribe_live_supports("pt-BR") && transcribe_live_supports("auto") && !transcribe_live_supports("EU"));
     }
 
     #[tokio::test]

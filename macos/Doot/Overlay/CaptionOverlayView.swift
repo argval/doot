@@ -302,6 +302,7 @@ struct CaptionOverlayView: View {
             OverlayLanguagePicker(
                     selection: model.preferences.sourceLanguage,
                     allowingAuto: true,
+                    transcribing: !model.preferences.translates,
                     help: "Speech language",
                     disabled: model.languagesLocked,
                     isOpen: $sourceLanguageOpen
@@ -454,6 +455,8 @@ struct OverlayListeningIndicator: View {
 struct OverlayLanguagePicker: View {
     let selection: String
     let allowingAuto: Bool
+    /// Translation is off, so only languages Transcribe Live lists are offered.
+    var transcribing = false
     let help: String
     let disabled: Bool
     @Binding var isOpen: Bool
@@ -462,7 +465,7 @@ struct OverlayLanguagePicker: View {
     @FocusState private var searchFocused: Bool
 
     private var results: [CaptionLanguage] {
-        CaptionLanguage.choices(allowingAuto: allowingAuto)
+        CaptionLanguage.choices(allowingAuto: allowingAuto, transcribing: transcribing)
             .filter { $0.matches(query) }
     }
 

@@ -73,4 +73,11 @@ final class CaptionPreferencesTests: XCTestCase {
     XCTAssertEqual(CaptionLanguage.choices(allowingAuto: true).first?.label, "Auto detect")
     XCTAssertEqual(CaptionLanguage.choices(allowingAuto: false).map(\.id), CaptionLanguage.targetCodes)
   }
+
+  func testTranscriptionOffersOnlyLanguagesTranscribeLiveLists() {
+    let ids = CaptionLanguage.choices(allowingAuto: true, transcribing: true).map(\.id)
+    XCTAssertTrue(ids.contains("auto") && ids.contains("en") && ids.contains("hi"))
+    XCTAssertFalse(ids.contains("ak") || ids.contains("eu"), "Transcribe Live does not list these.")
+    XCTAssertTrue(CaptionLanguage.choices(allowingAuto: true).map(\.id).contains("ak"), "Translation still offers them.")
+  }
 }
