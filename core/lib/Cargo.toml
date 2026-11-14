@@ -8,6 +8,7 @@ crossbeam-queue = "0.3.14"
 # Base64 for the audio frames. Already in the build through tungstenite.
 data-encoding = "2.11.1"
 futures-util = "0.3.34"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "json"] }
 rubato = "5.0.1"
 # Only to pick `ring` (already in the build) as the TLS crypto provider. Without one, wss:// panics.
 rustls = { version = "0.23.46", default-features = false, features = ["ring"] }
@@ -17,6 +18,7 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.0", features = ["rt-multi-thread", "macros", "sync", "time"] }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
 tracing = "0.1.44"
+webpki-roots = "1.0.12"
 
 [dev-dependencies]
 dotenvy = "0.15.7"
