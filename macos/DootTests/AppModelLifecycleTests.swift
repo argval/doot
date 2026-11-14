@@ -309,6 +309,40 @@ final class AppModelLifecycleTests: XCTestCase {
     XCTAssertEqual(seen.value?.silenceGate, true, "The gate is on by default.")
   }
 
+  func testSarvamStartUsesTheSarvamKeyAndTheGeminiKeyOnlyForNameLearning() async throws {
+    let seen = SettingsBox()
+    let model = AppModel(runner: { settings, _, _, _ in seen.value = settings }, defaults: try throwawayDefaults())
+    model.updatePreferences {
+      $0.speechRoute = .sarvam
+      $0.sourceLanguage = "hi"
+      $0.translateEnabled = true
+      $0.targetLanguage = "ta"
+      $0.liveTranslateModel = "gemini-only-model"
+    }
+    model.sarvamKey = "sarvam-key"
+    model.geminiKey = "gemini-key"
+    model.start()
+    try await until("settings") { seen.value != nil }
+    XCTAssertEqual(seen.value?.service, .sarvam)
+    XCTAssertEqual(seen.value?.apiKey, "sarvam-key")
+    XCTAssertEqual(seen.value?.contextKey, "gemini-key", "Name learning is on by default and uses Gemini.")
+    XCTAssertNil(seen.value?.model, "Gemini model names must not reach Sarvam.")
+    XCTAssertEqual(seen.value?.dstLang, "ta")
+  }
+
+  func testNameLearningIsOffWhenTurnedOffOrWithoutAGeminiKey() async throws {
+    for (learn, key) in [(false, "gemini-key"), (true, "")] {
+      let seen = SettingsBox()
+      let model = AppModel(runner: { settings, _, _, _ in seen.value = settings }, defaults: try throwawayDefaults())
+      model.updatePreferences { $0.learnNames = learn }
+      model.geminiKey = key
+      model.start()
+      try await until("settings") { seen.value != nil }
+      XCTAssertEqual(seen.value?.service, .gemini)
+      XCTAssertNil(seen.value?.contextKey, "learn \(learn), key \(key.isEmpty ? "empty" : "set")")
+    }
+  }
+
   func testStillStoppingNoticeNamesTheWait() async throws {
     let release = DispatchSemaphore(value: 0)
     let model = AppModel { _, _, _, _ in release.wait() }

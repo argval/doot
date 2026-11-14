@@ -1,8 +1,11 @@
-//! Live tests: real Gemini Live through the public `Engine` API, at real-time speed.
-//! They cost a little money and need `GEMINI_API_KEY` in the environment (a
-//! repo-root `.env` works). `GEMINI_MODEL` replaces the default model.
+//! Live tests: Gemini, OpenAI and Sarvam through the public `Engine` API,
+//! at real-time speed. They cost a little money and need the matching provider
+//! key in the environment (a repo-root `.env` works). `GEMINI_MODEL`
+//! replaces the default Gemini model.
 //! Run with: cargo test -p doot-core --test live -- --ignored --nocapture
 
+use doot_core::openai::OpenAiRealtime;
+use doot_core::sarvam::SarvamRealtime;
 use doot_core::{CONNECTED, CaptionEvent, CaptionListener, Engine, EngineConfig, Secret, TranslationStatus};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -38,21 +41,40 @@ struct Segment {
 
 /// Feeds `wav` in real time and returns the segments and the status messages.
 /// Checks the event order on the way.
-fn run(wav: &str, src: &str, dst: Option<&str>, silence_gate: bool) -> (BTreeMap<u64, Segment>, Vec<String>) {
+fn run(wav: &str, src: &str, dst: Option<&str>, silence_gate: bool, openai: bool) -> (BTreeMap<u64, Segment>, Vec<String>) {
+    run_provider(wav, src, dst, silence_gate, if openai { "openai" } else { "gemini" })
+}
+
+/// Uses the selected service while keeping the same caption checks for all routes.
+fn run_provider(wav: &str, src: &str, dst: Option<&str>, silence_gate: bool, provider: &str) -> (BTreeMap<u64, Segment>, Vec<String>) {
     let _ = dotenvy::dotenv();
-    let key = std::env::var("GEMINI_API_KEY").expect("set GEMINI_API_KEY (a repo-root .env works) to run the live tests");
+    let name = match provider { "openai" => "OPENAI_API_KEY", "sarvam" => "SARVAM_API_KEY", _ => "GEMINI_API_KEY" };
+    let key = std::env::var(name).unwrap_or_else(|_| panic!("set {name} (a repo-root .env works) to run the live tests"));
     let mut config = EngineConfig::new(src, dst.map(String::from), Secret::new(key));
-    config.model = std::env::var("GEMINI_MODEL").ok();
+    if provider == "gemini" {
+        config.model = std::env::var("GEMINI_MODEL").ok();
+    }
     config.silence_gate = silence_gate;
 
     let (samples, rate) = read_wav(wav);
     let collected = Arc::new(Collect(Mutex::new(Vec::new())));
-    let engine = Engine::new(config, collected.clone()).expect("engine starts");
+    let engine = match provider {
+        "openai" => {
+            let provider = OpenAiRealtime::new(&config);
+            Engine::with_provider(config, collected.clone(), provider)
+        }
+        "sarvam" => {
+            let provider = SarvamRealtime::new(&config);
+            Engine::with_provider(config, collected.clone(), provider)
+        }
+        _ => Engine::new(config, collected.clone()),
+    }
+    .expect("engine starts");
     let events = || collected.0.lock().unwrap().iter().map(|(_, e)| e.clone()).collect::<Vec<_>>();
 
     let waited = Instant::now();
     while !events().iter().any(|e| matches!(e, CaptionEvent::Status { message } if message == CONNECTED)) {
-        assert!(waited.elapsed() < Duration::from_secs(15), "Gemini did not connect: {:?}", events());
+        assert!(waited.elapsed() < Duration::from_secs(15), "the service did not connect: {:?}", events());
         std::thread::sleep(Duration::from_millis(50));
     }
 
@@ -111,7 +133,7 @@ fn run(wav: &str, src: &str, dst: Option<&str>, silence_gate: bool) -> (BTreeMap
 #[test]
 #[ignore = "needs GEMINI_API_KEY and costs money"]
 fn live_translate_spanish_to_english() {
-    let (segments, _) = run("es.wav", "es", Some("en"), false);
+    let (segments, _) = run("es.wav", "es", Some("en"), false, false);
     let english: String = segments.values().filter_map(|s| s.translation_final.clone()).collect::<Vec<_>>().join(" ").to_lowercase();
     println!("translation: {english}");
     // The clip says: "... cómo aprenden los ordenadores a entender el habla ..."
@@ -121,7 +143,7 @@ fn live_translate_spanish_to_english() {
 #[test]
 #[ignore = "needs GEMINI_API_KEY and costs money"]
 fn transcribe_live_english() {
-    let (segments, _) = run("en.wav", "en", None, false);
+    let (segments, _) = run("en.wav", "en", None, false, false);
     let text: String = segments.values().filter_map(|s| s.source_final.clone()).collect::<Vec<_>>().join(" ").to_lowercase();
     println!("transcript: {text}");
     assert!(text.contains("computers") && text.contains("speech"), "unexpected transcript: {text}");
@@ -139,18 +161,63 @@ fn silence_gate_resumes_audio_on_the_same_connection() {
         assert_eq!(statuses.iter().filter(|s| *s == CONNECTED).count(), 1, "reconnected: {statuses:?}");
         assert!(!statuses.iter().any(|s| s.contains("reconnecting")), "stall detected: {statuses:?}");
     };
-    let (segments, statuses) = run("gap.wav", "es", Some("en"), true);
+    let (segments, statuses) = run("gap.wav", "es", Some("en"), true, false);
     let english: String = segments.values().filter_map(|s| s.translation_final.clone()).collect::<Vec<_>>().join(" ").to_lowercase();
     println!("translation: {english}");
     one_connection(&statuses);
     assert!(english.contains("welcome"), "part 1 missing: {english}");
     assert!(english.contains("computer") || english.contains("speech"), "part 2 missing: {english}");
 
-    let (segments, statuses) = run("gap.wav", "es", None, true);
+    let (segments, statuses) = run("gap.wav", "es", None, true, false);
     let spanish: String = segments.values().filter_map(|s| s.source_final.clone()).collect::<Vec<_>>().join(" ").to_lowercase();
     println!("transcript: {spanish}");
     one_connection(&statuses);
     assert!(spanish.contains("bienvenidos"), "part 1 missing: {spanish}");
-    // Not "ordenadores": on 2026-11-13 Transcribe Live lost that word with the gate off too.
-    assert!(spanish.contains("hablar"), "part 2 missing: {spanish}");
+    // Gemini's own speech detection lost "programa" and "ordenadores"; the core's marks keep them.
+    assert!(spanish.contains("programa") && spanish.contains("ordenadores"), "words lost: {spanish}");
 }
+
+/// OpenAI for comparison: both sentences of `gap.wav`, each mode.
+#[test]
+#[ignore = "needs OPENAI_API_KEY and costs money"]
+fn openai_translates_and_transcribes_both_sentences() {
+    let (segments, _) = run("gap.wav", "es", Some("en"), false, true);
+    let english: String = segments.values().filter_map(|s| s.translation_final.clone()).collect::<Vec<_>>().join(" ").to_lowercase();
+    println!("translation: {english}");
+    assert!(english.contains("welcome") && english.contains("speech"), "unexpected translation: {english}");
+
+    let (segments, _) = run("gap.wav", "es", None, false, true);
+    let spanish: String = segments.values().filter_map(|s| s.source_final.clone()).collect::<Vec<_>>().join(" ").to_lowercase();
+    println!("transcript: {spanish}");
+    assert!(spanish.contains("programa") && spanish.contains("ordenadores"), "words lost: {spanish}");
+}
+
+/// Every finished sentence must appear only once across caption segments.
+fn sarvam_captions(target: Option<&str>) {
+    let (segments, _) = run_provider("hi.wav", "hi", target, true, "sarvam");
+    let texts: Vec<_> = segments.values().filter_map(|s| {
+        if target.is_some() { s.translation_final.as_deref() } else { s.source_final.as_deref() }
+    }).collect();
+    assert!(!texts.is_empty() && texts.iter().all(|s| !s.trim().is_empty()), "no finished captions");
+    if target.is_some() {
+        assert!(segments.values().all(|s| s.translation_final.is_some()), "untranslated captions: {segments:?}");
+    }
+    let mut sentences = std::collections::HashSet::new();
+    for text in texts {
+        for sentence in text.split(['.', '।', '!', '?']).map(str::trim).filter(|s| !s.is_empty()) {
+            assert!(sentences.insert(sentence.to_lowercase()), "finished sentence shown twice: {sentence}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs SARVAM_API_KEY and costs money"]
+fn sarvam_transcribes_hindi() { sarvam_captions(None); }
+
+#[test]
+#[ignore = "needs SARVAM_API_KEY and costs money"]
+fn sarvam_translates_hindi_to_english() { sarvam_captions(Some("en")); }
+
+#[test]
+#[ignore = "needs SARVAM_API_KEY and costs money"]
+fn sarvam_translates_hindi_to_tamil() { sarvam_captions(Some("ta")); }

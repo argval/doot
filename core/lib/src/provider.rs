@@ -53,4 +53,8 @@ pub trait SpeechProvider: Send + Sync + 'static {
     fn sent_samples(&self) -> Arc<AtomicU64> {
         Arc::default()
     }
+
+    /// Replaces the spelling prompt (the hint plus learned names). Each provider uses it
+    /// when it can; one that cannot ignores it.
+    fn set_prompt(&self, _prompt: String) {}
 }

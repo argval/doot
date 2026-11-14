@@ -1,6 +1,7 @@
 #!/bin/sh
 # Rust checks. Unit tests are free and offline. Add --live to also run the live tests
-# (real Gemini Live, ~40 s, costs a little; needs GEMINI_API_KEY, see .env.example).
+# (real Gemini Live, OpenAI Realtime and Sarvam, costs a little; needs
+# GEMINI_API_KEY, OPENAI_API_KEY and SARVAM_API_KEY, see .env.example).
 set -eu
 cd "$(dirname "$0")/../core"
 cargo clippy --workspace --all-targets -- -D warnings

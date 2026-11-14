@@ -25,7 +25,7 @@ final class LiveSystemAudioTests: XCTestCase {
       }
       journal.cancel()
     }
-    let settings = EngineSettings(srcLang: "en", dstLang: nil, apiKey: key, historyDir: nil)
+    let settings = EngineSettings(srcLang: "en", dstLang: nil, apiKey: key, service: .gemini, historyDir: nil)
     // Bound the check even if permission is denied or playback fails.
     let timeout = DispatchWorkItem { journal.cancel() }
     DispatchQueue.global().asyncAfter(deadline: .now() + 45, execute: timeout)

@@ -39,6 +39,33 @@ final class CaptionPreferencesTests: XCTestCase {
     XCTAssertEqual(value.historyRetention, .forever)
     XCTAssertEqual(value.speechRoute, .gemini)
     XCTAssertFalse(value.soundCues)
+    XCTAssertTrue(value.learnNames, "Name learning is on for preferences saved before it existed.")
+  }
+
+  func testSarvamRouteKeepsIndianLanguagesAndRepairsOthers() throws {
+    var preferences = CaptionPreferences()
+    preferences.speechRoute = .sarvam
+    preferences.sourceLanguage = "or"
+    preferences.targetLanguage = "kok"
+    preferences.normalize()
+    XCTAssertEqual(preferences.sourceLanguage, "or", "Odia is a Sarvam language, though Gemini does not list it.")
+    XCTAssertEqual(preferences.targetLanguage, "kok")
+    preferences.sourceLanguage = "fr"
+    preferences.targetLanguage = "de"
+    preferences.normalize()
+    XCTAssertEqual(preferences.sourceLanguage, "hi")
+    XCTAssertEqual(preferences.targetLanguage, "en")
+    let back = try JSONDecoder().decode(CaptionPreferences.self, from: try JSONEncoder().encode(preferences))
+    XCTAssertEqual(back.speechRoute, .sarvam)
+  }
+
+  func testSarvamChoicesOfferAutoAndOnlySupportedTargets() {
+    let sources = CaptionLanguage.sarvamChoices(source: true, from: "hi").map(\.id)
+    XCTAssertEqual(sources.first, "auto")
+    XCTAssertTrue(sources.contains("ta") && !sources.contains("fr"))
+    let targets = CaptionLanguage.sarvamChoices(source: false, from: "hi").map(\.id)
+    XCTAssertTrue(targets.contains("en") && targets.contains("ta"))
+    XCTAssertFalse(targets.contains("auto"))
   }
 
   func testAppleRouteAndCuesRoundTripWithoutReplacingAuto() throws {

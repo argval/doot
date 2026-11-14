@@ -319,7 +319,8 @@ struct CaptionOverlayView: View {
     private func statusRow(_ message: String, lineLimit: Int = 2) -> some View {
         let busy = model.snapshot.phase == .starting || model.snapshot.phase == .stopping
             || model.snapshot.phase == .preparingImport || model.snapshot.phase == .finishingImport
-        let actions = model.snapshot.fileImport == nil ? [] : [OverlayStatusAction(
+            || model.snapshot.phase == .downloading
+        let actions = model.snapshot.fileImport == nil && model.snapshot.download == nil ? [] : [OverlayStatusAction(
             title: "Cancel", label: "Cancel file import", run: model.stop, minimumHeight: 44)]
         return OverlayStatusRow(message: message,
                                 symbol: model.clickThrough ? "cursorarrow.slash"
@@ -423,6 +424,7 @@ struct CaptionOverlayView: View {
         switch model.snapshot.phase {
         case .starting: return "Starting captions…"
         case .stopping: return "Stopping…"
+        case .downloading: return model.snapshot.download?.text ?? "Downloading…"
         case .demo: return "Sample captions · no audio is captured"
         case .paused: return ["Paused · no audio is sent", model.snapshot.pauseReason].compactMap { $0 }.joined(separator: " ")
         default: return model.snapshot.notice

@@ -59,6 +59,36 @@ final class AppleSpeechTests: XCTestCase {
     XCTAssertTrue(collected.errors.isEmpty, collected.errors.joined(separator: "; "))
     XCTAssertEqual(session.droppedFrames, 0, "File input must wait instead of dropping audio.")
   }
+
+  /// SpeechAnalyzer rejects a buffer that starts before the previous one ends, compared exactly.
+  /// Uneven live chunks and rounded file positions must never produce such a start time.
+  func testConverterStartTimesNeverOverlap() async throws {
+    guard #available(macOS 26, *) else { throw XCTSkip("Apple speech requires macOS 26 or later.") }
+    let source = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 44_100, channels: 1, interleaved: false))
+    let target = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: false))
+    let converter = try XCTUnwrap(AVAudioConverter(from: source, to: target))
+    let queue = AudioChunkQueue(capacity: 4_096)
+    let worker = SpeechAudioConverter(queue: queue, source: source, target: target, converter: converter)
+    var frame: UInt64 = 0
+    for index in 0..<2_000 {
+      let count = 2_205 + index % 7
+      // File positions are rounded to milliseconds, so a chunk can claim to start a few frames early.
+      let start = index % 50 == 49 ? frame - 20 : frame
+      try await queue.feed([Float](repeating: 0.1, count: count), startFrame: start)
+      frame = start + UInt64(count)
+    }
+    queue.finish()
+    var previousEnd = CMTime.zero
+    var buffers = 0
+    while let input = try await worker.next() {
+      let start = try XCTUnwrap(input.bufferStartTime)
+      XCTAssertGreaterThanOrEqual(CMTimeCompare(start, previousEnd), 0, "Buffer \(buffers) starts at \(start.seconds), before \(previousEnd.seconds).")
+      if CMTimeCompare(start, previousEnd) < 0 { break }
+      previousEnd = CMTimeAdd(start, CMTime(value: CMTimeValue(input.buffer.frameLength), timescale: CMTimeScale(target.sampleRate)))
+      buffers += 1
+    }
+    XCTAssertGreaterThan(buffers, 1_000)
+  }
 }
 
 @available(macOS 26, *)

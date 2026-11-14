@@ -3,7 +3,9 @@ import Foundation
 
 /// idle/failed → starting → capturing ⇄ paused → stopping → idle/failed; idle/failed → demo → idle.
 /// idle/failed → importing(preparing → reading ⇄ paused → finishing) → idle/failed.
-/// Cancel moves any import to stopping → idle. Running states exclude all other starts.
+/// idle/failed → downloading → importing(preparing …), or → idle/failed when the download ends.
+/// Cancel moves any import to stopping → idle, and a download straight to idle.
+/// Running states exclude all other starts.
 enum CapturePhase: String {
   case idle, starting, capturing, paused, stopping, failed
   case preparingImport = "preparing import"
@@ -11,9 +13,10 @@ enum CapturePhase: String {
   case importPaused = "import paused"
   case finishingImport = "finishing import"
   case demo = "sample captions"
+  case downloading
   var isImport: Bool { self == .preparingImport || self == .importing || self == .importPaused || self == .finishingImport }
   var isPaused: Bool { self == .paused || self == .importPaused }
-  var isActive: Bool { self == .starting || self == .capturing || self == .paused || self == .stopping || isImport }
+  var isActive: Bool { self == .starting || self == .capturing || self == .paused || self == .stopping || self == .downloading || isImport }
   /// A real capture or the sample captions run, so the capture control means "stop".
   var isRunning: Bool { isActive || self == .demo }
 }
@@ -54,6 +57,8 @@ struct SessionSnapshot {
   /// Why the capture is paused, when Doot paused it. The user's own pause has no reason.
   var pauseReason: String?
   var fileImport: ImportProgress?
+  /// Bytes received while the phase is `.downloading`.
+  var download: DownloadProgress?
   /// A failure ends the session, so it wins over a warning about a running one. Nothing is sent
   /// while paused, so a silence warning would mislead.
   var banner: CaptionFailure? { failure ?? (phase.isPaused ? nil : audioWarning) }

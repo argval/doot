@@ -4,6 +4,7 @@
 //! checked here first.
 
 use doot_core::history::{self, ExportFormat, HistorySegment, HistorySession, HistorySummary};
+use doot_core::config::Service;
 use doot_core::{CaptionEvent, EngineConfig, Secret, TranslationStatus};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -85,6 +86,18 @@ pub fn connected_status() -> String {
 }
 
 /// False for a source language that needs translation on (Transcribe Live does not list it).
+/// Whether Sarvam can recognize this source language ("auto" included).
+#[uniffi::export]
+pub fn sarvam_speech_supports(language: String) -> bool {
+    doot_core::sarvam::speech_supports(&language)
+}
+
+/// Whether Sarvam can translate speech in `source` to `target`.
+#[uniffi::export]
+pub fn sarvam_translation_supports(source: String, target: String) -> bool {
+    doot_core::sarvam::translation_supports(&source, &target)
+}
+
 #[uniffi::export]
 pub fn transcribe_live_supports(language: String) -> bool {
     doot_core::gemini::transcribe_live_supports(&language)
@@ -93,12 +106,21 @@ pub fn transcribe_live_supports(language: String) -> bool {
 // ---------- settings ----------
 
 /// What the app can set. No `Debug`: this record holds the API key.
+/// The cloud speech service (the core's `Service`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum SpeechService {
+    Gemini,
+    Sarvam,
+}
+
 #[derive(Clone, uniffi::Record)]
 pub struct EngineSettings {
     pub src_lang: String,
     /// `None` = transcription only.
     pub dst_lang: Option<String>,
+    /// The key of `service`.
     pub api_key: String,
+    pub service: SpeechService,
     /// Folder for saved sessions. `None` = do not save this session.
     pub history_dir: Option<String>,
     /// "What's playing?": a show, film, or match name. Helps Gemini spell names.
@@ -110,6 +132,17 @@ pub struct EngineSettings {
     /// Stop sending audio after about 2 s of digital silence; resume when sound returns.
     #[uniffi(default = false)]
     pub silence_gate: bool,
+    /// Gemini key for context learning. `None` or blank = no learning.
+    #[uniffi(default)]
+    pub context_key: Option<String>,
+}
+
+/// A key goes into a header or URL: visible ASCII only.
+fn check_key(field: &str, key: &str) -> Result<(), EngineError> {
+    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(invalid(format!("{field} must be non-empty with no spaces or control characters")));
+    }
+    Ok(())
 }
 
 /// Messages name the bad field, never its value, so keys cannot leak into logs.
@@ -161,9 +194,10 @@ fn check_common(src_lang: &str, dst_lang: Option<String>, history_dir: Option<&s
 impl EngineSettings {
     fn into_config(self) -> Result<EngineConfig, EngineError> {
         let (src_lang, dst_lang, history_dir) = check_common(&self.src_lang, self.dst_lang, self.history_dir.as_deref())?;
-        // The key goes into a URL: visible ASCII only.
-        if self.api_key.is_empty() || !self.api_key.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err(invalid("api_key must be non-empty with no spaces or control characters".into()));
+        check_key("api_key", &self.api_key)?;
+        let context_key = self.context_key.map(|k| k.trim().to_owned()).filter(|k| !k.is_empty());
+        if let Some(key) = &context_key {
+            check_key("context_key", key)?;
         }
         let hint = self.context_hint.unwrap_or_default();
         if hint.chars().count() > MAX_HINT_CHARS || hint.chars().any(|c| c.is_control() && !c.is_whitespace()) {
@@ -180,6 +214,11 @@ impl EngineSettings {
         config.context_hint = doot_core::config::normalize_hint(&hint);
         config.model = model;
         config.silence_gate = self.silence_gate;
+        config.service = match self.service {
+            SpeechService::Gemini => Service::Gemini,
+            SpeechService::Sarvam => Service::Sarvam,
+        };
+        config.context_key = context_key.map(Secret::new);
         Ok(config)
     }
 }
@@ -384,7 +423,7 @@ mod tests {
     use std::sync::Mutex;
 
     fn settings() -> EngineSettings {
-        EngineSettings { src_lang: " es ".into(), dst_lang: Some("en".into()), api_key: "gemini-secret-key".into(), history_dir: Some("/tmp/doot-history".into()), context_hint: Some(" El\n Clásico ".into()), model: None, silence_gate: false }
+        EngineSettings { src_lang: " es ".into(), dst_lang: Some("en".into()), api_key: "gemini-secret-key".into(), service: SpeechService::Gemini, history_dir: Some("/tmp/doot-history".into()), context_hint: Some(" El\n Clásico ".into()), model: None, silence_gate: false, context_key: None }
     }
 
     #[test]
@@ -403,11 +442,16 @@ mod tests {
 
         let plain = EngineSettings { dst_lang: Some("  ".into()), history_dir: None, ..settings() }.into_config().unwrap();
         assert_eq!((plain.dst_lang, plain.history_dir), (None, None), "a blank target means transcription only");
+        assert_eq!((config.service, config.context_key.is_none()), (Service::Gemini, true), "no context learning by default");
+
+        let sarvam = EngineSettings { service: SpeechService::Sarvam, context_key: Some(" gemini-key ".into()), ..settings() }.into_config().unwrap();
+        assert_eq!((sarvam.service, sarvam.context_key.map(|k| k.expose().to_owned()).as_deref()), (Service::Sarvam, Some("gemini-key")));
+        assert!(EngineSettings { context_key: Some("  ".into()), ..settings() }.into_config().unwrap().context_key.is_none(), "a blank key turns learning off");
     }
 
     #[test]
     fn bad_settings_are_rejected_without_leaking_the_key() {
-        let cases: [fn(&mut EngineSettings); 9] = [
+        let cases: [fn(&mut EngineSettings); 10] = [
             |s| s.api_key = "gemini-secret key".into(),
             |s| s.api_key = "gemini-secret-key\n".into(),
             |s| s.src_lang = "".into(),
@@ -417,6 +461,7 @@ mod tests {
             |s| s.context_hint = Some("gemini-secret".repeat(20)),
             |s| s.model = Some("gemini-secret\u{7}".into()),
             |s| s.model = Some("gemini-secret".repeat(10)),
+            |s| s.context_key = Some("gemini-secret key".into()),
         ];
         for edit in cases {
             let mut s = settings();
