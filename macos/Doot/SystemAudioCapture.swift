@@ -219,7 +219,7 @@ enum LiveSession {
   ) throws {
     try run(journal: journal, onReady: onReady, makeCue: soundCues ? CaptureDelivery.soundDetector : nil,
       progress: progress) { _ in
-      progress("Connecting to Gemini Live…")
+      progress("Connecting to \(settings.serviceName)…")
       return try GeminiConsumer(settings: settings, journal: journal)
     }
   }
@@ -266,7 +266,7 @@ enum LiveSession {
       try journal.checkCancellation()
       while try capture.read(into: &scratch) != nil {}
       guard Date() < connectionDeadline else {
-        throw SessionError.failed("Gemini Live did not connect within 15 seconds. Check the key and network.")
+        throw SessionError.failed("The caption service did not connect within 15 seconds. Check the key and network.")
       }
       Thread.sleep(forTimeInterval: 0.01)
     }

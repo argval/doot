@@ -58,7 +58,7 @@ enum FileImportSession {
     let reader = try wait(journal) { try await MediaFileReader(url: url) }
     defer { reader.cancel() }
     progress(ImportProgress(name: url.lastPathComponent, duration: reader.duration))
-    if route == .gemini {
+    if route.isCloud {
       let accepted = try wait(journal, timeout: .infinity) { await confirm(reader.duration) }
       guard accepted else { throw SessionError.cancelled }
     }
@@ -85,7 +85,7 @@ enum FileImportSession {
         }, onError: { journal.captureStatus("Sound cues stopped. Captions continue. \($0.localizedDescription)") })
       } catch { journal.captureStatus("Sound cues stopped. Captions continue. \(error.localizedDescription)") }
     }
-    try consume(reader: reader, consumer: consumer, realtime: route == .gemini, journal: journal,
+    try consume(reader: reader, consumer: consumer, realtime: route.isCloud, journal: journal,
       cues: cues,
       onReady: onReady, progress: { position in
         progress(ImportProgress(name: url.lastPathComponent, position: position, duration: reader.duration))
@@ -125,7 +125,7 @@ enum FileImportSession {
     while try !consumer.ready() {
       try check(journal)
       guard clock.now() < deadline else {
-        throw SessionError.failed("Gemini Live did not connect within 15 seconds. Check the key and network.")
+        throw SessionError.failed("The caption service did not connect within 15 seconds. Check the key and network.")
       }
       try clock.sleep(0.01)
     }

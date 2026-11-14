@@ -21,6 +21,9 @@ typealias ImportSessionRunner = @Sendable (
   @escaping @Sendable (ImportProgress) -> Void, @escaping @Sendable () -> Void
 ) throws -> ImportSessionMatch
 
+/// Tests replace the network download. It reports progress and returns the saved file.
+typealias MediaDownloader = @Sendable (URL, @escaping @Sendable (DownloadProgress) -> Void) async throws -> URL
+
 /// Owns recording and presentation for the lifetime of the menu bar app.
 @MainActor
 final class AppModel: ObservableObject {
@@ -35,9 +38,14 @@ final class AppModel: ObservableObject {
   @Published private(set) var preferences: CaptionPreferences
   @Published private(set) var snapshot = SessionSnapshot()
   @Published var geminiKey = ""
+  @Published var sarvamKey = ""
   @Published var message: String?
   @Published private(set) var keyStatus = ""
-  @Published private(set) var keysLoaded = false
+  /// Keychain accounts read without an error. Only these are saved back, so a failed read
+  /// never erases a stored key, and one broken key does not block the other route.
+  @Published private(set) var loadedKeys: Set<String> = []
+  /// The chosen route's key was read. Apple needs no key.
+  var keysLoaded: Bool { routeAccount.map(loadedKeys.contains) ?? false }
   @Published private(set) var overlayVisible = true
   @Published private(set) var clickThrough = false
   @Published private(set) var quitting = false
@@ -65,9 +73,11 @@ final class AppModel: ObservableObject {
   private var usageTask: Task<Void, Never>?
   private var importProgressTask: Task<Void, Never>?
   private var importAlert: NSAlert?
+  private var downloadTask: Task<Void, Never>?
   private let runner: SessionRunner?
   private let appleRunner: HostedSessionRunner?
   private let importRunner: ImportSessionRunner?
+  private let downloader: MediaDownloader?
   private let offersImportExport: Bool
   private let ledger: UsageLedger
   private let defaults: UserDefaults
@@ -90,12 +100,13 @@ final class AppModel: ObservableObject {
     preview: Bool = false, runner: SessionRunner? = nil, appleRunner: HostedSessionRunner? = nil,
     defaults: UserDefaults = .standard, now: @escaping () -> Date = Date.init,
     importRunner: ImportSessionRunner? = nil, offersImportExport: Bool = true,
-    historyDirectory: URL? = nil
+    historyDirectory: URL? = nil, downloader: MediaDownloader? = nil
   ) {
     self.preview = preview
     self.runner = runner
     self.appleRunner = appleRunner
     self.importRunner = importRunner
+    self.downloader = downloader
     self.offersImportExport = offersImportExport
     self.defaults = defaults
     ledger = UsageLedger(defaults: defaults, now: now)
@@ -106,12 +117,16 @@ final class AppModel: ObservableObject {
   }
 
   var languagesLocked: Bool { snapshot.phase.isRunning || quitting }
-  var onDevice: Bool { (snapshot.phase.isActive ? sessionRoute : preferences.speechRoute) == .apple }
+  /// The route of the running session, or the next one when idle.
+  var activeRoute: SpeechRoute { snapshot.phase.isActive ? sessionRoute : preferences.speechRoute }
+  var onDevice: Bool { activeRoute == .apple }
 
   /// Apple choices are explicit and come from the platform's supported languages.
   func languageChoices(source: Bool) -> [CaptionLanguage] {
-    guard preferences.speechRoute == .apple else {
-      return CaptionLanguage.choices(allowingAuto: source, transcribing: source && !preferences.translates)
+    switch preferences.speechRoute {
+    case .gemini: return CaptionLanguage.choices(allowingAuto: source, transcribing: source && !preferences.translates)
+    case .sarvam: return CaptionLanguage.sarvamChoices(source: source, from: preferences.sourceLanguage)
+    case .apple: break
     }
     let codes = source ? appleChoices.speech : appleChoices.translation
     return codes.map { CaptionLanguage(id: $0) }.sorted { $0.label.localizedStandardCompare($1.label) == .orderedAscending }
@@ -128,7 +143,7 @@ final class AppModel: ObservableObject {
     case .capturing, .paused: return "Stop Capturing"
     case .stopping: return "Stopping…"
     case .demo: return "Stop Preview"
-    case .preparingImport, .importing, .importPaused, .finishingImport: return "Cancel Import"
+    case .downloading, .preparingImport, .importing, .importPaused, .finishingImport: return "Cancel Import"
     }
   }
 
@@ -180,39 +195,53 @@ final class AppModel: ObservableObject {
     } catch { message = "Could not save app preferences." }
   }
 
-  func loadKeys() {
-    guard preferences.speechRoute == .gemini, !preview, !languagesLocked else { return }
-    do {
-      geminiKey = try Keychain.read("gemini")
-      keysLoaded = true
-      keyStatus = "Gemini key loaded from Keychain."
-    } catch {
-      keysLoaded = false
-      keyStatus = error.localizedDescription
+  /// The Keychain account of the chosen cloud route.
+  private var routeAccount: String? {
+    switch preferences.speechRoute {
+    case .gemini: return "gemini"
+    case .sarvam: return "sarvam"
+    case .apple: return nil
     }
+  }
+
+  /// Both cloud keys load: Sarvam captions can still use the Gemini key to learn names.
+  /// Each key loads on its own, so one Keychain error affects only that key.
+  func loadKeys() {
+    guard preferences.speechRoute.isCloud, !preview, !languagesLocked else { return }
+    var loaded: Set<String> = []
+    var problems: [String] = []
+    do { geminiKey = try Keychain.read("gemini"); loaded.insert("gemini") } catch { problems.append("Gemini key: \(error.localizedDescription)") }
+    do { sarvamKey = try Keychain.read("sarvam"); loaded.insert("sarvam") } catch { problems.append("Sarvam key: \(error.localizedDescription)") }
+    loadedKeys = loaded
+    keyStatus = problems.isEmpty ? "Keys loaded from Keychain." : problems.joined(separator: " ")
   }
 
   @discardableResult
   func saveKeys() -> Bool {
-    guard preferences.speechRoute == .gemini, !preview, keysLoaded, !languagesLocked else { return false }
-    do {
-      geminiKey = geminiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-      try Keychain.save(geminiKey, account: "gemini")
-      keyStatus = "Key saved to Keychain."
-      return true
-    } catch {
-      keyStatus = error.localizedDescription
-      return false
+    guard preferences.speechRoute.isCloud, !preview, keysLoaded, !languagesLocked else { return false }
+    geminiKey = geminiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    sarvamKey = sarvamKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    var problems: [String] = []
+    var routeSaved = false
+    for (account, value) in [("gemini", geminiKey), ("sarvam", sarvamKey)] where loadedKeys.contains(account) {
+      do {
+        try Keychain.save(value, account: account)
+        if account == routeAccount { routeSaved = true }
+      } catch {
+        problems.append("\(account == "gemini" ? "Gemini" : "Sarvam") key: \(error.localizedDescription)")
+      }
     }
+    keyStatus = problems.isEmpty ? "Keys saved to Keychain." : problems.joined(separator: " ")
+    return routeSaved
   }
 
   func toggleCapture() {
     guard !preview, !quitting, snapshot.phase != .stopping else { return }
     if snapshot.phase == .demo { stopDemo(); return }
     if snapshot.phase.isActive { stop(); return }
-    if preferences.speechRoute == .gemini {
-      guard keysLoaded, !geminiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-        message = "Save a Gemini API key in Setup before starting."
+    if let service = preferences.speechRoute.serviceName {
+      guard keysLoaded, !speechKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        message = "Save a \(service) API key in Setup before starting."
         showSettings()
         return
       }
@@ -221,8 +250,24 @@ final class AppModel: ObservableObject {
     start()
   }
 
+  /// The key of the chosen cloud route. Apple needs none.
+  private var speechKey: String {
+    switch preferences.speechRoute {
+    case .gemini: return geminiKey
+    case .sarvam: return sarvamKey
+    case .apple: return ""
+    }
+  }
+
+  /// The Gemini key that context learning uses, or `nil` when learning is off for this session.
+  private func learningKey(_ options: CaptionPreferences) -> String? {
+    let key = geminiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    return options.learnNames && options.speechRoute.isCloud && !key.isEmpty ? key : nil
+  }
+
   /// Uses the existing capture worker and preserves the serial callback order on the main queue.
-  func start(importURL: URL? = nil) {
+  /// A `temporary` import file is deleted when the worker ends, however the import ends.
+  func start(importURL: URL? = nil, temporary: Bool = false) {
     // A second session would orphan the first worker and its capture. The sample captions run alone.
     guard !snapshot.phase.isRunning else { return }
     if let importURL {
@@ -246,10 +291,13 @@ final class AppModel: ObservableObject {
     let options = preferences
     sessionRoute = options.speechRoute
     limitMinutes = options.speechRoute == .apple ? 0 : options.sessionLimitMinutes
+    // The Advanced model names are Gemini models, so Sarvam keeps its default.
     let settings = EngineSettings(
       srcLang: options.sourceLanguage, dstLang: options.translates ? options.targetLanguage : nil,
-      apiKey: options.speechRoute == .apple ? "" : geminiKey, historyDir: options.saveHistory && !preview ? historyDirectory.path : nil,
-      contextHint: options.contextHint, model: options.activeModel, silenceGate: options.silenceGate)
+      apiKey: speechKey, service: options.speechRoute == .sarvam ? .sarvam : .gemini,
+      historyDir: options.saveHistory && !preview ? historyDirectory.path : nil,
+      contextHint: options.contextHint, model: options.speechRoute == .gemini ? options.activeModel : nil,
+      silenceGate: options.silenceGate, contextKey: learningKey(options))
     // A blocked UI drops old display updates instead of queuing work without a bound.
     let events = AsyncStream<DootCore.CaptionEvent>.makeStream(bufferingPolicy: .bufferingNewest(128))
     let logs = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1_000))
@@ -303,13 +351,14 @@ final class AppModel: ObservableObject {
     let appleRunner = appleRunner
     let importRunner = importRunner
     let confirmImport: @Sendable (Double) async -> Bool = { [weak self] duration in
-      await self?.confirmGeminiImport(duration: duration, id: id) ?? false
+      await self?.confirmCloudImport(duration: duration, id: id) ?? false
     }
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       defer {
         events.continuation.finish()
         logs.continuation.finish()
         fileProgress.continuation.finish()
+        if temporary, let importURL, let problem = MediaDownload.remove(importURL) { listener.captureStatus(problem) }
       }
       var failure: CaptionFailure?
       var importResult: ImportSessionMatch?
@@ -410,7 +459,7 @@ final class AppModel: ObservableObject {
   /// Reads the sent audio, adds the new part to this month, and enforces the session limit.
   private func pollUsage() {
     guard let journal else { return }
-    guard sessionRoute == .gemini else { sessionSentSeconds = 0; return }
+    guard sessionRoute.isCloud else { sessionSentSeconds = 0; return }
     let sent = journal.sentSeconds
     if sent > lastSentSeconds {
       ledger.add(sent - lastSentSeconds)
@@ -426,21 +475,92 @@ final class AppModel: ObservableObject {
   func beginMediaImport(_ url: URL) {
     guard !quitting else { return }
     guard MediaFileReader.isLocalFile(url) else { refuseImport(MediaFileError.localFilesOnly.localizedDescription); return }
+    guard canBeginImport() else { return }
+    if !overlayVisible { toggleOverlay() }
+    start(importURL: url)
+  }
+
+  /// The checks every import needs before it uses a file or the network. Refusals explain themselves.
+  private func canBeginImport() -> Bool {
     guard !snapshot.phase.isRunning else {
       message = "Stop capture, the sample preview, or the current import before importing a file."
-      return
+      return false
     }
     guard preferences.saveHistory else {
       refuseImport("Turn on Save new caption sessions in History before importing a file.", recovery: .history)
+      return false
+    }
+    if let service = preferences.speechRoute.serviceName, importRunner == nil,
+      !keysLoaded || speechKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      refuseImport("Save a \(service) API key in Setup before importing a file.")
+      return false
+    }
+    return true
+  }
+
+  /// Checks the link and the app state, then downloads the file. The saved file goes through
+  /// `start(importURL:)` like a local file. Nothing touches the network before the checks pass.
+  func beginURLImport(_ text: String) {
+    guard !quitting else { return }
+    guard let url = MediaDownload.parse(text) else {
+      refuseImport(MediaDownloadError.invalidURL.localizedDescription)
       return
     }
-    if preferences.speechRoute == .gemini, importRunner == nil,
-      !keysLoaded || geminiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-      refuseImport("Save a Gemini API key in Setup before importing a file.")
-      return
-    }
+    guard canBeginImport() else { return }
     if !overlayVisible { toggleOverlay() }
-    start(importURL: url)
+    let id = UUID()
+    sessionID = id
+    store = CaptionStore()
+    snapshot = SessionSnapshot(phase: .downloading)
+    snapshot.download = DownloadProgress(name: MediaDownload.fileName(for: url, mimeType: nil))
+    message = nil
+    let download = downloader ?? { try await MediaDownload.download($0, progress: $1) }
+    downloadTask = Task { [weak self] in
+      do {
+        let file = try await download(url) { progress in
+          DispatchQueue.main.async {
+            guard let self, self.sessionID == id, self.snapshot.phase == .downloading else { return }
+            self.snapshot.download = progress
+          }
+        }
+        self?.finishDownload(file, id: id)
+      } catch is CancellationError {
+        // `stop()` already returned the app to idle.
+      } catch {
+        self?.failDownload(error, id: id)
+      }
+    }
+  }
+
+  /// Hands the saved file to the local import path. If that path refuses it, the file is deleted.
+  private func finishDownload(_ file: URL, id: UUID) {
+    guard sessionID == id, snapshot.phase == .downloading else { discard(file); return }
+    snapshot = SessionSnapshot()
+    downloadTask = nil
+    start(importURL: file, temporary: true)
+    if !snapshot.phase.isImport { discard(file) }
+  }
+
+  private func failDownload(_ error: Error, id: UUID) {
+    guard sessionID == id, snapshot.phase == .downloading else { return }
+    snapshot = SessionSnapshot()
+    downloadTask = nil
+    refuseImport(error.localizedDescription)
+  }
+
+  private func discard(_ file: URL) {
+    if let problem = MediaDownload.remove(file) { eventLog.append(problem) }
+  }
+
+  /// A download has no worker to wait for, so cancel returns straight to idle.
+  private func cancelDownload() {
+    downloadTask?.cancel()
+    downloadTask = nil
+    sessionID = UUID()
+    store = CaptionStore()
+    snapshot = SessionSnapshot()
+    snapshot.notice = "Import cancelled."
+    message = snapshot.notice
   }
 
   func chooseMediaFile() {
@@ -459,8 +579,13 @@ final class AppModel: ObservableObject {
   func importDroppedFiles(_ urls: [URL]) -> Bool {
     guard !clickThrough else { return false }
     guard urls.count == 1, let url = urls.first else {
-      refuseImport("Drop one local audio or video file at a time.")
+      refuseImport("Drop one local audio or video file or one HTTPS link at a time.")
       return false
+    }
+    // A link dragged from a browser arrives as a web URL, not a file URL.
+    if !url.isFileURL {
+      beginURLImport(url.absoluteString)
+      return snapshot.phase == .downloading
     }
     beginMediaImport(url)
     return MediaFileReader.isLocalFile(url) && snapshot.phase.isImport
@@ -474,11 +599,12 @@ final class AppModel: ObservableObject {
   }
 
   /// This standard alert appears before a network engine or billable audio exists.
-  private func confirmGeminiImport(duration: Double, id: UUID) -> Bool {
+  private func confirmCloudImport(duration: Double, id: UUID) -> Bool {
     guard sessionID == id, snapshot.phase == .preparingImport, !quitting else { return false }
     let alert = NSAlert()
-    alert.messageText = "Import with Gemini Live?"
-    alert.informativeText = "This takes about \(UsageFormat.duration(duration)), as long as the file. Gemini receives and bills this audio."
+    let service = sessionRoute.serviceName ?? "the service"
+    alert.messageText = "Import with \(sessionRoute.label)?"
+    alert.informativeText = "This takes about \(UsageFormat.duration(duration)), as long as the file. \(service) receives and bills this audio."
     alert.addButton(withTitle: "Import")
     alert.addButton(withTitle: "Cancel")
     importAlert = alert
@@ -613,6 +739,7 @@ final class AppModel: ObservableObject {
 
   func stop() {
     guard snapshot.phase.isActive, snapshot.phase != .stopping else { return }
+    if snapshot.phase == .downloading { cancelDownload(); return }
     snapshot.phase = .stopping
     snapshot.pauseReason = nil
     snapshot.notice = "Stopping…"

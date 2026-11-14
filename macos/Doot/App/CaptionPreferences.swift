@@ -1,7 +1,7 @@
 import DootCore
 import Foundation
 
-/// Stores appearance and engine options. The Gemini key stays in the Keychain.
+/// Stores appearance and engine options. Service keys stay in the Keychain.
 struct CaptionPreferences: Codable, Equatable {
   var sourceLanguage = "en"
   var targetLanguage = "de"
@@ -10,7 +10,7 @@ struct CaptionPreferences: Codable, Equatable {
   var fontSize = 28.0
   var idleOpacity = 0.42
   var saveHistory = true
-  /// "What's playing?": helps Gemini spell names. Empty means no hint.
+  /// "What's playing?": helps the cloud service spell names. Empty means no hint.
   var contextHint = ""
   /// Stop sending audio during silence. The service bills the audio that is sent.
   var silenceGate = true
@@ -26,6 +26,8 @@ struct CaptionPreferences: Codable, Equatable {
   var speechRoute = SpeechRoute.gemini
   /// Caption applause, laughter, and music. Experimental, so off by default.
   var soundCues = false
+  /// Let Gemini read recent captions to learn the show and fix name spellings. Needs a Gemini key.
+  var learnNames = true
 
   /// The engine keeps this many characters of the hint.
   static let contextHintLimit = 80
@@ -55,17 +57,24 @@ struct CaptionPreferences: Codable, Equatable {
     historyRetention = (try? values.decodeIfPresent(HistoryRetention.self, forKey: .historyRetention)) ?? historyRetention
     speechRoute = (try? values.decodeIfPresent(SpeechRoute.self, forKey: .speechRoute)) ?? speechRoute
     soundCues = try values.decodeIfPresent(Bool.self, forKey: .soundCues) ?? soundCues
+    learnNames = try values.decodeIfPresent(Bool.self, forKey: .learnNames) ?? learnNames
   }
 
-  /// Clamps numbers and replaces a language that Gemini Live does not offer with a default.
+  /// Clamps numbers and replaces a language that the cloud route does not offer with a default.
   mutating func normalize() {
     fontSize = fontSize.isFinite ? min(40, max(18, fontSize.rounded())) : 28
     idleOpacity = idleOpacity.isFinite ? min(1, max(0, idleOpacity)) : 0.42
     sourceLanguage = sourceLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
     targetLanguage = targetLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
-    if speechRoute == .gemini {
+    switch speechRoute {
+    case .gemini:
       if !CaptionLanguage.codes.contains(sourceLanguage) { sourceLanguage = "en" }
       if !CaptionLanguage.targetCodes.contains(targetLanguage) { targetLanguage = "de" }
+    case .sarvam:
+      if !CaptionLanguage.sarvamCodes.contains(sourceLanguage) { sourceLanguage = "hi" }
+      if !CaptionLanguage.sarvamTargetCodes.contains(targetLanguage) { targetLanguage = "en" }
+    case .apple:
+      break
     }
     // Not trimmed here: this runs on every keystroke, and the engine trims the hint.
     if contextHint.count > Self.contextHintLimit { contextHint = String(contextHint.prefix(Self.contextHintLimit)) }
@@ -110,9 +119,27 @@ struct CaptionPreferences: Codable, Equatable {
 
 /// The service that turns captured audio into captions. The raw value is stored in preferences.
 enum SpeechRoute: String, Codable, CaseIterable {
-  case gemini, apple
+  case gemini, apple, sarvam
 
-  var label: String { self == .gemini ? "Gemini Live" : "Apple · On-device · Experimental" }
+  var label: String {
+    switch self {
+    case .gemini: return "Gemini Live"
+    case .sarvam: return "Sarvam · Indian languages"
+    case .apple: return "Apple · On-device · Experimental"
+    }
+  }
+
+  /// The cloud service's name in messages. Apple has none.
+  var serviceName: String? {
+    switch self {
+    case .gemini: return "Gemini"
+    case .sarvam: return "Sarvam"
+    case .apple: return nil
+    }
+  }
+
+  /// Cloud routes send audio to a service that bills it, and pace imports at playback speed.
+  var isCloud: Bool { self != .apple }
 
   /// Apple speech (`SpeechAnalyzer`) needs macOS 26 or later.
   static var appleAvailable: Bool {
@@ -157,6 +184,20 @@ struct CaptionLanguage: Identifiable, Sendable {
       .filter { !transcribing || transcribeLiveSupports(language: $0) }
       .map { Self(id: $0) }
   }
+
+  /// Sarvam's choices: English and Indian languages. The core decides which pairs translate.
+  static func sarvamChoices(source: Bool, from sourceLanguage: String) -> [Self] {
+    (source ? sarvamCodes : sarvamTargetCodes)
+      .filter { source || sarvamTranslationSupports(source: sourceLanguage, target: $0) }
+      .map { Self(id: $0) }
+  }
+
+  /// Languages Sarvam recognizes (Saaras), with automatic detection first.
+  static let sarvamCodes = ["auto"] + sarvamTargetCodes.filter { sarvamSpeechSupports(language: $0) }
+  static let sarvamTargetCodes = [
+    "en", "hi", "bn", "gu", "kn", "ml", "mr", "or", "pa", "ta", "te", "as", "ur", "ne", "kok", "ks",
+    "sd", "sa", "sat", "mni", "brx", "mai", "doi",
+  ]
 
   // Languages that Gemini Live accepts. Source and target use the same list.
   static let targetCodes = [

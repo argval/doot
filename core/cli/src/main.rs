@@ -1,11 +1,11 @@
 //! doot-cli: runs the full caption pipeline on a WAV file against the real
-//! Gemini Live service (or OpenAI Realtime with `--provider openai`), at real-time
-//! speed, and prints every event with a timestamp. Keys come from `GEMINI_API_KEY`
-//! and `OPENAI_API_KEY` (a repo-root `.env` is loaded).
+//! Gemini Live, OpenAI Realtime or Sarvam service, at real-time speed, and prints
+//! every event with a timestamp. Provider keys come from a repo-root `.env`.
 //! With `--reference` it also scores the result, so changes can be compared.
 
 use clap::{Parser, Subcommand, ValueEnum};
 use doot_core::openai::OpenAiRealtime;
+use doot_core::sarvam::SarvamRealtime;
 use doot_core::{CONNECTED, CaptionEvent, CaptionListener, Engine, EngineConfig, Secret, TranslationStatus};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -43,6 +43,8 @@ struct TranscribeArgs {
     api_key: Option<String>,
     #[arg(long, env = "OPENAI_API_KEY", hide_env_values = true)]
     openai_key: Option<String>,
+    #[arg(long, env = "SARVAM_API_KEY", hide_env_values = true)]
+    sarvam_key: Option<String>,
     /// Replaces the provider's default model.
     #[arg(long, env = "GEMINI_MODEL")]
     model: Option<String>,
@@ -65,6 +67,7 @@ struct TranscribeArgs {
 enum Provider {
     Gemini,
     Openai,
+    Sarvam,
 }
 
 /// Prints events as they arrive and tracks what the CLI needs to know to stop and to score.
@@ -165,6 +168,7 @@ fn run(cli: Cli) -> Result<(), String> {
     let (key, name) = match args.provider {
         Provider::Gemini => (args.api_key, "GEMINI_API_KEY"),
         Provider::Openai => (args.openai_key, "OPENAI_API_KEY"),
+        Provider::Sarvam => (args.sarvam_key, "SARVAM_API_KEY"),
     };
     let key = key.filter(|k| !k.is_empty()).ok_or(format!("missing {name}"))?;
 
@@ -185,6 +189,10 @@ fn run(cli: Cli) -> Result<(), String> {
         Provider::Gemini => Engine::new(config, printer.clone()),
         Provider::Openai => {
             let provider = OpenAiRealtime::new(&config);
+            Engine::with_provider(config, printer.clone(), provider)
+        }
+        Provider::Sarvam => {
+            let provider = SarvamRealtime::new(&config);
             Engine::with_provider(config, printer.clone(), provider)
         }
     }

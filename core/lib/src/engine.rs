@@ -1,17 +1,19 @@
 //! Engine: owns the tokio runtime and wires the pipeline.
 //!
 //! push_audio -> [audio: resample, gate] -> [provider: voice model, reconnect]
-//!            -> [dispatcher: captions (segment IDs, History), sound cues] -> listener
+//!            -> [dispatcher: captions (segment IDs, History), sound cues, learned names] -> listener
 //!
 //! Every hop is bounded. The two audio hops use `DropOldest`, so a slow
 //! provider costs old audio, never memory and never delay on the audio-in path.
 
 use crate::audio::{Chunk, SAMPLE_RATE, run_audio};
 use crate::captions::Captions;
-use crate::config::EngineConfig;
+use crate::config::{EngineConfig, Service};
+use crate::context::{self, ContextHandle, GeminiText, Learned};
 use crate::event::{CaptionEvent, CaptionListener};
 use crate::gemini::{FLUSH_CAP, GeminiLive};
 use crate::provider::{ProviderConnection, ProviderError, ProviderEvent, SpeechProvider, Timed};
+use crate::sarvam::SarvamRealtime;
 use crate::queue::DropOldest;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -39,10 +41,19 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Default provider: Gemini Live (Translate with a target language, Transcribe without).
+    /// The provider follows `config.service`: Gemini Live (Translate with a target language,
+    /// Transcribe without) or Sarvam.
     pub fn new(config: EngineConfig, listener: Arc<dyn CaptionListener>) -> Result<Self, EngineError> {
-        let provider = GeminiLive::new(&config);
-        Self::with_provider(config, listener, provider)
+        match config.service {
+            Service::Gemini => {
+                let provider = GeminiLive::new(&config);
+                Self::with_provider(config, listener, provider)
+            }
+            Service::Sarvam => {
+                let provider = SarvamRealtime::new(&config);
+                Self::with_provider(config, listener, provider)
+            }
+        }
     }
 
     pub fn with_provider<P: SpeechProvider>(config: EngineConfig, listener: Arc<dyn CaptionListener>, provider: P) -> Result<Self, EngineError> {
@@ -60,10 +71,17 @@ impl Engine {
         let paused = Arc::new(AtomicBool::new(false));
         let (closed_tx, closed_rx) = watch::channel(false);
         let sent = provider.sent_samples();
+        let provider = Arc::new(provider);
+        let learner = config.context_key.clone().map(|key| {
+            let _runtime = runtime.enter();
+            let shown_lang = config.dst_lang.as_deref().unwrap_or(&config.src_lang);
+            let (handle, learned) = context::spawn(GeminiText::new(key), &config.context_hint, shown_lang);
+            Learner { handle, learned, hint: config.context_hint.clone() }
+        });
 
         runtime.spawn(run_audio(ingest.clone(), audio.clone(), config.silence_gate, paused.clone(), closed_tx));
-        runtime.spawn(run_provider(Arc::new(provider), audio, closed_rx, out_tx));
-        let dispatcher = runtime.spawn(run_dispatcher(out_rx, cue_rx, Captions::new(&config), listener));
+        runtime.spawn(run_provider(provider.clone(), audio, closed_rx, out_tx));
+        let dispatcher = runtime.spawn(run_dispatcher(out_rx, cue_rx, Captions::new(&config), listener, learner, provider));
 
         Ok(Self { ingest, paused, sent, cues, runtime: Mutex::new(Some((runtime, dispatcher))) })
     }
@@ -130,18 +148,64 @@ enum Out {
     Provider(ProviderEvent),
 }
 
+/// Context learning (see `context`): names are fixed before captions are shown or saved,
+/// and each new answer becomes the provider's spelling prompt.
+struct Learner {
+    handle: ContextHandle,
+    learned: watch::Receiver<Learned>,
+    hint: String,
+}
+
+impl Learner {
+    /// Fixes learned names in caption text and reports each finished line to the learner.
+    fn fix(&self, event: ProviderEvent) -> ProviderEvent {
+        let learned = self.learned.borrow();
+        match event {
+            ProviderEvent::Partial { source, translation } => ProviderEvent::Partial { source: learned.apply(&source), translation: learned.apply(&translation) },
+            ProviderEvent::Final { source, translation, start, end } => {
+                let (source, translation) = (learned.apply(&source), learned.apply(&translation));
+                self.handle.note_final(&source, if translation.is_empty() { &source } else { &translation });
+                ProviderEvent::Final { source, translation, start, end }
+            }
+            other => other,
+        }
+    }
+}
+
+/// Waits for a new learned answer; forever when learning is off.
+async fn learned_changed(learner: &mut Option<Learner>) -> Result<(), watch::error::RecvError> {
+    match learner {
+        Some(learner) => learner.learned.changed().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Turns provider output and sound cues into caption events in one place, so
 /// segment IDs reach the listener in order. Ends after the provider task ends.
-async fn run_dispatcher(mut rx: mpsc::Receiver<Out>, mut cues: mpsc::Receiver<(String, Instant)>, mut captions: Captions, listener: Arc<dyn CaptionListener>) {
+async fn run_dispatcher<P: SpeechProvider>(
+    mut rx: mpsc::Receiver<Out>,
+    mut cues: mpsc::Receiver<(String, Instant)>,
+    mut captions: Captions,
+    listener: Arc<dyn CaptionListener>,
+    mut learner: Option<Learner>,
+    provider: Arc<P>,
+) {
     let cue = |captions: &mut Captions, (text, at): (String, Instant)| captions.cue(&text, captions.ms(at));
     loop {
         let shown = tokio::select! {
             out = rx.recv() => match out {
                 Some(Out::Shown(event)) => vec![event],
-                Some(Out::Provider(event)) => captions.apply(event),
+                Some(Out::Provider(event)) => captions.apply(match &learner { Some(learner) => learner.fix(event), None => event }),
                 None => break,
             },
             Some(item) = cues.recv() => cue(&mut captions, item),
+            Ok(()) = learned_changed(&mut learner) => {
+                if let Some(learner) = &mut learner {
+                    let prompt = learner.learned.borrow_and_update().speech_bias(&learner.hint);
+                    provider.set_prompt(prompt);
+                }
+                continue;
+            }
         };
         shown.into_iter().for_each(|event| listener.on_event(event));
     }
@@ -515,6 +579,52 @@ mod tests {
         fn on_event(&self, event: CaptionEvent) {
             self.0.lock().unwrap().push(event);
         }
+    }
+
+    /// Test-only provider that never connects and records the spelling prompts it gets.
+    #[derive(Default)]
+    struct Prompts(Mutex<Vec<String>>);
+
+    impl SpeechProvider for Prompts {
+        async fn connect(&self) -> Result<ProviderConnection, ProviderError> {
+            std::future::pending().await
+        }
+        fn set_prompt(&self, prompt: String) {
+            self.0.lock().unwrap().push(prompt);
+        }
+    }
+
+    /// Test-only text model that never answers: the test sets what was learned itself.
+    struct Silent;
+
+    impl context::TextModel for Silent {
+        async fn generate(&self, _system: &str, _prompt: &str) -> Result<String, context::TextError> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn learned_names_fix_captions_and_reach_the_provider_prompt() {
+        let (learned_tx, learned) = watch::channel(Learned::default());
+        let (handle, _) = context::spawn(Silent, "", "en");
+        let learner = Learner { handle, learned, hint: "Copa del Rey".into() };
+        let provider = Arc::new(Prompts::default());
+        let (tx, rx) = mpsc::channel(8);
+        let (_cue_tx, cue_rx) = mpsc::channel(1);
+        let collected = Arc::new(Collect(Mutex::new(Vec::new())));
+        let task = tokio::spawn(run_dispatcher(rx, cue_rx, Captions::new(&config()), collected.clone(), Some(learner), provider.clone()));
+
+        let name = context::LearnedName { heard: "embappe".into(), canonical: "Mbappé".into(), spoken: Some("Mbappé".into()) };
+        learned_tx.send_replace(Learned { title: "Copa del Rey".into(), names: vec![name] });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tx.send(Out::Provider(done("Goal by Embappe."))).await.unwrap();
+        drop(tx);
+        task.await.unwrap();
+
+        let events = collected.0.lock().unwrap().clone();
+        assert!(events.iter().any(|e| matches!(e, CaptionEvent::Translation { committed, .. } if committed == "Goal by Mbappé.")), "{events:?}");
+        let prompts = provider.0.lock().unwrap().clone();
+        assert_eq!(prompts, ["The listener is watching or listening to: Copa del Rey. Names heard so far: Mbappé. Prefer these spellings."]);
     }
 
     #[test]

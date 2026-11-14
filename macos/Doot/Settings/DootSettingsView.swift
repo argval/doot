@@ -248,7 +248,7 @@ struct DootSettingsView: View {
         Form {
             Section("This Mac") {
                 LabeledContent("Capture backend", value: "Core Audio process tap")
-                LabeledContent("Speech service", value: model.onDevice ? "Apple · On-device" : "Gemini Live")
+                LabeledContent("Speech service", value: model.activeRoute.label)
                 LabeledContent("Capture", value: model.snapshot.phase.rawValue.capitalized)
                 LabeledContent("Caption lag", value: model.captionLag.text)
                 Text("Caption lag is the time from a sound that starts after a short pause to the first text of the next new caption. It uses the latest 40 samples. It does not detect speech. Music before speech makes it too high.")
@@ -267,7 +267,7 @@ struct DootSettingsView: View {
                 LabeledContent("Sent this session", value: usageText(model.onDevice ? 0 : model.sessionSentSeconds))
                 LabeledContent("Sent this month", value: usageText(model.monthSentSeconds))
                 if model.onDevice {
-                    Text("On-device: no audio is sent or billed. The monthly total does not grow. The session limit and silence gate apply only to Gemini.")
+                    Text("On-device: no audio is sent or billed. The monthly total does not grow. The session limit and silence gate apply only to cloud services.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Group {
@@ -278,7 +278,7 @@ struct DootSettingsView: View {
                 Text("Pauses the capture when this much audio has been sent. Resume allows the same time again. Applies to the next capture.")
                     .font(.caption).foregroundStyle(.secondary)
                 Toggle("Stop sending audio during silence", isOn: preference(\.silenceGate))
-                Text("Gemini bills the audio that is sent. Captions resume when sound returns. Applies to the next capture.")
+                Text("The cloud service bills the audio that is sent. Captions resume when sound returns. Applies to the next capture.")
                     .font(.caption).foregroundStyle(.secondary)
                 LabeledContent("Cost per minute") {
                     TextField("Cost per minute", value: preference(\.costPerMinute), format: .number, prompt: Text("Not set"))
@@ -329,7 +329,7 @@ struct DootSettingsView: View {
     }
 }
 
-/// Edits the key and next-session settings without contacting Gemini.
+/// Edits the keys and next-session settings without contacting a service.
 @MainActor
 struct SetupView: View {
     @ObservedObject var model: AppModel
@@ -340,13 +340,19 @@ struct SetupView: View {
 
     var body: some View {
         Form {
-            if model.preferences.speechRoute == .gemini {
+            if model.preferences.speechRoute.isCloud {
             Section {
-                SecureField("Gemini API key", text: $model.geminiKey)
+                if model.preferences.speechRoute == .sarvam {
+                    SecureField("Sarvam API key", text: $model.sarvamKey)
+                        .textContentType(.password).privacySensitive()
+                        .disabled(!model.loadedKeys.contains("sarvam"))
+                }
+                SecureField(model.preferences.speechRoute == .sarvam ? "Gemini API key (optional, for names)" : "Gemini API key",
+                            text: $model.geminiKey)
                     .textContentType(.password).privacySensitive()
-                    .disabled(!model.keysLoaded)
+                    .disabled(!model.loadedKeys.contains("gemini"))
                 HStack {
-                    Button("Save Key to Keychain") { _ = model.saveKeys() }
+                    Button("Save Keys to Keychain") { _ = model.saveKeys() }
                         .disabled(!model.keysLoaded)
                     if !model.keysLoaded {
                         Button("Retry Loading Key", action: model.loadKeys)
@@ -360,9 +366,11 @@ struct SetupView: View {
                         .foregroundStyle(DootStyle.warning)
                 }
             } header: {
-                Text("Gemini Live")
+                Text(model.preferences.speechRoute.label)
             } footer: {
-                Text("Gemini receives the system audio during capture. Usage is billed to your Google account.")
+                Text(model.preferences.speechRoute == .sarvam
+                     ? "Sarvam receives the system audio during capture. Usage is billed to your Sarvam account. Translation into English uses Saaras; other targets use Sarvam text translation."
+                     : "Gemini receives the system audio during capture. Usage is billed to your Google account.")
             }
             .disabled(model.languagesLocked)
             }
@@ -396,13 +404,15 @@ struct SetupView: View {
             }
             .disabled(model.languagesLocked)
 
-            if model.preferences.speechRoute == .gemini {
+            if model.preferences.speechRoute.isCloud {
             Section {
                 TextField("What's playing?", text: preference(\.contextHint), prompt: Text("Real Madrid vs Barcelona"))
+                Toggle("Learn names from captions", isOn: preference(\.learnNames))
+                    .accessibilityHint("Gemini reads recent captions to find the show and fix the spelling of names.")
             } header: {
                 Text("Spelling help")
             } footer: {
-                Text("A show, film, or match name helps Gemini spell names. Applies to the next capture.")
+                Text(spellingFooter)
             }
             .disabled(model.languagesLocked)
             }
@@ -411,6 +421,7 @@ struct SetupView: View {
                 DisclosureGroup("Advanced", isExpanded: $advancedExpanded) {
                     Picker("Speech", selection: preference(\.speechRoute)) {
                         Text(SpeechRoute.gemini.label).tag(SpeechRoute.gemini)
+                        Text(SpeechRoute.sarvam.label).tag(SpeechRoute.sarvam)
                         Text(SpeechRoute.apple.label).tag(SpeechRoute.apple)
                             .disabled(!SpeechRoute.appleAvailable)
                     }
@@ -422,7 +433,7 @@ struct SetupView: View {
                     }
                     if model.preferences.speechRoute == .apple {
                         if #available(macOS 26, *) { AppleLanguageSettings(model: model) }
-                    } else {
+                    } else if model.preferences.speechRoute == .gemini {
                     TextField("Live Translate model", text: preference(\.liveTranslateModel), prompt: Text("Default"))
                     TextField("Transcribe Live model", text: preference(\.transcribeModel), prompt: Text("Default"))
                     Text("Preview model names change. Leave these empty unless Google renames a model. Doot uses the Live Translate field when translation is on, and the Transcribe Live field when it is off. Applies to the next capture.")
@@ -476,17 +487,31 @@ struct SetupView: View {
         .onChange(of: model.preferences.speechRoute) { _, route in
             sourceLanguageOpen = false
             targetLanguageOpen = false
-            if route == .gemini, !model.keysLoaded { model.loadKeys() }
+            if route.isCloud, !model.keysLoaded { model.loadKeys() }
         }
         .task { await model.refreshAppleChoices() }
     }
 
+    /// Says what the hint and name learning do on this route, and what learning sends where.
+    private var spellingFooter: String {
+        let hint = "A show, film, or match name helps the service spell names."
+        guard model.preferences.learnNames else { return hint + " Applies to the next capture." }
+        let noKey = model.geminiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let learning = noKey
+            ? "Name learning needs a Gemini API key; without one it is off."
+            : model.preferences.speechRoute == .sarvam
+                ? "Name learning sends recent caption text to Google (Gemini) and is billed to your Google account."
+                : "Name learning sends recent caption text to Gemini, which is billed to your Google account."
+        return "\(hint) \(learning) Applies to the next capture."
+    }
+
     private var setupIssues: [String] {
         var issues: [String] = []
-        if model.preferences.speechRoute == .gemini {
-            if !model.keysLoaded { issues.append("Load the saved key.") }
-            if model.geminiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                issues.append("Enter a Gemini API key.")
+        if let service = model.preferences.speechRoute.serviceName {
+            let key = model.preferences.speechRoute == .sarvam ? model.sarvamKey : model.geminiKey
+            if !model.keysLoaded { issues.append("Load the saved keys.") }
+            if key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                issues.append("Enter a \(service) API key.")
             }
         } else {
             if !SpeechRoute.appleAvailable { issues.append("Apple captions need macOS 26 or later.") }

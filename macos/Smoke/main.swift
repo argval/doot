@@ -13,7 +13,7 @@ else {
 let target = environment["SMOKE_DST_LANG"].flatMap { $0.isEmpty ? nil : $0 }
 let settings = EngineSettings(
   srcLang: environment["SMOKE_SRC_LANG"] ?? "en", dstLang: target,
-  apiKey: key, historyDir: nil)
+  apiKey: key, service: .gemini, historyDir: nil)
 let journal = EventJournal { print($0) }
 do {
   try WAVSession.run(

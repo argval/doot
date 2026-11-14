@@ -135,7 +135,7 @@ final class FileImportTests: XCTestCase {
   func testGeminiConfirmationIncludesRealDurationAndDecliningStartsNoEngine() async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("doot-confirm-\(UUID())")
     let journal = EventJournal { _ in }
-    let settings = EngineSettings(srcLang: "en", dstLang: nil, apiKey: "unused-fake-key", historyDir: directory.path,
+    let settings = EngineSettings(srcLang: "en", dstLang: nil, apiKey: "unused-fake-key", service: .gemini, historyDir: directory.path,
       contextHint: "", model: nil, silenceGate: false)
     do {
       _ = try await Task.detached {

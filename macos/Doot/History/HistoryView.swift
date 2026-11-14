@@ -60,6 +60,7 @@ struct HistoryView: View {
     @ObservedObject var model: AppModel
     @Binding var saveHistory: Bool
     @State private var query = ""
+    @State private var mediaLink = ""
     @State private var refresh = 0
     @State private var load = Load.loading
     @State private var selected: HistorySummary?
@@ -101,12 +102,34 @@ struct HistoryView: View {
                     .disabled(model.snapshot.phase.isRunning || model.quitting)
                     .frame(minHeight: 44)
                     .accessibilityLabel("Choose a local audio or video file to caption")
+                HStack {
+                    TextField("Media link", text: $mediaLink, prompt: Text("https://example.com/video.mp4"))
+                        .labelsHidden()
+                        .disabled(model.snapshot.phase.isRunning || model.quitting)
+                        .onSubmit { model.beginURLImport(mediaLink) }
+                        .accessibilityLabel("HTTPS link to an audio or video file")
+                    Button("Make subtitles") { model.beginURLImport(mediaLink) }
+                        .disabled(mediaLink.trimmingCharacters(in: .whitespaces).isEmpty
+                                  || model.snapshot.phase.isRunning || model.quitting)
+                        .frame(minHeight: 44)
+                        .accessibilityLabel("Download the linked file and make subtitles")
+                }
                 if !saveHistory {
                     Text("Turn on Save new caption sessions before importing a file.")
                         .foregroundStyle(.secondary)
                     Button("Turn on History") { saveHistory = true }
                         .frame(minHeight: 44)
                         .accessibilityLabel("Save new caption sessions")
+                }
+                if let download = model.snapshot.download {
+                    if let fraction = download.fraction {
+                        ProgressView(value: fraction).accessibilityLabel("Download progress")
+                    } else {
+                        ProgressView().controlSize(.small).accessibilityLabel("Download progress")
+                    }
+                    Text(download.text).textSelection(.enabled)
+                    Button("Cancel import", action: model.stop)
+                        .frame(minHeight: 44).accessibilityLabel("Cancel download")
                 }
                 if let progress = model.snapshot.fileImport {
                     ProgressView(value: progress.fraction)
@@ -133,7 +156,7 @@ struct HistoryView: View {
                 if let failure = model.snapshot.failure {
                     Text(failure.message).foregroundStyle(DootStyle.warning).textSelection(.enabled)
                 }
-                Text("Local files only. Uses the languages and speech route in Setup. Gemini takes as long as the file and bills the audio. Apple runs on this Mac and can finish sooner. Captions stay in History if you cancel.")
+                Text("Choose a local file, or paste a direct HTTPS link to one file of up to 512 MB. Doot downloads it first, and links that redirect are refused. Import uses the languages and speech route in Setup. Gemini and Sarvam take as long as the file and bill the audio. Apple runs on this Mac and can finish sooner. Captions stay in History if you cancel.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Saved sessions") {

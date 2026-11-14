@@ -81,6 +81,8 @@ pub struct GeminiLive {
     resume: Arc<Mutex<Option<String>>>,
     /// "What's playing?" hint for the setup's spelling bias. Empty = none.
     hint: String,
+    /// The latest learned prompt (hint plus names). Empty = use the hint alone.
+    learned: Mutex<String>,
     /// Audio a stalled session did not answer, for the next connection to send first.
     replay: Arc<Mutex<Vec<Timed>>>,
     /// Samples sent on all connections.
@@ -111,16 +113,25 @@ impl GeminiLive {
             model: config.model.clone().unwrap_or_else(|| default.into()),
             resume: Arc::default(),
             hint: config.context_hint.clone(),
+            learned: Mutex::default(),
             replay: Arc::default(),
             sent: Arc::default(),
         }
     }
 
-    /// The first message of a session, with the hint as spelling bias (doot's wording).
+    /// The first message of a session, with the hint as spelling bias (doot's wording). A new
+    /// session also gets the learned names; a resumed one keeps the hint alone, as in doot.
     fn setup(&self, handle: Option<&str>) -> Value {
         let mut setup = self.setup_fields(handle);
-        if !self.hint.is_empty() {
-            let prompt = format!("The listener is watching or listening to: {}. Prefer these spellings.", self.hint);
+        let learned = if handle.is_none() { lock(&self.learned).clone() } else { String::new() };
+        let prompt = if !learned.is_empty() {
+            learned
+        } else if !self.hint.is_empty() {
+            format!("The listener is watching or listening to: {}. Prefer these spellings.", self.hint)
+        } else {
+            String::new()
+        };
+        if !prompt.is_empty() {
             setup["setup"]["systemInstruction"] = json!({"parts": [{"text": prompt}]});
         }
         setup
@@ -246,6 +257,11 @@ impl SpeechProvider for GeminiLive {
 
     fn sent_samples(&self) -> Arc<AtomicU64> {
         self.sent.clone()
+    }
+
+    /// Gemini cannot change the prompt of an open session, so the next new connection uses it.
+    fn set_prompt(&self, prompt: String) {
+        *lock(&self.learned) = prompt;
     }
 }
 
@@ -951,6 +967,15 @@ pub(crate) mod tests {
             stall.on_audio(&loud)
         });
         assert_eq!(stuck.collect::<Vec<_>>(), vec!["stopped returning captions"]);
+    }
+
+    #[test]
+    fn a_new_session_uses_the_learned_prompt_and_a_resumed_one_keeps_the_hint() {
+        let gemini = live(&EngineConfig::new("es", Some("en".into()), Secret::new("k")), "La Liga");
+        gemini.set_prompt("Names heard so far: Mbappé. Prefer these spellings.".into());
+        let instruction = |setup: Value| setup["setup"]["systemInstruction"]["parts"][0]["text"].as_str().map(String::from);
+        assert_eq!(instruction(gemini.setup(None)).as_deref(), Some("Names heard so far: Mbappé. Prefer these spellings."));
+        assert_eq!(instruction(gemini.setup(Some("h"))).as_deref(), Some("The listener is watching or listening to: La Liga. Prefer these spellings."));
     }
 
     #[test]

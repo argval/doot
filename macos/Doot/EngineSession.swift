@@ -3,6 +3,11 @@ import AudioToolbox
 import DootCore
 import Foundation
 
+extension EngineSettings {
+  /// The cloud service's name in progress and error messages.
+  var serviceName: String { service == .sarvam ? "Sarvam" : "Gemini Live" }
+}
+
 enum SessionError: LocalizedError {
   case cancelled
   case failed(String)
@@ -447,7 +452,7 @@ enum WAVSession {
       throw SessionError.failed("Cannot allocate the WAV read buffer.")
     }
     try journal.checkCancellation()
-    progress("Connecting to Gemini Live…")
+    progress("Connecting to \(settings.serviceName)…")
     let engine = try Engine(settings: settings, listener: journal)
     defer { engine.stop() }
     let connectionDeadline = Date().addingTimeInterval(15)
@@ -455,7 +460,7 @@ enum WAVSession {
       try journal.checkCancellation()
       guard Date() < connectionDeadline else {
         throw SessionError.failed(
-          "Gemini Live did not connect within 15 seconds. Check the key, network, and event log.")
+          "\(settings.serviceName) did not connect within 15 seconds. Check the key, network, and event log.")
       }
       Thread.sleep(forTimeInterval: 0.05)
     }

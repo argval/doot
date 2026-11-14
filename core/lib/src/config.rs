@@ -22,8 +22,19 @@ impl fmt::Debug for Secret {
     }
 }
 
+/// The cloud speech service. Both bill the audio sent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Service {
+    /// Gemini Live: Live Translate with a target language, Transcribe Live without.
+    #[default]
+    Gemini,
+    /// Sarvam Saaras: English and Indian languages.
+    Sarvam,
+}
+
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
+    pub service: Service,
     /// Source language code, or "auto".
     pub src_lang: String,
     /// Target language code. `None` = transcription only.
@@ -37,6 +48,8 @@ pub struct EngineConfig {
     pub context_hint: String,
     /// Stop sending audio after about 2 s of digital silence (see `audio::Gate`).
     pub silence_gate: bool,
+    /// Gemini key for context learning (see `context`). `None` = no learning.
+    pub context_key: Option<Secret>,
 }
 
 impl EngineConfig {
@@ -45,7 +58,17 @@ impl EngineConfig {
     pub fn new(src_lang: impl Into<String>, dst_lang: Option<String>, api_key: Secret) -> Self {
         let src_lang = src_lang.into();
         let dst_lang = dst_lang.filter(|dst| !dst.eq_ignore_ascii_case(&src_lang));
-        Self { src_lang, dst_lang, api_key, model: None, history_dir: None, context_hint: String::new(), silence_gate: false }
+        Self {
+            service: Service::Gemini,
+            src_lang,
+            dst_lang,
+            api_key,
+            model: None,
+            history_dir: None,
+            context_hint: String::new(),
+            silence_gate: false,
+            context_key: None,
+        }
     }
 }
 

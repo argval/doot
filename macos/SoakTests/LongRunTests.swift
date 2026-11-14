@@ -17,7 +17,7 @@ final class LongRunTests: XCTestCase {
       return
     }
     let settings = EngineSettings(
-      srcLang: "en", dstLang: options.targetLanguage, apiKey: key, historyDir: nil)
+      srcLang: "en", dstLang: options.targetLanguage, apiKey: key, service: .gemini, historyDir: nil)
     let clip = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "en", withExtension: "wav"))
     let monitor = SoakMonitor()
     let journal = EventJournal(receiveEvent: { monitor.accept($0) }) { _ in }

@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// A client with a connect timeout. Each call sets its own overall deadline.
-#[cfg_attr(not(test), expect(dead_code, reason = "the Sarvam and context steps use it; remove this line then"))]
 pub(crate) fn client() -> reqwest::Client {
     let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.into() };
     let tls = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
