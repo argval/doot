@@ -1,8 +1,10 @@
-//! Live tests: real Gemini Live through the public `Engine` API, at real-time speed.
-//! They cost a little money and need `GEMINI_API_KEY` in the environment (a
-//! repo-root `.env` works). `GEMINI_MODEL` replaces the default model.
+//! Live tests: real Gemini Live (and OpenAI Realtime) through the public `Engine` API,
+//! at real-time speed. They cost a little money and need `GEMINI_API_KEY` and
+//! `OPENAI_API_KEY` in the environment (a repo-root `.env` works). `GEMINI_MODEL`
+//! replaces the default Gemini model.
 //! Run with: cargo test -p doot-core --test live -- --ignored --nocapture
 
+use doot_core::openai::OpenAiRealtime;
 use doot_core::{CONNECTED, CaptionEvent, CaptionListener, Engine, EngineConfig, Secret, TranslationStatus};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -38,21 +40,30 @@ struct Segment {
 
 /// Feeds `wav` in real time and returns the segments and the status messages.
 /// Checks the event order on the way.
-fn run(wav: &str, src: &str, dst: Option<&str>, silence_gate: bool) -> (BTreeMap<u64, Segment>, Vec<String>) {
+fn run(wav: &str, src: &str, dst: Option<&str>, silence_gate: bool, openai: bool) -> (BTreeMap<u64, Segment>, Vec<String>) {
     let _ = dotenvy::dotenv();
-    let key = std::env::var("GEMINI_API_KEY").expect("set GEMINI_API_KEY (a repo-root .env works) to run the live tests");
+    let name = if openai { "OPENAI_API_KEY" } else { "GEMINI_API_KEY" };
+    let key = std::env::var(name).unwrap_or_else(|_| panic!("set {name} (a repo-root .env works) to run the live tests"));
     let mut config = EngineConfig::new(src, dst.map(String::from), Secret::new(key));
-    config.model = std::env::var("GEMINI_MODEL").ok();
+    if !openai {
+        config.model = std::env::var("GEMINI_MODEL").ok();
+    }
     config.silence_gate = silence_gate;
 
     let (samples, rate) = read_wav(wav);
     let collected = Arc::new(Collect(Mutex::new(Vec::new())));
-    let engine = Engine::new(config, collected.clone()).expect("engine starts");
+    let engine = if openai {
+        let provider = OpenAiRealtime::new(&config);
+        Engine::with_provider(config, collected.clone(), provider)
+    } else {
+        Engine::new(config, collected.clone())
+    }
+    .expect("engine starts");
     let events = || collected.0.lock().unwrap().iter().map(|(_, e)| e.clone()).collect::<Vec<_>>();
 
     let waited = Instant::now();
     while !events().iter().any(|e| matches!(e, CaptionEvent::Status { message } if message == CONNECTED)) {
-        assert!(waited.elapsed() < Duration::from_secs(15), "Gemini did not connect: {:?}", events());
+        assert!(waited.elapsed() < Duration::from_secs(15), "the service did not connect: {:?}", events());
         std::thread::sleep(Duration::from_millis(50));
     }
 
@@ -111,7 +122,7 @@ fn run(wav: &str, src: &str, dst: Option<&str>, silence_gate: bool) -> (BTreeMap
 #[test]
 #[ignore = "needs GEMINI_API_KEY and costs money"]
 fn live_translate_spanish_to_english() {
-    let (segments, _) = run("es.wav", "es", Some("en"), false);
+    let (segments, _) = run("es.wav", "es", Some("en"), false, false);
     let english: String = segments.values().filter_map(|s| s.translation_final.clone()).collect::<Vec<_>>().join(" ").to_lowercase();
     println!("translation: {english}");
     // The clip says: "... cómo aprenden los ordenadores a entender el habla ..."
@@ -121,7 +132,7 @@ fn live_translate_spanish_to_english() {
 #[test]
 #[ignore = "needs GEMINI_API_KEY and costs money"]
 fn transcribe_live_english() {
-    let (segments, _) = run("en.wav", "en", None, false);
+    let (segments, _) = run("en.wav", "en", None, false, false);
     let text: String = segments.values().filter_map(|s| s.source_final.clone()).collect::<Vec<_>>().join(" ").to_lowercase();
     println!("transcript: {text}");
     assert!(text.contains("computers") && text.contains("speech"), "unexpected transcript: {text}");
@@ -139,18 +150,33 @@ fn silence_gate_resumes_audio_on_the_same_connection() {
         assert_eq!(statuses.iter().filter(|s| *s == CONNECTED).count(), 1, "reconnected: {statuses:?}");
         assert!(!statuses.iter().any(|s| s.contains("reconnecting")), "stall detected: {statuses:?}");
     };
-    let (segments, statuses) = run("gap.wav", "es", Some("en"), true);
+    let (segments, statuses) = run("gap.wav", "es", Some("en"), true, false);
     let english: String = segments.values().filter_map(|s| s.translation_final.clone()).collect::<Vec<_>>().join(" ").to_lowercase();
     println!("translation: {english}");
     one_connection(&statuses);
     assert!(english.contains("welcome"), "part 1 missing: {english}");
     assert!(english.contains("computer") || english.contains("speech"), "part 2 missing: {english}");
 
-    let (segments, statuses) = run("gap.wav", "es", None, true);
+    let (segments, statuses) = run("gap.wav", "es", None, true, false);
     let spanish: String = segments.values().filter_map(|s| s.source_final.clone()).collect::<Vec<_>>().join(" ").to_lowercase();
     println!("transcript: {spanish}");
     one_connection(&statuses);
     assert!(spanish.contains("bienvenidos"), "part 1 missing: {spanish}");
-    // Not "ordenadores": on 2026-11-13 Transcribe Live lost that word with the gate off too.
-    assert!(spanish.contains("hablar"), "part 2 missing: {spanish}");
+    // Gemini's own speech detection lost "programa" and "ordenadores"; the core's marks keep them.
+    assert!(spanish.contains("programa") && spanish.contains("ordenadores"), "words lost: {spanish}");
+}
+
+/// OpenAI for comparison: both sentences of `gap.wav`, each mode.
+#[test]
+#[ignore = "needs OPENAI_API_KEY and costs money"]
+fn openai_translates_and_transcribes_both_sentences() {
+    let (segments, _) = run("gap.wav", "es", Some("en"), false, true);
+    let english: String = segments.values().filter_map(|s| s.translation_final.clone()).collect::<Vec<_>>().join(" ").to_lowercase();
+    println!("translation: {english}");
+    assert!(english.contains("welcome") && english.contains("speech"), "unexpected translation: {english}");
+
+    let (segments, _) = run("gap.wav", "es", None, false, true);
+    let spanish: String = segments.values().filter_map(|s| s.source_final.clone()).collect::<Vec<_>>().join(" ").to_lowercase();
+    println!("transcript: {spanish}");
+    assert!(spanish.contains("programa") && spanish.contains("ordenadores"), "words lost: {spanish}");
 }

@@ -28,6 +28,13 @@ const TRANSCRIBE_MODEL: &str = "gemini-3.5-transcribe-live";
 
 /// Silence that ends an utterance. Brief hesitations stay in one utterance.
 const SILENCE_MS: u32 = 700;
+/// Audio kept before detected speech (Gemini's detection) or held back before an activity
+/// (the core's). Gemini drops audio outside speech; live on 2026-11-13, 20 ms lost a word.
+const PREFIX_PADDING_MS: u32 = 300;
+/// Transcribe Live: an activity this long ends at the next quiet frame, and at the
+/// hard cap in any case, so music under speech cannot keep one turn open forever.
+const ACTIVITY_SOFT_MAX: Duration = Duration::from_secs(20);
+const ACTIVITY_HARD_MAX: Duration = Duration::from_secs(30);
 /// Continuous speech never reaches that silence. Once a caption is this long,
 /// a finished sentence is split off as its own line.
 const SOFT_SPLIT_MIN: Duration = Duration::from_millis(2_500);
@@ -123,11 +130,11 @@ impl GeminiLive {
     /// service rejects them inside `generationConfig`.
     fn setup_fields(&self, handle: Option<&str>) -> Value {
         let model = format!("models/{}", self.model);
-        let voice_detection = json!({"automaticActivityDetection": {
+        let auto_detection = json!({"automaticActivityDetection": {
             "disabled": false,
             "startOfSpeechSensitivity": "START_SENSITIVITY_LOW",
             "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH",
-            "prefixPaddingMs": 20,
+            "prefixPaddingMs": PREFIX_PADDING_MS,
             "silenceDurationMs": SILENCE_MS,
         }});
         let Some(target) = &self.target else {
@@ -136,11 +143,12 @@ impl GeminiLive {
             if self.source != "auto" {
                 transcription["languageCodes"] = json!([language_code(&self.source)]);
             }
+            // The core marks speech itself (see `Activity`).
             return json!({"setup": {
                 "model": model,
                 "generationConfig": {"responseModalities": ["TEXT"]},
                 "inputAudioTranscription": transcription,
-                "realtimeInputConfig": voice_detection,
+                "realtimeInputConfig": {"automaticActivityDetection": {"disabled": true}},
             }});
         };
         json!({"setup": {
@@ -149,7 +157,7 @@ impl GeminiLive {
             "outputAudioTranscription": {},
             "sessionResumption": handle.map_or_else(|| json!({}), |h| json!({"handle": h})),
             "contextWindowCompression": {"slidingWindow": {}},
-            "realtimeInputConfig": voice_detection,
+            "realtimeInputConfig": auto_detection,
             "generationConfig": {
                 "responseModalities": ["AUDIO"],
                 "translationConfig": {"targetLanguageCode": language_code(target), "echoTargetLanguage": true},
@@ -242,7 +250,7 @@ impl SpeechProvider for GeminiLive {
 }
 
 /// The service sends its JSON in text frames or in binary frames.
-fn json_of(message: &Message) -> Option<Value> {
+pub(crate) fn json_of(message: &Message) -> Option<Value> {
     match message {
         Message::Text(text) => serde_json::from_str(text.as_str()).ok(),
         Message::Binary(bytes) => serde_json::from_slice(bytes).ok(),
@@ -265,7 +273,7 @@ fn duration(value: &Value) -> Option<Duration> {
     seconds.is_finite().then(|| Duration::from_secs_f64(seconds.clamp(0.0, 86_400.0)))
 }
 
-type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+pub(crate) type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// How a session ended.
 enum End {
@@ -286,6 +294,7 @@ enum Server {
 
 fn on_server(message: &Value, turn: &mut Turn, resume: &Mutex<Option<String>>) -> Server {
     turn.stall.on_server_message();
+    tracing::trace!(%message, "server message");
     if let Some(update) = message.get("sessionResumptionUpdate") {
         let handle = update["newHandle"].as_str().filter(|_| turn.target.is_some() && update["resumable"] == true);
         *lock(resume) = handle.map(str::to_owned);
@@ -299,8 +308,8 @@ fn on_server(message: &Value, turn: &mut Turn, resume: &Mutex<Option<String>>) -
     Server::Events(Vec::new())
 }
 
-type Sink = futures_util::stream::SplitSink<Ws, Message>;
-type Stream = futures_util::stream::SplitStream<Ws>;
+pub(crate) type Sink = futures_util::stream::SplitSink<Ws, Message>;
+pub(crate) type Stream = futures_util::stream::SplitStream<Ws>;
 
 /// Sends audio and reads captions until the host stops, the service asks for
 /// a new connection, or the socket fails. Always finishes the open caption first.
@@ -394,17 +403,27 @@ async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sen
 /// of the audio, then reads the last words of the open caption until its text is quiet
 /// for `CAPTION_QUIET`, the turn completes, or `FLUSH_CAP` passes.
 /// Live, without the silence Live Translate dropped the last word of the speech.
+/// Transcribe Live ends its open activity instead: `audioStreamEnd` is for automatic detection.
 async fn end_audio(sink: &mut Sink, stream: &mut Stream, turn: &mut Turn, events: &mpsc::Sender<ProviderEvent>, resume: &Mutex<Option<String>>, renew_at: &mut Option<Instant>) {
     let _ = timeout(FLUSH_CAP, async {
-        if turn.is_open() {
+        if let Some(activity) = &mut turn.activity {
+            if activity.close() && sink.send(Message::Text(ACTIVITY_END.into())).await.is_err() {
+                return;
+            }
+        } else if turn.is_open() {
             let silence = vec![0.0; (SILENCE_MS as usize + 100) * SAMPLE_RATE as usize / 1000];
             if sink.send(Message::Text(audio_message(&silence).into())).await.is_err() {
                 return;
             }
             turn.sent.fetch_add(silence.len() as u64, Ordering::Relaxed);
         }
-        let end = json!({"realtimeInput": {"audioStreamEnd": true}}).to_string();
-        if sink.send(Message::Text(end.into())).await.is_err() || !turn.is_open() {
+        if turn.activity.is_none() {
+            let end = json!({"realtimeInput": {"audioStreamEnd": true}}).to_string();
+            if sink.send(Message::Text(end.into())).await.is_err() {
+                return;
+            }
+        }
+        if !turn.is_open() {
             return;
         }
         let mut quiet = Instant::now() + CAPTION_QUIET;
@@ -435,18 +454,35 @@ async fn end_audio(sink: &mut Sink, stream: &mut Stream, turn: &mut Turn, events
     .await;
 }
 
-/// Sends one audio frame and keeps it until a caption answers it.
-async fn send(sink: &mut Sink, turn: &mut Turn, (at, samples): Timed) -> Result<Vec<ProviderEvent>, End> {
-    match timeout(SEND_TIMEOUT, sink.send(Message::Text(audio_message(&samples).into()))).await {
-        Ok(Ok(())) => {
-            turn.sent.fetch_add(samples.len() as u64, Ordering::Relaxed);
-            let out = turn.on_audio(at, samples.len());
-            turn.replay.push((at, samples));
-            Ok(out)
+/// Sends one audio frame, with Transcribe Live's activity marks around it.
+async fn send(sink: &mut Sink, turn: &mut Turn, frame: Timed) -> Result<Vec<ProviderEvent>, End> {
+    let Some(activity) = &mut turn.activity else { return send_audio(sink, turn, frame).await };
+    let mut out = Vec::new();
+    for item in activity.plan(frame) {
+        match item {
+            Mark::Start => send_text(sink, ACTIVITY_START.into()).await?,
+            Mark::End => send_text(sink, ACTIVITY_END.into()).await?,
+            Mark::Audio(frame) => out.extend(send_audio(sink, turn, frame).await?),
         }
+    }
+    Ok(out)
+}
+
+async fn send_text(sink: &mut Sink, text: String) -> Result<(), End> {
+    match timeout(SEND_TIMEOUT, sink.send(Message::Text(text.into()))).await {
+        Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(End::Lost(Some(e.to_string()))),
         Err(_) => Err(End::Lost(Some("send timed out".into()))),
     }
+}
+
+/// Sends one audio frame and keeps it until a caption answers it.
+async fn send_audio(sink: &mut Sink, turn: &mut Turn, (at, samples): Timed) -> Result<Vec<ProviderEvent>, End> {
+    send_text(sink, audio_message(&samples)).await?;
+    turn.sent.fetch_add(samples.len() as u64, Ordering::Relaxed);
+    let out = turn.on_audio(at, samples.len());
+    turn.replay.push((at, samples));
+    Ok(out)
 }
 
 /// Audio sent but not answered yet, oldest first, at most `MAX_REPLAY_SAMPLES`.
@@ -477,6 +513,71 @@ impl Unanswered {
 impl From<Unanswered> for Vec<Timed> {
     fn from(unanswered: Unanswered) -> Self {
         unanswered.frames.into()
+    }
+}
+
+const ACTIVITY_START: &str = r#"{"realtimeInput":{"activityStart":{}}}"#;
+const ACTIVITY_END: &str = r#"{"realtimeInput":{"activityEnd":{}}}"#;
+
+/// One step of the speech marks, in send order.
+pub(crate) enum Mark {
+    Start,
+    End,
+    Audio(Timed),
+}
+
+/// Transcribe Live (and OpenAI transcription): the core marks speech, because Gemini's own
+/// detection cut mid-sentence live and never transcribed the audio between its cuts.
+/// Loud audio opens an activity; `SILENCE_MS` of quiet or the length caps close it.
+#[derive(Default)]
+pub(crate) struct Activity {
+    open: bool,
+    length: Duration,
+    quiet: Duration,
+    /// Quiet audio held back while closed, so a soft first sound is inside the next activity.
+    preroll: VecDeque<Timed>,
+    preroll_length: Duration,
+}
+
+impl Activity {
+    /// The messages for one frame, in send order.
+    pub(crate) fn plan(&mut self, frame: Timed) -> Vec<Mark> {
+        let length = Duration::from_secs_f64(frame.1.len() as f64 / f64::from(SAMPLE_RATE));
+        let loud = rms(&frame.1) >= AUDIBLE_RMS;
+        let mut out = Vec::new();
+        if !self.open {
+            if !loud {
+                self.preroll.push_back(frame);
+                self.preroll_length += length;
+                // Older quiet audio goes out outside any activity.
+                while self.preroll_length > Duration::from_millis(PREFIX_PADDING_MS.into()) && let Some(old) = self.preroll.pop_front() {
+                    self.preroll_length -= Duration::from_secs_f64(old.1.len() as f64 / f64::from(SAMPLE_RATE));
+                    out.push(Mark::Audio(old));
+                }
+                return out;
+            }
+            let preroll = take(&mut self.preroll);
+            *self = Self { open: true, ..Self::default() };
+            out.push(Mark::Start);
+            out.extend(preroll.into_iter().map(Mark::Audio));
+        }
+        out.push(Mark::Audio(frame));
+        self.length += length;
+        self.quiet = if loud { Duration::ZERO } else { self.quiet + length };
+        let ended = self.quiet >= Duration::from_millis(SILENCE_MS.into())
+            || (self.length >= ACTIVITY_SOFT_MAX && !loud)
+            || self.length >= ACTIVITY_HARD_MAX;
+        if ended {
+            self.open = false;
+            out.push(Mark::End);
+        }
+        out
+    }
+
+    /// Pause or Stop. True when an activity was open and needs its end mark.
+    /// Held-back quiet audio is dropped.
+    pub(crate) fn close(&mut self) -> bool {
+        take(self).open
     }
 }
 
@@ -550,6 +651,8 @@ struct Turn {
     replay: Unanswered,
     /// Samples sent to the service; shared with `GeminiLive` across connections.
     sent: Arc<AtomicU64>,
+    /// `Some` in Transcribe Live, where the core marks speech.
+    activity: Option<Activity>,
 }
 
 impl Turn {
@@ -567,6 +670,7 @@ impl Turn {
             stall: Stall { translating: target.is_some(), ..Stall::default() },
             replay: Unanswered::default(),
             sent: Arc::default(),
+            activity: target.is_none().then(Activity::default),
         }
     }
 
@@ -713,7 +817,7 @@ impl Turn {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
@@ -889,10 +993,10 @@ mod tests {
         assert_eq!(unanswered.samples, 2 * second);
     }
 
-    type ServerWs = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+    pub(crate) type ServerWs = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
 
     /// Loopback stand-in for the service. The test drives each accepted socket by hand.
-    async fn fake_service() -> (String, mpsc::Receiver<ServerWs>) {
+    pub(crate) async fn fake_service() -> (String, mpsc::Receiver<ServerWs>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("ws://{}/live", listener.local_addr().unwrap());
         let (tx, rx) = mpsc::channel(4);
@@ -907,11 +1011,11 @@ mod tests {
         (endpoint, rx)
     }
 
-    async fn next_json(server: &mut ServerWs) -> Value {
+    pub(crate) async fn next_json(server: &mut ServerWs) -> Value {
         json_of(&server.next().await.unwrap().unwrap()).unwrap()
     }
 
-    async fn say(server: &mut ServerWs, message: Value) {
+    pub(crate) async fn say(server: &mut ServerWs, message: Value) {
         server.send(Message::Text(message.to_string().into())).await.unwrap();
     }
 
@@ -934,6 +1038,7 @@ mod tests {
         assert_eq!(setup["setup"]["generationConfig"]["translationConfig"], json!({"targetLanguageCode": "en", "echoTargetLanguage": true}));
         assert_eq!(setup["setup"]["sessionResumption"], json!({}));
         assert_eq!(setup["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["silenceDurationMs"], 700);
+        assert_eq!(setup["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["prefixPaddingMs"], 300, "20 ms lost words live");
         // The real service sends JSON in binary frames.
         server.send(Message::Binary(br#"{"setupComplete":{}}"#.to_vec().into())).await.unwrap();
         let mut session = connecting.await.unwrap().expect("setup completes");
@@ -1033,6 +1138,62 @@ mod tests {
         });
         let result = tokio::spawn(tokio_tungstenite::connect_async(format!("wss://{address}/live"))).await;
         assert!(matches!(result, Ok(Err(_))), "expected a TLS error, not a panic");
+    }
+
+    /// Live, 2026-11-13: Gemini's own detection lost "programa" and "los"; marks from the core kept every word.
+    #[test]
+    fn transcribe_live_marks_speech_with_preroll_and_ends_after_quiet() {
+        let marks = |activity: &mut Activity, level: f32, ms: usize| -> Vec<String> {
+            activity.plan((Instant::now(), vec![level; ms * SAMPLE_RATE as usize / 1000])).into_iter().map(|m| match m {
+                Mark::Start => ACTIVITY_START.to_owned(),
+                Mark::End => ACTIVITY_END.to_owned(),
+                Mark::Audio((_, a)) => format!("{}ms", a.len() * 1000 / SAMPLE_RATE as usize),
+            }).collect()
+        };
+        let mut activity = Activity::default();
+        assert!(marks(&mut activity, 0.0, 200).is_empty(), "quiet audio is held back");
+        assert_eq!(marks(&mut activity, 0.0, 200), ["200ms"], "only the last 300 ms is held");
+        assert_eq!(marks(&mut activity, 0.1, 50), [ACTIVITY_START, "200ms", "50ms"], "the held audio opens the activity");
+        assert_eq!(marks(&mut activity, 0.0, 650), ["650ms"], "a pause shorter than 700 ms keeps it open");
+        assert_eq!(marks(&mut activity, 0.0, 50), ["50ms", ACTIVITY_END]);
+        assert!(!activity.close(), "nothing open, nothing to end");
+
+        marks(&mut activity, 0.1, 50);
+        for _ in 0..20 {
+            marks(&mut activity, 0.1, 1000);
+        }
+        assert_eq!(marks(&mut activity, 0.0, 50), ["50ms", ACTIVITY_END], "after 20 s the next quiet frame ends it");
+        assert_eq!(marks(&mut activity, 0.1, 50), [ACTIVITY_START, "50ms"]);
+        for _ in 0..29 {
+            marks(&mut activity, 0.1, 1000);
+        }
+        assert_eq!(marks(&mut activity, 0.1, 1000), ["1000ms", ACTIVITY_END], "30 s ends it even without quiet");
+        assert_eq!(marks(&mut activity, 0.1, 50), [ACTIVITY_START, "50ms"], "the next frame starts a new one, so no audio falls between");
+        assert!(activity.close(), "Stop ends the open activity");
+    }
+
+    #[tokio::test]
+    async fn transcribe_live_turns_off_gemini_detection_and_stop_ends_the_activity() {
+        let (endpoint, mut sockets) = fake_service().await;
+        let config = EngineConfig::new("es", None, Secret::new("secret-key"));
+        let gemini = Arc::new(GeminiLive { endpoint, ..live(&config, "") });
+        let connecting = tokio::spawn(async move { gemini.connect().await });
+        let mut server = sockets.recv().await.unwrap();
+        let setup = next_json(&mut server).await;
+        assert_eq!(setup["setup"]["realtimeInputConfig"], json!({"automaticActivityDetection": {"disabled": true}}));
+        say(&mut server, json!({"setupComplete": {}})).await;
+        let ProviderConnection { audio, mut events } = connecting.await.unwrap().unwrap();
+        audio.send((Instant::now(), vec![0.1; 800])).await.unwrap();
+        assert_eq!(next_json(&mut server).await, json!({"realtimeInput": {"activityStart": {}}}));
+        assert_eq!(audio_samples(&mut server).await, 800);
+        say(&mut server, json!({"serverContent": {"interimInputTranscription": {"text": "Hola"}}})).await;
+        assert_eq!(events.recv().await, Some(partial("Hola", "")));
+        drop(audio);
+        assert_eq!(next_json(&mut server).await, json!({"realtimeInput": {"activityEnd": {}}}), "no silence and no audioStreamEnd");
+        say(&mut server, json!({"serverContent": {"inputTranscription": {"text": "Hola a todos."}}})).await;
+        assert_eq!(events.recv().await, Some(partial("Hola a todos.", "")));
+        assert_eq!(finals(&[events.recv().await.unwrap()]), vec![("Hola a todos.", "")], "the last words arrive after the end mark");
+        assert_eq!(events.recv().await, None);
     }
 
     #[tokio::test]

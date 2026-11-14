@@ -10,6 +10,7 @@ pub mod event;
 pub mod gemini;
 pub mod history;
 pub mod hosted;
+pub mod openai;
 pub mod provider;
 pub mod queue;
 pub mod text;

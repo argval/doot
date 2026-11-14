@@ -1,9 +1,11 @@
 //! doot-cli: runs the full caption pipeline on a WAV file against the real
-//! Gemini Live service, at real-time speed, and prints every event with a
-//! timestamp. The key comes from `GEMINI_API_KEY` (a repo-root `.env` is loaded).
+//! Gemini Live service (or OpenAI Realtime with `--provider openai`), at real-time
+//! speed, and prints every event with a timestamp. Keys come from `GEMINI_API_KEY`
+//! and `OPENAI_API_KEY` (a repo-root `.env` is loaded).
 //! With `--reference` it also scores the result, so changes can be compared.
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+use doot_core::openai::OpenAiRealtime;
 use doot_core::{CONNECTED, CaptionEvent, CaptionListener, Engine, EngineConfig, Secret, TranslationStatus};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -34,9 +36,14 @@ struct TranscribeArgs {
     /// Target language code, or "none" for transcription only.
     #[arg(long, default_value = "none")]
     dst: String,
+    /// The speech service to compare.
+    #[arg(long, value_enum, default_value_t = Provider::Gemini)]
+    provider: Provider,
     #[arg(long, env = "GEMINI_API_KEY", hide_env_values = true)]
     api_key: Option<String>,
-    /// Replaces the default Gemini Live model.
+    #[arg(long, env = "OPENAI_API_KEY", hide_env_values = true)]
+    openai_key: Option<String>,
+    /// Replaces the provider's default model.
     #[arg(long, env = "GEMINI_MODEL")]
     model: Option<String>,
     /// Save the session to this History folder.
@@ -52,6 +59,12 @@ struct TranscribeArgs {
     /// For translation, it must be the expected translation, which scores more noisily.
     #[arg(long)]
     reference: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Provider {
+    Gemini,
+    Openai,
 }
 
 /// Prints events as they arrive and tracks what the CLI needs to know to stop and to score.
@@ -149,7 +162,11 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<(), String> {
     let Command::Transcribe(args) = cli.command;
     let dst = (args.dst != "none").then(|| args.dst.clone());
-    let key = args.api_key.filter(|k| !k.is_empty()).ok_or("missing GEMINI_API_KEY")?;
+    let (key, name) = match args.provider {
+        Provider::Gemini => (args.api_key, "GEMINI_API_KEY"),
+        Provider::Openai => (args.openai_key, "OPENAI_API_KEY"),
+    };
+    let key = key.filter(|k| !k.is_empty()).ok_or(format!("missing {name}"))?;
 
     let (samples, rate) = read_wav(&args.wav)?;
     let reference = match &args.reference {
@@ -164,7 +181,14 @@ fn run(cli: Cli) -> Result<(), String> {
 
     let printer = Arc::new(Printer { start: Instant::now(), translating, state: Mutex::new(State::default()) });
     let state = || printer.state.lock().unwrap_or_else(|e| e.into_inner());
-    let engine = Engine::new(config, printer.clone()).map_err(|e| e.to_string())?;
+    let engine = match args.provider {
+        Provider::Gemini => Engine::new(config, printer.clone()),
+        Provider::Openai => {
+            let provider = OpenAiRealtime::new(&config);
+            Engine::with_provider(config, printer.clone(), provider)
+        }
+    }
+    .map_err(|e| e.to_string())?;
     println!("feeding {:.1}s of audio ({} Hz) in {} ms chunks, real time", samples.len() as f64 / f64::from(rate), rate, args.chunk_ms);
 
     // Like the app, start feeding audio once the session is up, so the
@@ -173,7 +197,7 @@ fn run(cli: Cli) -> Result<(), String> {
     while !state().connected {
         if state().errors > 0 || connect_wait.elapsed() > Duration::from_secs(15) {
             engine.stop();
-            return Err("Gemini did not connect (check GEMINI_API_KEY, the model, and the network)".into());
+            return Err(format!("the service did not connect (check {name}, the model, and the network)"));
         }
         std::thread::sleep(Duration::from_millis(50));
     }

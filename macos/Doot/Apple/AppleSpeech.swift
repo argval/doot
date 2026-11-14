@@ -273,8 +273,9 @@ private struct SpeechAudioSequence: AsyncSequence, Sendable {
 }
 
 /// Conversion happens only when the analyzer asks for input. No second queue can grow behind it.
+/// Start times count whole output frames, because SpeechAnalyzer rejects a start even 1 ns early.
 @available(macOS 26, *)
-private actor SpeechAudioConverter {
+actor SpeechAudioConverter {
   private enum State { case reading, drained }
   private let queue: AudioChunkQueue
   private let source: AVAudioFormat
@@ -282,7 +283,7 @@ private actor SpeechAudioConverter {
   private let converter: AVAudioConverter
   private var state = State.reading
   private var expectedFrame: UInt64 = 0
-  private var outputTime = 0.0
+  private var outputFrame: Int64 = 0
 
   init(queue: AudioChunkQueue, source: AVAudioFormat, target: AVAudioFormat, converter: AVAudioConverter) {
     self.queue = queue
@@ -299,7 +300,9 @@ private actor SpeechAudioConverter {
       if let chunk {
         if chunk.startFrame != expectedFrame {
           converter.reset()
-          outputTime = Double(chunk.startFrame) / source.sampleRate
+          // A gap moves time forward. Rounded file positions can point a few frames back; keep time.
+          let gapFrame = Int64((Double(chunk.startFrame) * target.sampleRate / source.sampleRate).rounded(.up))
+          outputFrame = max(outputFrame, gapFrame)
         }
         expectedFrame = chunk.startFrame + UInt64(chunk.samples.count)
         guard let pcm = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: AVAudioFrameCount(chunk.samples.count)),
@@ -327,8 +330,8 @@ private actor SpeechAudioConverter {
       if let error { throw error }
       guard status != .error else { throw AppleServiceError.audioFormat }
       if converted.frameLength > 0 {
-        let time = CMTime(seconds: outputTime, preferredTimescale: 1_000_000_000)
-        outputTime += Double(converted.frameLength) / target.sampleRate
+        let time = CMTime(value: outputFrame, timescale: CMTimeScale(target.sampleRate))
+        outputFrame += Int64(converted.frameLength)
         return AnalyzerInput(buffer: converted, bufferStartTime: time)
       }
     }
