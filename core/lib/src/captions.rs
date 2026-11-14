@@ -18,6 +18,7 @@ struct Open {
     source: String,
     translation: String,
     revision: u32,
+    start_ms: u64,
 }
 
 pub struct Captions {
@@ -37,9 +38,10 @@ impl Captions {
     /// The open segment. The first text of an utterance opens a new one.
     fn open(&mut self) -> &mut Open {
         let last_id = &mut self.last_id;
+        let start_ms = self.started.elapsed().as_millis() as u64;
         self.open.get_or_insert_with(|| {
             *last_id += 1;
-            Open { id: *last_id, source: String::new(), translation: String::new(), revision: 0 }
+            Open { id: *last_id, source: String::new(), translation: String::new(), revision: 0, start_ms }
         })
     }
 
@@ -83,6 +85,16 @@ impl Captions {
         let (segment, revision) = (open.id, open.revision + 1);
         self.open = None;
         self.close(segment, revision, source, translation, start_ms, end_ms)
+    }
+
+    /// Finishes and saves a caption the provider left open, with the text it showed.
+    /// For a provider that ended without a Final, such as one that Stop gave up on.
+    pub fn finish_open(&mut self) -> Vec<CaptionEvent> {
+        let Some(open) = self.open.take().filter(|o| !o.source.is_empty() || !o.translation.is_empty()) else {
+            return Vec::new();
+        };
+        let end_ms = self.ms(Instant::now());
+        self.close(open.id, open.revision + 1, open.source, open.translation, open.start_ms, end_ms)
     }
 
     /// A sound cue such as "[applause]": a finished segment with a new ID, shown in

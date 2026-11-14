@@ -209,6 +209,7 @@ async fn run_dispatcher<P: SpeechProvider>(
         };
         shown.into_iter().for_each(|event| listener.on_event(event));
     }
+    captions.finish_open().into_iter().for_each(|event| listener.on_event(event));
     while let Ok(item) = cues.try_recv() {
         cue(&mut captions, item).into_iter().for_each(|event| listener.on_event(event));
     }
@@ -231,6 +232,9 @@ const MAX_AUDIO_AGE: Duration = Duration::from_secs(2);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// A session this old that asks for a new connection gets it without a wait.
 const HEALTHY_SESSION: Duration = Duration::from_secs(10);
+/// On Stop, how long the provider gets to finish the open caption: its own flush
+/// (up to `FLUSH_CAP`) and a margin, still inside the wait in `Engine::stop`.
+const STOP_DRAIN: Duration = FLUSH_CAP.saturating_add(Duration::from_millis(250));
 
 /// Connects, streams, and reconnects with exponential backoff (1 s .. 30 s) on
 /// transient failures. A permanent rejection (bad key, bad model) emits one
@@ -363,12 +367,18 @@ async fn pump(connection: ProviderConnection, audio: &DropOldest<Timed>, out: &m
     }
     if matches!(end, SessionEnd::Stopped) {
         // The host stopped. Without the audio side the provider finishes the
-        // open caption, then closes `events`.
+        // open caption, then closes `events`. A provider stuck in a send never
+        // does, so after `STOP_DRAIN` the dispatcher finishes the caption instead.
         drop(tx);
-        while let Ok(shown) = route(events.recv().await) {
-            if !emit(shown, out).await {
-                break;
+        let drain = async {
+            while let Ok(shown) = route(events.recv().await) {
+                if !emit(shown, out).await {
+                    break;
+                }
             }
+        };
+        if timeout(STOP_DRAIN, drain).await.is_err() {
+            tracing::warn!("the provider did not finish within {} ms of Stop", STOP_DRAIN.as_millis());
         }
     }
     end
@@ -521,6 +531,43 @@ mod tests {
         let end = pump(ProviderConnection { audio: tx, events }, &audio, &out_tx).await;
         assert!(matches!(end, SessionEnd::Lost(Some(ref r)) if r == "1011 overloaded"));
         assert!(matches!(out_rx.try_recv(), Ok(Out::Provider(ProviderEvent::Final { translation, .. })) if translation == "last words"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_gives_up_on_a_provider_stuck_in_a_send() {
+        // The provider never reads its audio and never closes its events, as when a send hangs.
+        let (tx, _audio_rx) = mpsc::channel(1);
+        let (_event_tx, events) = mpsc::channel::<ProviderEvent>(8);
+        let audio = DropOldest::new(8);
+        audio.close();
+        let (out_tx, _out_rx) = mpsc::channel(8);
+        let t = Instant::now();
+        let end = timeout(Duration::from_secs(60), pump(ProviderConnection { audio: tx, events }, &audio, &out_tx)).await;
+        assert!(matches!(end, Ok(SessionEnd::Stopped)), "the pump waits for a stuck provider forever");
+        assert!(t.elapsed() > FLUSH_CAP, "the provider gets its full flush time");
+        assert!(t.elapsed() < FLUSH_CAP + Duration::from_millis(500), "the dispatcher still has time before Engine::stop gives up");
+    }
+
+    #[tokio::test]
+    async fn a_caption_left_open_when_the_provider_ends_is_finished_and_saved() {
+        let dir = std::env::temp_dir().join(format!("doot-engine-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut config = config();
+        config.history_dir = Some(dir.clone());
+        let (tx, rx) = mpsc::channel(8);
+        let (_cue_tx, cue_rx) = mpsc::channel(1);
+        let collected = Arc::new(Collect(Mutex::new(Vec::new())));
+        let task = tokio::spawn(run_dispatcher(rx, cue_rx, Captions::new(&config), collected.clone(), None, Arc::new(Prompts::default())));
+        tx.send(Out::Provider(ProviderEvent::Partial { source: "Hola".into(), translation: "Hello".into() })).await.unwrap();
+        drop(tx); // the provider ended without a Final
+        task.await.unwrap();
+
+        let events = collected.0.lock().unwrap().clone();
+        assert!(matches!(events.last(), Some(CaptionEvent::Translation { segment: 1, committed, status: TranslationStatus::Final, revision: 2, .. }) if committed == "Hello"), "{events:?}");
+        let sessions = history::list(&dir, "").unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].preview, "Hello");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test(start_paused = true)]
