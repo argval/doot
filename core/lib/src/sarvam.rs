@@ -392,6 +392,11 @@ impl Session {
         }
         let idx = message["utterance_idx"].as_u64().unwrap_or(self.next_idx);
         if self.finalized.is_some_and(|last| idx <= last) {
+            // ponytail: reported, not reordered; add a reorder buffer if real sessions show this
+            if kind == "transcript.final" && self.finalized.is_some_and(|last| idx < last) {
+                tracing::warn!(idx, "Sarvam sent a final line after a later one");
+                self.pending.push_back(Pending::Event(ProviderEvent::Warning("Sarvam sent a line out of order; it was not shown".into())));
+            }
             return;
         }
         let now = self.now();
@@ -746,6 +751,17 @@ mod tests {
         say(&mut server, json!({"event": "transcript.final", "utterance_idx": 1, "text": "Thank you."})).await;
         say(&mut server, json!({"event": "session.end"})).await;
         assert_eq!(event(&mut session.events).await, ProviderEvent::Closed(None));
+    }
+
+    #[tokio::test]
+    async fn a_final_after_a_later_final_is_reported_not_dropped_silently() {
+        let (endpoint, mut sockets) = fake_service().await;
+        let sarvam = provider(endpoint, "hi", Some("en"), String::new());
+        let (mut session, mut server) = connect(sarvam, &mut sockets).await;
+        say(&mut server, json!({"event": "transcript.final", "utterance_idx": 1, "text": "Second."})).await;
+        assert_final(event(&mut session.events).await, "", "Second.");
+        say(&mut server, json!({"event": "transcript.final", "utterance_idx": 0, "text": "First."})).await;
+        assert!(matches!(event(&mut session.events).await, ProviderEvent::Warning(_)));
     }
 
     #[tokio::test]
