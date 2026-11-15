@@ -35,6 +35,27 @@ All four run as a live stream: a label uses only the audio up to that time plus 
 - **Nemotron 3 and Sortformer are equal with 4 speakers or fewer.** Nemotron 3 is better with more speakers, is smaller, and is about twice as fast.
 - **CAM++ is clearly behind,** although it got help the others did not get: its speech and silence marks came from the human labels.
 
+## Round 2: smaller models (2026-11-14)
+
+The first choice, `nemotron3-low`, is a 199 MB download. Round 2 tested smaller models in the same way: live, with 100 ms audio pieces, on the same clips.
+
+| System | Download | Label delay (min to max) | AMI lines right | AMI confusion |
+|---|---|---|---|---|
+| `nemotron3-low` (16-bit, round 1) | 199 MB | 0.34 to 1.13 s | 84.9% | 2.6% |
+| `nemotron3-s32-w8a8` (8-bit, `fast32-split-w8a8` preset) | 102 MB | 0.34 to 2.97 s | 86.3% | 2.3% |
+| `pyannote-stream` (pyannote segmentation + 8-bit WeSpeaker, 3 s chunks every 1 s) | 13.7 MB | 0 to 0.99 s | 69.3% | 5.8% |
+| `pyannote-3s-step3` (3 s chunks, no overlap) | 13.7 MB | 0 to 2.99 s | 69.5% | 7.5% |
+| `pyannote-default` (10 s chunks) | 13.7 MB | 0 to 9.99 s | 58.4% | 15.2% |
+
+- **The 8-bit Nemotron is as accurate as the 16-bit one on these meetings, at half the size.** Its labels come up to 3 s after the audio, because it reads 2.56 s per step. FluidInference publishes 8-bit builds only for this 2.88 s preset and a 10.56 s preset.
+- **FluidInference's own benchmark warns about the 8-bit build.** On 16 AMI meetings, it counted the speakers correctly in 75.0% of meetings, against 93.8% for the 16-bit build with the same delay (`vendor/cards/nemotron3-README.md`). On our 9 clips, it found the same speaker counts as `nemotron3-low`.
+- **pyannote is 15 times smaller but clearly less accurate.** It counts too many speakers on AMI (6 or 7 for 4). FluidAudio calls this diarizer "Legacy" and says it "performs poorly for low-latency streaming". The app would need an `autoreleasepool` around every chunk, or memory grows by about 2.6 MB per chunk.
+- **Training data:** pyannote segmentation-3.0 was trained on AMI and VoxConverse training sets with no splits named, so its VoxConverse scores are probably too good. WeSpeaker was trained on VoxCeleb only.
+- **Licences:** Nemotron OpenMDW-1.1; pyannote segmentation MIT; WeSpeaker CC-BY-4.0.
+- **Peak memory**, measured the same way for the whole 9-clip run: `nemotron3-low` 377 MB, `nemotron3-s32-w8a8` 407 MB, pyannote about 385 MB.
+
+Runner commands: `$R nemotron3:fast32-split-w8a8 vendor/models/nemotron3-s32 out/nemotron3-s32-w8a8 clips/*.wav` and `$R pyannote:3,1 vendor/models/pyannote out/pyannote-stream clips/*.wav` (`pyannote:<window>,<step>` in seconds). The models come from `FluidInference/nemotron-3-diarization-coreml@25a90f9` and `FluidInference/speaker-diarization-coreml@7eab74f`.
+
 ## Measurements (M5 Pro, macOS 27)
 
 | | `nemotron3-low` | `sortformer2-low` | CAM++ |

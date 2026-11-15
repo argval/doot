@@ -35,7 +35,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         let terms: String = switch self {
         case .setup: "Preview sample captions demo try Gemini Apple on-device experimental speech download languages API key Keychain language auto detect translate translation target what's playing hint show match names spelling audio permission privacy billing advanced model names Live Translate Transcribe Live"
         case .general: "overlay show hide click-through position size reset"
-        case .captions: "appearance preview transparency opacity font text size original speech sound cues applause laughter music experimental"
+        case .captions: "appearance preview transparency opacity font text size original speech sound cues applause laughter music experimental speaker colours colors voices download model remove"
         case .history: "saved sessions transcript captions save keep retention days delete old search rename copy export txt srt vtt webvtt json import file audio video subtitles cancel"
         case .connection: "Core Audio capture status failure notice delay latency lag p50 p95 median events log usage sent minutes month cost estimate price pause after limit session silence gate billing"
         case .about: "Doot version SwiftUI AppKit Rust"
@@ -239,6 +239,9 @@ struct DootSettingsView: View {
                     .accessibilityLabel("Caption applause, laughter, and music")
                 Text("Runs on this Mac. Experimental: it can be wrong on mixed audio. Applies to the next capture.")
                     .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Speakers") {
+                SpeakerSettings(model: model)
             }
         }
         .formStyle(.grouped)

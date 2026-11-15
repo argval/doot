@@ -6,6 +6,11 @@ options:
 packages:
   DootCore:
     path: DootCore
+  # Speaker model runner (CoreML). Pinned: Nemotron 3 support is new in this package.
+  FluidAudio:
+    url: https://github.com/FluidInference/FluidAudio
+    revision: 16780f04d2ece24f67d0fc00efccd0296491c1a8
+    traits: [Diarizer]
 settings:
   base:
     SWIFT_VERSION: "5.9"
@@ -23,6 +28,7 @@ targets:
       - AudioCaptureBuffer
     dependencies:
       - package: DootCore
+      - package: FluidAudio
     settings:
       base:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

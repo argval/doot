@@ -1,7 +1,7 @@
 import DootCore
 
 /// A scripted run of real `CaptionEvent` values for the sample caption preview. It follows the
-/// engine's event order: source partials, growing tentative translations, then the finals.
+/// engine's event order: source partials, growing tentative translations, the finals, then the speaker.
 enum DemoCaptions {
   struct Step {
     let delay: Duration
@@ -18,8 +18,9 @@ enum DemoCaptions {
   /// Translated words that stay tentative behind the newest words.
   private static let tentativeWords = 2
 
-  /// Builds the steps for one run. `translating` matches the setting of a real capture.
-  static func script(translating: Bool) -> [Step] {
+  /// Builds the steps for one run. `translating` matches the setting of a real capture. With
+  /// `speakers`, each line has its own speaker, so the run shows the three speaker colours.
+  static func script(translating: Bool, speakers: Bool = false) -> [Step] {
     var steps: [Step] = []
     for (offset, line) in lines.enumerated() {
       let segment = UInt64(offset + 1)
@@ -47,6 +48,10 @@ enum DemoCaptions {
         steps.append(Step(delay: .milliseconds(250), event: .translation(
           segment: segment, committed: target.joined(separator: " "), tentative: "",
           status: .final, revision: revision + 1)))
+      }
+      if speakers {
+        // A real speaker label comes after the line finishes, so the sample shows the delay too.
+        steps.append(Step(delay: .milliseconds(700), event: .speaker(segment: segment, speaker: UInt8(offset + 1))))
       }
     }
     return steps

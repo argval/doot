@@ -25,6 +25,8 @@ pub enum CaptionEvent {
     /// The text can be empty when the service returned a translation without a transcript.
     SourceFinal { segment: u64, text: String },
     Translation { segment: u64, committed: String, tentative: String, status: TranslationStatus, revision: u32 },
+    /// Who spoke a finished segment, counted from 1. Sent after its final events, when known.
+    Speaker { segment: u64, speaker: u8 },
     Status { message: String },
     Error { message: String },
 }
@@ -43,6 +45,7 @@ pub struct HistorySegment {
     pub text: String,
     pub start_ms: u64,
     pub end_ms: u64,
+    pub speaker: Option<u8>,
 }
 
 #[uniffi::remote(Record)]
@@ -135,6 +138,10 @@ pub struct EngineSettings {
     /// Gemini key for context learning. `None` or blank = no learning.
     #[uniffi(default)]
     pub context_key: Option<String>,
+    /// The app runs a speaker model (`add_speaker`, `speakers_covered`). Finished captions then
+    /// wait up to 4 s after their audio for a speaker before they are saved.
+    #[uniffi(default = false)]
+    pub speaker_labels: bool,
 }
 
 /// A key goes into a header or URL: visible ASCII only.
@@ -219,6 +226,7 @@ impl EngineSettings {
             SpeechService::Sarvam => Service::Sarvam,
         };
         config.context_key = context_key.map(Secret::new);
+        config.speaker_labels = self.speaker_labels;
         Ok(config)
     }
 }
@@ -272,6 +280,19 @@ impl Engine {
     /// open caption. Never blocks; works while paused. Ignored after `stop`.
     pub fn add_cue(&self, text: String) {
         self.inner.add_cue(text);
+    }
+
+    /// A span where one speaker talked, from the app's speaker model. `speaker` counts from 1.
+    /// The span is given as how long ago it started and ended. A caption that finishes later
+    /// takes the speaker who talked longest in its span. Never blocks. Ignored after `stop`.
+    pub fn add_speaker(&self, speaker: u8, start_ago_ms: u32, end_ago_ms: u32) {
+        self.inner.add_speaker(speaker, start_ago_ms, end_ago_ms);
+    }
+
+    /// The speaker model has reported every turn up to `covered_ago_ms` ago. Finished captions
+    /// that end before then get their speaker now. Never blocks. Ignored after `stop`.
+    pub fn speakers_covered(&self, covered_ago_ms: u32) {
+        self.inner.speakers_covered(covered_ago_ms);
     }
 
     /// Stops the pipeline (blocks up to 4 s). The open caption gets its last
@@ -423,7 +444,7 @@ mod tests {
     use std::sync::Mutex;
 
     fn settings() -> EngineSettings {
-        EngineSettings { src_lang: " es ".into(), dst_lang: Some("en".into()), api_key: "gemini-secret-key".into(), service: SpeechService::Gemini, history_dir: Some("/tmp/doot-history".into()), context_hint: Some(" El\n Clásico ".into()), model: None, silence_gate: false, context_key: None }
+        EngineSettings { src_lang: " es ".into(), dst_lang: Some("en".into()), api_key: "gemini-secret-key".into(), service: SpeechService::Gemini, history_dir: Some("/tmp/doot-history".into()), context_hint: Some(" El\n Clásico ".into()), model: None, silence_gate: false, context_key: None, speaker_labels: true }
     }
 
     #[test]
@@ -435,6 +456,7 @@ mod tests {
         assert_eq!(config.model, None, "the provider default model is kept");
         assert_eq!(config.context_hint, "El Clásico");
         assert!(!config.silence_gate);
+        assert!(config.speaker_labels);
 
         let custom = EngineSettings { model: Some(" gemini-x ".into()), silence_gate: true, ..settings() }.into_config().unwrap();
         assert_eq!((custom.model.as_deref(), custom.silence_gate), (Some("gemini-x"), true));

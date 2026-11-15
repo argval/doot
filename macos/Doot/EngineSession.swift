@@ -200,6 +200,8 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
       let note = cue ? "  [sound cue]" : lagNote(segment, hasText: !head.isEmpty || !tail.isEmpty)
       description =
         "Translation #\(segment) r\(revision) \(status)  \(head)\(tail.isEmpty ? "" : " ⟨\(tail)⟩")\(note)"
+    case .speaker(let segment, let speaker):
+      description = "Speaker #\(segment)  \(speaker)"
     case .status(let message):
       connected = connected || message == connectedStatus()
       description = "Status  \(message)"

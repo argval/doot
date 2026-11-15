@@ -54,6 +54,59 @@ final class CaptureDeliveryTests: XCTestCase {
     }
   }
 
+  func testSpeakerModelLivesForTheSessionAndItsTurnsReachTheEngineUntilStop() throws {
+    let journal = EventJournal { _ in }, engine = EngineProbe(), speakers = SpeakerHarness()
+    let delivery = CaptureDelivery(consumer: GeminiConsumer(engine: engine, journal: journal), journal: journal,
+      makeSpeakers: { report, error in speakers.make(report, error) })
+    let input = speakers.inputs[0]
+    try delivery.push([0.1], sampleRate: 48_000)
+    input.report(.turn(speaker: 2, startAgoMs: 900, endAgoMs: 200))
+    delivery.setPaused(true)
+    try delivery.push([0.2], sampleRate: 48_000)
+    input.report(.turn(speaker: 1, startAgoMs: 1_500, endAgoMs: 1_000))
+    delivery.setPaused(false)
+    try delivery.push([0.3], sampleRate: 16_000)
+    XCTAssertEqual(speakers.inputs.count, 1, "a pause or a new rate keeps the model and its speaker numbers")
+    XCTAssertEqual(input.chunks.map(\.0), [[0.1], [0.3]], "paused audio goes nowhere")
+    XCTAssertEqual(input.chunks.map(\.1), [48_000, 16_000])
+    input.afterFinish = { [report = input.report] in report(.covered(agoMs: 0)) }
+    input.afterStop = { XCTAssertEqual(engine.stops, 0, "the last turns come before the engine stops") }
+    delivery.stop()
+    input.report(.turn(speaker: 4, startAgoMs: 100, endAgoMs: 0))
+    XCTAssertEqual(engine.speakers, [
+      .turn(speaker: 2, startAgoMs: 900, endAgoMs: 200), .turn(speaker: 1, startAgoMs: 1_500, endAgoMs: 1_000),
+      .covered(agoMs: 0),
+    ], "turns pass a pause, the last progress comes before the engine stops, and nothing passes a stop")
+    XCTAssertEqual(engine.stops, 1)
+  }
+
+  func testAFailedSpeakerModelIsReportedOnceAndCaptionsContinue() throws {
+    let logs = CaptureLogs(), journal = EventJournal { logs.add($0) }, engine = EngineProbe()
+    let speakers = SpeakerHarness()
+    let delivery = CaptureDelivery(consumer: GeminiConsumer(engine: engine, journal: journal), journal: journal,
+      makeSpeakers: { report, error in speakers.make(report, error) })
+    let input = speakers.inputs[0]
+    try delivery.push([0.1], sampleRate: 16_000)
+    input.error(SpeakerError.audioFormat)
+    input.error(SpeakerError.audioFormat)
+    try delivery.push([0.2], sampleRate: 16_000)
+    XCTAssertEqual(engine.chunks, [[0.1], [0.2]])
+    XCTAssertEqual(input.chunks.count, 1)
+    XCTAssertTrue(input.cancelled)
+    XCTAssertEqual(logs.lines.filter { $0.contains("Speaker colours stopped") }.count, 1)
+    delivery.stop()
+  }
+
+  func testSpeakerTurnsAreTheSpansAboveOneHalfForEachSpeaker() {
+    // Two speakers, four frames: speaker 1 talks in frames 0-1, speaker 2 in frames 1-3.
+    let probabilities: [Float] = [0.9, 0.1, 0.8, 0.7, 0.5, 0.9, 0.2, 0.6]
+    XCTAssertEqual(SpeakerTurn.turns(probabilities: probabilities, speakers: 2, firstFrame: 100), [
+      SpeakerTurn(speaker: 1, startFrame: 100, endFrame: 102),
+      SpeakerTurn(speaker: 2, startFrame: 101, endFrame: 104),
+    ])
+    XCTAssertTrue(SpeakerTurn.turns(probabilities: [0.1, 0.2], speakers: 2, firstFrame: 0).isEmpty)
+  }
+
   func testCueUsesGeminiAddCueAndNoAudioOrLateCuesPassPause() throws {
     let journal = EventJournal { _ in }, engine = EngineProbe(), cues = CueHarness()
     let consumer = GeminiConsumer(engine: engine, journal: journal)
@@ -170,11 +223,16 @@ private final class ConsumerProbe: CaptureConsumer, @unchecked Sendable {
 private final class EngineProbe: EngineProtocol, @unchecked Sendable {
   var chunks: [[Float]] = []
   var cues: [String] = []
+  var speakers: [SpeakerReport] = []
   var stops = 0
   func pushAudio(samples: [Float], sampleRate: UInt32) throws { chunks.append(samples) }
   func setPaused(paused: Bool) {}
   func sentAudioSeconds() -> Double { 0 }
   func addCue(text: String) { cues.append(text) }
+  func addSpeaker(speaker: UInt8, startAgoMs: UInt32, endAgoMs: UInt32) {
+    speakers.append(.turn(speaker: speaker, startAgoMs: startAgoMs, endAgoMs: endAgoMs))
+  }
+  func speakersCovered(coveredAgoMs: UInt32) { speakers.append(.covered(agoMs: coveredAgoMs)) }
   func stop() { stops += 1 }
 }
 
@@ -207,6 +265,32 @@ private final class CueProbe: CueInput, @unchecked Sendable {
   func push(_ samples: [Float]) { chunks.append(samples) }
   func cancel() { onCancel(); lock.withLock { didCancel = true } }
   func finish() async { afterFinish(); lock.withLock { didFinish = true } }
+}
+
+private final class SpeakerHarness: @unchecked Sendable {
+  var inputs: [SpeakerProbe] = []
+  func make(_ report: @escaping SpeakerDetector.OnReport, _ error: @escaping @Sendable (any Error) -> Void) -> SpeakerProbe {
+    let input = SpeakerProbe(report, error)
+    inputs.append(input)
+    return input
+  }
+}
+
+private final class SpeakerProbe: SpeakerInput, @unchecked Sendable {
+  let report: SpeakerDetector.OnReport
+  let error: @Sendable (any Error) -> Void
+  private let lock = NSLock()
+  private var didCancel = false
+  var chunks: [([Float], UInt32)] = []
+  var afterFinish: @Sendable () -> Void = {}
+  var afterStop: @Sendable () -> Void = {}
+  var cancelled: Bool { lock.withLock { didCancel } }
+  init(_ report: @escaping SpeakerDetector.OnReport, _ error: @escaping @Sendable (any Error) -> Void) {
+    self.report = report; self.error = error
+  }
+  func push(_ samples: [Float], sampleRate: UInt32) { chunks.append((samples, sampleRate)) }
+  func cancel() { lock.withLock { didCancel = true } }
+  func finish() async { afterFinish(); afterStop() }
 }
 
 private final class CaptureLogs: @unchecked Sendable {

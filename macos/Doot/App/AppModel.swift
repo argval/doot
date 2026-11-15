@@ -56,9 +56,13 @@ final class AppModel: ObservableObject {
   /// Bumped when a History prune finishes, so the History page reloads its list.
   @Published private(set) var historyRevision = 0
   @Published private(set) var historyPruneError: String?
+  /// Only the Settings buttons change it. Capture never downloads the model.
+  @Published private(set) var speakerModel = SpeakerModelState.missing
   @Published var settingsPage = SettingsPage.setup
   /// Folder for saved sessions. Capture writes it and the History page reads it.
   let historyDirectory: URL
+  let speakerModels: SpeakerModelStore
+  private var speakerModelTask: Task<Void, Never>?
   private let preview: Bool
   private var store = CaptionStore()
   private var journal: EventJournal?
@@ -100,7 +104,7 @@ final class AppModel: ObservableObject {
     preview: Bool = false, runner: SessionRunner? = nil, appleRunner: HostedSessionRunner? = nil,
     defaults: UserDefaults = .standard, now: @escaping () -> Date = Date.init,
     importRunner: ImportSessionRunner? = nil, offersImportExport: Bool = true,
-    historyDirectory: URL? = nil, downloader: MediaDownloader? = nil
+    historyDirectory: URL? = nil, downloader: MediaDownloader? = nil, speakerModels: SpeakerModelStore? = nil
   ) {
     self.preview = preview
     self.runner = runner
@@ -110,13 +114,69 @@ final class AppModel: ObservableObject {
     self.offersImportExport = offersImportExport
     self.defaults = defaults
     ledger = UsageLedger(defaults: defaults, now: now)
-    self.historyDirectory = historyDirectory ?? URL.applicationSupportDirectory
+    let appFolder = URL.applicationSupportDirectory
       .appending(path: Bundle.main.bundleIdentifier ?? "dev.doot.phase2", directoryHint: .isDirectory)
-      .appending(path: "History", directoryHint: .isDirectory)
+    self.historyDirectory = historyDirectory ?? appFolder.appending(path: "History", directoryHint: .isDirectory)
+    self.speakerModels = speakerModels
+      ?? .standard(root: appFolder.appending(path: "SpeakerModel", directoryHint: .isDirectory))
     preferences = preview ? CaptionPreferences() : CaptionPreferences.load(from: defaults)
+    speakerModel = self.speakerModels.installed == nil ? .missing : .ready
   }
 
   var languagesLocked: Bool { snapshot.phase.isRunning || quitting }
+
+  /// The model folder for the next session, or nil when speaker colours are off or not downloaded.
+  private var speakerModelForSession: URL? {
+    preferences.speakerColours && speakerModel == .ready ? speakerModels.installed : nil
+  }
+
+  /// missing/failed → downloading → ready/failed; Cancel → missing. Progress hops to the main actor.
+  func downloadSpeakerModel() {
+    switch speakerModel {
+    case .missing, .failed: break
+    case .downloading, .ready: return
+    }
+    let total = speakerModels.totalBytes
+    speakerModel = .downloading(DownloadProgress(name: "speaker model", total: total))
+    let store = speakerModels
+    speakerModelTask = Task { [weak self] in
+      do {
+        try await store.install { progress in
+          Task { @MainActor [weak self] in
+            guard let self, case .downloading = self.speakerModel else { return }
+            self.speakerModel = .downloading(progress)
+          }
+        }
+        guard let folder = store.installed else { throw SpeakerModelError.disk("The model folder is incomplete.") }
+        do { try await store.prepare(folder) } catch {
+          // A model that does not load must not look installed. Try Again downloads it again.
+          do { try store.remove() } catch { NSLog("Doot: could not delete an unusable speaker model. %@", error.localizedDescription) }
+          throw SpeakerModelError.unusable(error.localizedDescription)
+        }
+        self?.speakerModel = .ready
+      } catch is CancellationError {
+        self?.speakerModel = .missing
+      } catch {
+        self?.speakerModel = .failed(error.localizedDescription)
+      }
+      self?.speakerModelTask = nil
+    }
+  }
+
+  func cancelSpeakerModelDownload() {
+    speakerModelTask?.cancel()
+  }
+
+  /// A running session reads the model files, so Remove waits until it ends.
+  func removeSpeakerModel() {
+    guard speakerModel == .ready, !snapshot.phase.isRunning else { return }
+    do {
+      try speakerModels.remove()
+      speakerModel = .missing
+    } catch {
+      message = "Could not remove the speaker model. \(error.localizedDescription)"
+    }
+  }
   /// The route of the running session, or the next one when idle.
   var activeRoute: SpeechRoute { snapshot.phase.isActive ? sessionRoute : preferences.speechRoute }
   var onDevice: Bool { activeRoute == .apple }
@@ -289,6 +349,7 @@ final class AppModel: ObservableObject {
     lastSentSeconds = 0
     limit = SessionLimit()
     let options = preferences
+    let speakerModel = speakerModelForSession
     sessionRoute = options.speechRoute
     limitMinutes = options.speechRoute == .apple ? 0 : options.sessionLimitMinutes
     // The Advanced model names are Gemini models, so Sarvam keeps its default.
@@ -297,7 +358,7 @@ final class AppModel: ObservableObject {
       apiKey: speechKey, service: options.speechRoute == .sarvam ? .sarvam : .gemini,
       historyDir: options.saveHistory && !preview ? historyDirectory.path : nil,
       contextHint: options.contextHint, model: options.speechRoute == .gemini ? options.activeModel : nil,
-      silenceGate: options.silenceGate, contextKey: learningKey(options))
+      silenceGate: options.silenceGate, contextKey: learningKey(options), speakerLabels: speakerModel != nil)
     // A blocked UI drops old display updates instead of queuing work without a bound.
     let events = AsyncStream<DootCore.CaptionEvent>.makeStream(bufferingPolicy: .bufferingNewest(128))
     let logs = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1_000))
@@ -389,7 +450,7 @@ final class AppModel: ObservableObject {
             importResult = try importRunner(importURL, settings, options.speechRoute, listener, onReady, report, finishing)
           } else {
             importResult = try FileImportSession.run(url: importURL, settings: settings, route: options.speechRoute,
-              journal: listener, soundCues: options.soundCues,
+              journal: listener, soundCues: options.soundCues, speakerModel: speakerModel,
               confirm: confirmImport, onReady: onReady, progress: report, finishing: finishing)
           }
         } else if options.speechRoute == .apple {
@@ -399,7 +460,7 @@ final class AppModel: ObservableObject {
             soundCues: options.soundCues, progress: progress) }
         } else if let runner { try runner(settings, listener, onReady, progress) }
         else { try LiveSession.run(settings: settings, journal: listener, onReady: onReady,
-          soundCues: options.soundCues, progress: progress) }
+          soundCues: options.soundCues, speakerModel: speakerModel, progress: progress) }
       } catch SessionError.cancelled {
         // Stop releases capture and the engine on this worker before the UI becomes idle.
       } catch is CancellationError {
@@ -714,7 +775,8 @@ final class AppModel: ObservableObject {
     store = CaptionStore()
     snapshot = SessionSnapshot(phase: .demo)
     if !overlayVisible { toggleOverlay() }
-    let steps = DemoCaptions.script(translating: preferences.translates)
+    let steps = DemoCaptions.script(translating: preferences.translates,
+      speakers: speakerModelForSession != nil)
     demoTask = Task { [weak self, scale = demoTimeScale] in
       for step in steps {
         try? await Task.sleep(for: step.delay * scale)

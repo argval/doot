@@ -24,6 +24,9 @@ pub enum CaptionEvent {
         status: TranslationStatus,
         revision: u32,
     },
+    /// Who spoke a finished segment: 1 is the first voice heard in the session, 2 the next.
+    /// Sent after the segment's final events, and only when the host's speaker model knows.
+    Speaker { segment: u64, speaker: u8 },
     Status { message: String },
     Error { message: String },
 }

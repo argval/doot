@@ -1,17 +1,36 @@
 //! Turns provider events into the UI's caption events: assigns segment IDs and
-//! translation revisions, and saves finished captions to History.
+//! translation revisions, labels finished captions with a speaker, and saves them to History.
 
 use crate::config::EngineConfig;
 use crate::event::{CaptionEvent, TranslationStatus};
 use crate::history::{HistorySegment, HistoryWriter};
 use crate::provider::ProviderEvent;
 use crate::text::normalize;
+use std::collections::VecDeque;
 use tokio::time::Instant;
 
 /// Status for a line that ended with source text only. The app clears it at the next translated line.
 pub const UNTRANSLATED: &str = "The last line was not translated. It shows the original speech.";
 /// Longest sound cue kept. Cues are short labels such as "[applause]".
 pub const CUE_MAX_CHARS: usize = 40;
+/// Speaker turns this far behind the newest one are forgotten. A line is finished long before.
+const SPEAKER_MEMORY_MS: u64 = 60_000;
+/// How long after its audio ends a finished line waits for its speaker. The speaker model's
+/// labels come up to about 3 s after the audio.
+pub const SPEAKER_WAIT_MS: u64 = 4_000;
+
+/// A span of audio where one speaker talked.
+struct Turn {
+    speaker: u8,
+    start_ms: u64,
+    end_ms: u64,
+}
+
+/// A finished line whose speaker is not decided yet. It is saved to History when it is.
+struct Waiting {
+    segment: u64,
+    saved: HistorySegment,
+}
 
 struct Open {
     id: u64,
@@ -27,12 +46,30 @@ pub struct Captions {
     last_id: u64,
     open: Option<Open>,
     history: Option<HistoryWriter>,
+    /// Recent speaker turns from the host, oldest first.
+    turns: VecDeque<Turn>,
+    /// The host's speaker model labels lines, so finished lines wait for their speaker.
+    speakers: bool,
+    /// Audio time up to which the speaker model has reported every turn.
+    covered_ms: u64,
+    /// Finished lines that wait for their speaker, oldest first.
+    waiting: VecDeque<Waiting>,
 }
 
 impl Captions {
     pub fn new(config: &EngineConfig) -> Self {
         let history = config.history_dir.clone().map(|dir| HistoryWriter::new(dir, &config.src_lang, config.dst_lang.as_deref()));
-        Self { translating: config.dst_lang.is_some(), started: Instant::now(), last_id: 0, open: None, history }
+        Self {
+            translating: config.dst_lang.is_some(),
+            started: Instant::now(),
+            last_id: 0,
+            open: None,
+            history,
+            turns: VecDeque::new(),
+            speakers: config.speaker_labels,
+            covered_ms: 0,
+            waiting: VecDeque::new(),
+        }
     }
 
     /// The open segment. The first text of an utterance opens a new one.
@@ -115,11 +152,81 @@ impl Captions {
         self.close(self.last_id, 1, source, translation, at_ms, at_ms)
     }
 
-    /// Sends the final events of a segment and appends it to History.
+    /// A span where one speaker talked, from the host's speaker model. Times are audio
+    /// positions in ms from the session start, as for captions.
+    pub fn add_speaker(&mut self, speaker: u8, start_ms: u64, end_ms: u64) {
+        if end_ms <= start_ms {
+            return;
+        }
+        self.turns.push_back(Turn { speaker, start_ms, end_ms });
+        while self.turns.front().is_some_and(|t| t.end_ms + SPEAKER_MEMORY_MS < end_ms) {
+            self.turns.pop_front();
+        }
+    }
+
+    /// The speaker model has reported every turn up to `covered_ms`. Decides the waiting lines
+    /// that end before it.
+    pub fn speakers_covered(&mut self, covered_ms: u64, now_ms: u64) -> Vec<CaptionEvent> {
+        self.covered_ms = self.covered_ms.max(covered_ms);
+        self.settle(now_ms)
+    }
+
+    /// Decides each waiting line that the speaker model has covered, or that waited
+    /// `SPEAKER_WAIT_MS` after its audio ended.
+    pub fn settle(&mut self, now_ms: u64) -> Vec<CaptionEvent> {
+        let (covered, mut out) = (self.covered_ms, Vec::new());
+        let (due, wait): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut self.waiting)
+            .into_iter()
+            .partition(|w| covered >= w.saved.end_ms || now_ms >= w.saved.end_ms + SPEAKER_WAIT_MS);
+        self.waiting = wait;
+        for line in due {
+            out.extend(self.decide(line));
+        }
+        out
+    }
+
+    /// Decides every waiting line with the turns known now. For the end of a session.
+    pub fn settle_all(&mut self) -> Vec<CaptionEvent> {
+        std::mem::take(&mut self.waiting).into_iter().flat_map(|line| self.decide(line)).collect()
+    }
+
+    /// When the oldest waiting line stops waiting for the speaker model.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let end_ms = self.waiting.iter().map(|w| w.saved.end_ms).min()?;
+        Some(self.started + std::time::Duration::from_millis(end_ms + SPEAKER_WAIT_MS))
+    }
+
+    /// Gives a line its speaker, sends it to the app, and saves the line to History.
+    fn decide(&mut self, mut line: Waiting) -> Vec<CaptionEvent> {
+        line.saved.speaker = self.speaker(line.saved.start_ms, line.saved.end_ms);
+        let mut out: Vec<_> = line.saved.speaker.map(|speaker| CaptionEvent::Speaker { segment: line.segment, speaker }).into_iter().collect();
+        if let Some(writer) = self.history.as_mut().filter(|_| !line.saved.text.is_empty() || !line.saved.source.is_empty())
+            && let Err(e) = writer.append(&line.saved)
+        {
+            // Report once and stop: a full disk would fail on every caption.
+            self.history = None;
+            out.push(CaptionEvent::Error { message: format!("Could not save this session to History: {e}") });
+        }
+        out
+    }
+
+    /// The speaker who talked longest inside the span. `None` when no known turn overlaps it.
+    fn speaker(&self, start_ms: u64, end_ms: u64) -> Option<u8> {
+        let mut talked = [0u64; 256];
+        for turn in &self.turns {
+            talked[usize::from(turn.speaker)] += turn.end_ms.min(end_ms).saturating_sub(turn.start_ms.max(start_ms));
+        }
+        // The lowest number wins a tie: `max_by_key` alone would keep the last one.
+        let (speaker, longest) = talked.iter().enumerate().rev().max_by_key(|(_, ms)| **ms)?;
+        (*longest > 0).then_some(speaker as u8)
+    }
+
+    /// Sends the final text events of a segment. With speaker labels on, the segment then
+    /// waits for its speaker (see `settle`); without them, it is saved at once.
     fn close(&mut self, segment: u64, revision: u32, source: String, translation: String, start_ms: u64, end_ms: u64) -> Vec<CaptionEvent> {
         let mut out = vec![CaptionEvent::SourceFinal { segment, text: source.clone() }];
         let saved = if !self.translating {
-            HistorySegment { source: String::new(), text: source, start_ms, end_ms }
+            HistorySegment { source: String::new(), text: source, start_ms, end_ms, speaker: None }
         } else {
             if translation.is_empty() {
                 tracing::warn!(segment, "a line finished without a translation");
@@ -128,14 +235,16 @@ impl Captions {
                 let committed = translation.clone();
                 out.push(CaptionEvent::Translation { segment, committed, tentative: String::new(), status: TranslationStatus::Final, revision });
             }
-            HistorySegment { source, text: translation, start_ms, end_ms }
+            HistorySegment { source, text: translation, start_ms, end_ms, speaker: None }
         };
-        if let Some(writer) = self.history.as_mut().filter(|_| !saved.text.is_empty() || !saved.source.is_empty())
-            && let Err(e) = writer.append(&saved)
-        {
-            // Report once and stop: a full disk would fail on every caption.
-            self.history = None;
-            out.push(CaptionEvent::Error { message: format!("Could not save this session to History: {e}") });
+        // The speaker event follows the text events: the app labels only a line it shows.
+        let line = Waiting { segment, saved };
+        if self.speakers {
+            self.waiting.push_back(line);
+            let now_ms = self.ms(Instant::now());
+            out.extend(self.settle(now_ms));
+        } else {
+            out.extend(self.decide(line));
         }
         out
     }
@@ -219,5 +328,66 @@ mod tests {
         assert_eq!(plain.apply(partial("Hi", "")), vec![CaptionEvent::SourcePartial { segment: 3, text: "Hi".into() }], "a caption that showed nothing gets an ID above the cue");
         let long = plain.cue(&format!("{} y", "x".repeat(CUE_MAX_CHARS - 1)), 0);
         assert_eq!(long, vec![CaptionEvent::SourceFinal { segment: 4, text: "x".repeat(CUE_MAX_CHARS - 1) }], "cut to the limit without a trailing space");
+    }
+
+    #[test]
+    fn a_finished_line_waits_for_its_speaker_then_is_saved_with_it() {
+        let dir = std::env::temp_dir().join(format!("doot-captions-speaker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut config = EngineConfig::new("es", Some("en".into()), Secret::new("k"));
+        config.history_dir = Some(dir.clone());
+        config.speaker_labels = true;
+        let mut captions = Captions::new(&config);
+        let speakers = |events: &[CaptionEvent]| -> Vec<(u64, u8)> {
+            events.iter().filter_map(|e| if let CaptionEvent::Speaker { segment, speaker } = e { Some((*segment, *speaker)) } else { None }).collect()
+        };
+        let saved = |dir: &std::path::Path| -> Vec<Option<u8>> {
+            let Some(id) = crate::history::list(dir, "").unwrap().first().map(|s| s.id.clone()) else { return Vec::new() };
+            crate::history::load(dir, &id).unwrap().segments.iter().map(|s| s.speaker).collect()
+        };
+
+        // The model has covered only part of the line: the text shows, the speaker waits.
+        captions.add_speaker(1, 0, 400);
+        captions.speakers_covered(400, 0);
+        assert_eq!(
+            captions.finish("Hola.".into(), "Hello.".into(), 0, 1_000),
+            vec![CaptionEvent::SourceFinal { segment: 1, text: "Hola.".into() }, translation(1, "Hello.", TranslationStatus::Final, 1)],
+            "the text events do not wait"
+        );
+        assert!(saved(&dir).is_empty(), "History waits for the speaker too");
+        captions.add_speaker(2, 400, 1_000);
+        captions.add_speaker(1, 5_000, 6_000); // after the line: does not count
+        assert_eq!(speakers(&captions.speakers_covered(1_000, 0)), vec![(1, 2)], "covered: the speaker who talked longest");
+        assert_eq!(saved(&dir), vec![Some(2)]);
+
+        // Equal time goes to the lower number. A line with no turn in it gets no speaker event.
+        captions.add_speaker(3, 2_000, 2_500);
+        captions.add_speaker(2, 2_500, 3_000);
+        captions.speakers_covered(4_000, 0);
+        assert_eq!(speakers(&captions.finish("a".into(), "b".into(), 2_000, 3_000)), vec![(2, 2)], "already covered: decided at once");
+        assert!(speakers(&captions.finish("c".into(), "d".into(), 3_000, 4_000)).is_empty());
+        assert!(speakers(&captions.cue("[music]", 3_500)).is_empty(), "a sound cue has no speaker");
+
+        // A model that falls behind: the line is decided `SPEAKER_WAIT_MS` after its audio ends.
+        captions.add_speaker(1, 10_000, 12_000);
+        captions.finish("e".into(), "f".into(), 10_000, 12_000);
+        assert_eq!(captions.next_deadline(), Some(captions.started + std::time::Duration::from_millis(12_000 + SPEAKER_WAIT_MS)));
+        assert!(captions.settle(12_000 + SPEAKER_WAIT_MS - 1).is_empty());
+        assert_eq!(speakers(&captions.settle(12_000 + SPEAKER_WAIT_MS)), vec![(5, 1)]);
+        assert_eq!(captions.next_deadline(), None);
+
+        // At the end of a session every waiting line is decided and saved.
+        captions.finish("g".into(), "h".into(), 20_000, 21_000);
+        assert!(captions.settle_all().is_empty(), "no turn in the line: saved without a speaker");
+        drop(captions);
+        assert_eq!(saved(&dir), vec![Some(2), Some(2), None, None, Some(1), None], "History keeps the speaker of each line");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn without_speaker_labels_a_line_is_saved_at_once() {
+        let mut captions = Captions::new(&EngineConfig::new("en", None, Secret::new("k")));
+        captions.finish("Hi.".into(), String::new(), 0, 1_000);
+        assert_eq!(captions.next_deadline(), None);
     }
 }

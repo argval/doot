@@ -39,7 +39,16 @@ final class CaptionPreferencesTests: XCTestCase {
     XCTAssertEqual(value.historyRetention, .forever)
     XCTAssertEqual(value.speechRoute, .gemini)
     XCTAssertFalse(value.soundCues)
+    XCTAssertTrue(value.speakerColours, "Speaker colours are on for preferences saved before they existed.")
     XCTAssertTrue(value.learnNames, "Name learning is on for preferences saved before it existed.")
+  }
+
+  func testSpeakerColoursAreOnByDefaultAndRoundTripWhenOff() throws {
+    var preferences = CaptionPreferences()
+    XCTAssertTrue(preferences.speakerColours)
+    preferences.speakerColours = false
+    let back = try JSONDecoder().decode(CaptionPreferences.self, from: try JSONEncoder().encode(preferences))
+    XCTAssertFalse(back.speakerColours)
   }
 
   func testSarvamRouteKeepsIndianLanguagesAndRepairsOthers() throws {

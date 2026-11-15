@@ -2,7 +2,8 @@
 // one RTTM per clip. It also records, per output frame, how much audio had been fed when the frame
 // was emitted, so the real label delay can be measured.
 //
-//   runner nemotron3 <modelsDir> <outDir> <clip.wav>...   (Nemotron3Config.low)
+//   runner nemotron3[:<preset>] <modelsDir> <outDir> <clip.wav>...  (Nemotron3Config.low, or .preset(named:))
+//   runner pyannote:<window>,<step> <modelsDir> <outDir> <clip.wav>...  (DiarizerManager + AudioStream, seconds)
 //   runner sortformer <modelsDir> <outDir> <clip.wav>...  (SortformerConfig.balancedV2_1)
 //   runner plan <model.mlmodelc>                          (CoreML compute-device plan per op)
 import CoreML
@@ -80,6 +81,51 @@ func runSortformer(_ models: SortformerModels, _ config: SortformerConfig, _ aud
     return Run(frameSeconds: Double(config.frameDurationSeconds), emitAt: emitAt, segments: segments, revisedFrames: revised)
 }
 
+/// pyannote + WeSpeaker: AudioStream cuts `window`-second chunks every `step` seconds; each goes through
+/// performCompleteDiarization (one DiarizerManager, so its SpeakerManager database persists). Causal rule: from each
+/// chunk only the time after everything already written is kept, so a label is never changed after it is written.
+/// DiarizerConfig keeps its defaults except chunkDuration = window (whole seconds; otherwise a short chunk is
+/// zero-padded to 10 s before WeSpeaker instead of loop-padded). chunkOverlap stays 0: overlap comes from AudioStream.
+func runPyannote(_ models: DiarizerModels, window: Double, step: Double, _ audio: [Float]) throws -> Run {
+    let diarizer = DiarizerManager(config: DiarizerConfig(chunkDuration: Float(window)))
+    diarizer.initialize(models: models)
+    let stream = try AudioStream(chunkDuration: window, chunkSkip: step, chunkingStrategy: .useMostRecent)
+    var segments: [(start: Double, end: Double, speaker: Int)] = []
+    var emitAt: [Double] = []
+    var written = 0.0  // labels up to here are final
+    func diarize<C: RandomAccessCollection>(_ chunk: C, at start: Double, until end: Double, emitTime: Double) throws
+    where C.Element == Float, C.Index == Int {
+        // The app must drain per chunk too: without this pool the CoreML outputs pile up (about 2.6 MB per chunk).
+        let found = try autoreleasepool { try diarizer.performCompleteDiarization(chunk, atTime: start).segments }
+        for s in found {
+            let a = max(Double(s.startTimeSeconds), written)
+            let b = min(Double(s.endTimeSeconds), end)
+            if b > a { segments.append((a, b, Int(s.speakerId) ?? -1)) }
+        }
+        let frames = Int((end * 100).rounded()) - emitAt.count
+        emitAt += repeatElement(emitTime, count: max(frames, 0))
+        written = end
+    }
+    var offset = 0
+    while offset < audio.count {
+        let end = min(offset + pieceSamples, audio.count)
+        try stream.write(from: audio[offset..<end])
+        offset = end
+        let fed = Double(offset) / sampleRate
+        while let (chunk, start) = stream.readChunkIfAvailable() {
+            precondition(abs(start + window - fed) < 1e-6, "chunk end \(start + window) != fed \(fed)")
+            try diarize(chunk, at: start, until: fed, emitTime: fed)
+        }
+    }
+    // End of stream: the last partial step, from the last `window` seconds of audio.
+    let duration = Double(audio.count) / sampleRate
+    if duration > written {
+        let first = max(0, audio.count - Int(window * sampleRate))
+        try diarize(audio[first...], at: Double(first) / sampleRate, until: duration, emitTime: -1)
+    }
+    return Run(frameSeconds: 0.01, emitAt: emitAt, segments: segments)
+}
+
 func writeRTTM(_ run: Run, clip: String, to url: URL) throws {
     let lines = run.segments.sorted { $0.start < $1.start }.map {
         String(format: "SPEAKER %@ 1 %.3f %.3f <NA> <NA> speaker_%d <NA> <NA>", clip, $0.start, $0.end - $0.start, $0.speaker)
@@ -124,7 +170,7 @@ func printPlan(_ path: String) async throws {
 
 let args = CommandLine.arguments
 guard args.count >= 3 else {
-    fputs("usage: runner nemotron3|sortformer <modelsDir> <outDir> <wav>... | runner plan <mlmodelc>\n", stderr)
+    fputs("usage: runner nemotron3[:preset]|sortformer|pyannote:<window>,<step> <modelsDir> <outDir> <wav>... | runner plan <mlmodelc>\n", stderr)
     exit(2)
 }
 if args[1] == "plan" {
@@ -138,9 +184,15 @@ try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories:
 let loadStart = Date()
 var nemotron: Nemotron3Diarizer?
 var sortformer: (SortformerModels, SortformerConfig)?
-switch args[1] {
+var pyannote: (models: DiarizerModels, window: Double, step: Double)?
+let (system, option) = { (p: [Substring]) in (String(p[0]), p.count > 1 ? String(p[1]) : nil) }(args[1].split(separator: ":", maxSplits: 1))
+switch system {
 case "nemotron3":
-    let config = Nemotron3Config.low
+    guard let config = option.map({ Nemotron3Config.preset(named: $0) }) ?? .low else {
+        fputs("unknown Nemotron3 preset \(option!)\n", stderr)
+        exit(2)
+    }
+    print("# preset \(option ?? "low"): \(config.modelFileName) splitGraph=\(config.splitGraph) latency \(config.latencySeconds) s")
     let models = try await Nemotron3Models.load(config: config, directory: modelsDir, computeUnits: computeUnits)
     nemotron = Nemotron3Diarizer(config: config, models: models)
 case "sortformer":
@@ -149,6 +201,19 @@ case "sortformer":
     mlConfig.computeUnits = ProcessInfo.processInfo.environment["FA_COMPUTE"] == nil ? SortformerModels.recommendedComputeUnits(for: config) : computeUnits
     let url = modelsDir.appendingPathComponent((ModelNames.Sortformer.bundle(for: config)! as NSString).lastPathComponent)
     sortformer = (try SortformerModels(config: config, main: MLModel(contentsOf: url, configuration: mlConfig)), config)
+case "pyannote":
+    let ws = (option ?? "10,10").split(separator: ",").compactMap { Double($0) }
+    guard ws.count == 2 else {
+        fputs("pyannote needs :<window>,<step> in seconds\n", stderr)
+        exit(2)
+    }
+    let mlConfig = MLModelConfiguration()
+    mlConfig.computeUnits = computeUnits  // package default is .all outside CI
+    let models = try DiarizerModels.load(
+        localSegmentationModel: modelsDir.appendingPathComponent(ModelNames.Diarizer.segmentationFile),
+        localEmbeddingModel: modelsDir.appendingPathComponent(ModelNames.Diarizer.embeddingFile),
+        configuration: mlConfig)
+    pyannote = (models, ws[0], ws[1])
 default:
     fputs("unknown system \(args[1])\n", stderr)
     exit(2)
@@ -161,7 +226,10 @@ for path in args.dropFirst(4) {
     let audio = try AudioConverter().resampleAudioFile(path: path)
     let duration = Double(audio.count) / sampleRate
     let start = Date()
-    let run = try nemotron.map { try runNemotron($0, audio) } ?? runSortformer(sortformer!.0, sortformer!.1, audio)
+    let run =
+        try nemotron.map { try runNemotron($0, audio) }
+        ?? pyannote.map { try runPyannote($0.models, window: $0.window, step: $0.step, audio) }
+        ?? runSortformer(sortformer!.0, sortformer!.1, audio)
     let wall = Date().timeIntervalSince(start)
     try writeRTTM(run, clip: clip, to: outDir.appendingPathComponent(clip + ".rttm"))
     // Delay of a frame = audio fed when it was emitted - end time of the frame.

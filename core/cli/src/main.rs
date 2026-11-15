@@ -133,6 +133,7 @@ impl CaptionListener for Printer {
                 s.show(*segment, &format!("{committed}{tentative}"), *status == TranslationStatus::Final);
                 println!("[{t:7.3}s] Translation   #{segment} r{revision} {status:?}  {committed}{tentative}");
             }
+            CaptionEvent::Speaker { segment, speaker } => println!("[{t:7.3}s] Speaker       #{segment}  {speaker}"),
             CaptionEvent::Status { message } => {
                 s.connected |= message == CONNECTED;
                 println!("[{t:7.3}s] Status        {message}");

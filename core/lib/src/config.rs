@@ -50,6 +50,8 @@ pub struct EngineConfig {
     pub silence_gate: bool,
     /// Gemini key for context learning (see `context`). `None` = no learning.
     pub context_key: Option<Secret>,
+    /// The host runs a speaker model, so finished captions wait up to `SPEAKER_WAIT_MS` for a speaker.
+    pub speaker_labels: bool,
 }
 
 impl EngineConfig {
@@ -68,6 +70,7 @@ impl EngineConfig {
             context_hint: String::new(),
             silence_gate: false,
             context_key: None,
+            speaker_labels: false,
         }
     }
 }

@@ -30,4 +30,12 @@ final class OverlayCaptionLayoutTests: XCTestCase {
       maxHeight: 100, lineHeight: 30, sourceHeight: 0, sourceLineHeight: 20, gap: 2)
     XCTAssertEqual(tail, OverlayCaptionTail(translation: 90, source: 0))
   }
+
+  func testFinishedBarColourFollowsTheSpeaker() {
+    let bar = CaptionOverlayView.finishedBarColor
+    XCTAssertEqual(bar(1), DootStyle.accent)
+    XCTAssertEqual(bar(2), DootStyle.ink)
+    XCTAssertEqual(bar(3), DootStyle.olive)
+    for other in [nil, 4, 8] as [UInt8?] { XCTAssertEqual(bar(other), DootStyle.ink.opacity(0.3)) }
+  }
 }

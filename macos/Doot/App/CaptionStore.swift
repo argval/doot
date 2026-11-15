@@ -42,6 +42,8 @@ struct CaptionLine: Identifiable, Equatable {
   var revision: UInt32?
   var updatedAt = Date()
   var faded = false
+  /// Who spoke a finished line, counted from 1. `nil` until the core labels it.
+  var speaker: UInt8?
   var hasTranslation: Bool { !committed.isEmpty || !tentative.isEmpty }
   var text: String { hasTranslation ? committed + tentative : sourceText }
   var isLive: Bool { !(translationFinal || (sourceFinal && !hasTranslation)) }
@@ -75,6 +77,11 @@ struct CaptionStore {
     switch event {
     case .sourcePartial(let id, _), .sourceFinal(let id, _), .translation(let id, _, _, _, _):
       segment = id
+    case .speaker(let id, let speaker):
+      // A label only marks a shown line. It never makes a line, and it does not keep it alive.
+      guard let index = lines.firstIndex(where: { $0.id == id }), lines[index].speaker != speaker else { return false }
+      lines[index].speaker = speaker
+      return true
     default: return false
     }
     var index = lines.firstIndex { $0.id == segment }

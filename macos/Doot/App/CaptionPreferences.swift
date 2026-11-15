@@ -26,6 +26,8 @@ struct CaptionPreferences: Codable, Equatable {
   var speechRoute = SpeechRoute.gemini
   /// Caption applause, laughter, and music. Experimental, so off by default.
   var soundCues = false
+  /// Colour finished captions by speaker. It works once the speaker model is downloaded in Settings.
+  var speakerColours = true
   /// Let Gemini read recent captions to learn the show and fix name spellings. Needs a Gemini key.
   var learnNames = true
 
@@ -58,6 +60,7 @@ struct CaptionPreferences: Codable, Equatable {
     speechRoute = (try? values.decodeIfPresent(SpeechRoute.self, forKey: .speechRoute)) ?? speechRoute
     soundCues = try values.decodeIfPresent(Bool.self, forKey: .soundCues) ?? soundCues
     learnNames = try values.decodeIfPresent(Bool.self, forKey: .learnNames) ?? learnNames
+    speakerColours = try values.decodeIfPresent(Bool.self, forKey: .speakerColours) ?? speakerColours
   }
 
   /// Clamps numbers and replaces a language that the cloud route does not offer with a default.

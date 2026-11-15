@@ -43,4 +43,39 @@ final class CaptionStoreTests: XCTestCase {
     store.accept(.translation(segment: 1, committed: "Hallo", tentative: "", status: .final, revision: 3))
     XCTAssertEqual(store.lines.first?.isLive, false)
   }
+
+  func testSpeakerIsSetOnAShownLine() {
+    var store = CaptionStore()
+    store.accept(.sourceFinal(segment: 1, text: "hello"))
+    XCTAssertTrue(store.accept(.speaker(segment: 1, speaker: 2)))
+    XCTAssertEqual(store.lines.first?.speaker, 2)
+    XCTAssertFalse(store.accept(.speaker(segment: 1, speaker: 2)), "The same label changes nothing.")
+  }
+
+  func testSpeakerForAnUnknownOrEvictedSegmentIsIgnored() {
+    var store = CaptionStore()
+    XCTAssertFalse(store.accept(.speaker(segment: 5, speaker: 1)))
+    XCTAssertTrue(store.lines.isEmpty)
+    store.accept(.sourceFinal(segment: 6, text: "six"))
+    XCTAssertFalse(store.accept(.speaker(segment: 5, speaker: 1)))
+    XCTAssertEqual(store.lines.map(\.id), [6])
+    for id in UInt64(7)...9 { store.accept(.sourceFinal(segment: id, text: "line")) }
+    XCTAssertEqual(store.lines.map(\.id), [7, 8, 9], "Segment 6 is evicted.")
+    XCTAssertFalse(store.accept(.speaker(segment: 6, speaker: 1)))
+    XCTAssertEqual(store.lines.map(\.id), [7, 8, 9])
+    store.accept(.sourceFinal(segment: 10, text: "ten"))
+    XCTAssertEqual(store.lines.map(\.id), [8, 9, 10], "A speaker event for an old segment did not move the newest one.")
+  }
+
+  func testSpeakerDoesNotRefreshTheLine() {
+    var store = CaptionStore()
+    store.accept(.sourceFinal(segment: 1, text: "hello"))
+    let shown = store.lines[0].updatedAt
+    store.expire(now: shown.addingTimeInterval(10), translating: false, running: true)
+    XCTAssertTrue(store.lines[0].faded)
+    Thread.sleep(forTimeInterval: 0.01)
+    store.accept(.speaker(segment: 1, speaker: 1))
+    XCTAssertEqual(store.lines[0].updatedAt, shown, "A label must not make a line live longer.")
+    XCTAssertTrue(store.lines[0].faded)
+  }
 }
