@@ -214,11 +214,11 @@ enum LiveSession {
   static func run(
     settings: EngineSettings, journal: EventJournal,
     onReady: @Sendable () throws -> Void = {},
-    soundCues: Bool = false,
+    soundCues: Bool = false, speakerModel: URL? = nil,
     progress: @escaping @Sendable (String) -> Void
   ) throws {
     try run(journal: journal, onReady: onReady, makeCue: soundCues ? CaptureDelivery.soundDetector : nil,
-      progress: progress) { _ in
+      makeSpeakers: CaptureDelivery.speakerDetector(model: speakerModel), progress: progress) { _ in
       progress("Connecting to \(settings.serviceName)…")
       return try GeminiConsumer(settings: settings, journal: journal)
     }
@@ -239,6 +239,7 @@ enum LiveSession {
   static func run(
     journal: EventJournal, capture: any CaptureSource = SystemAudioCapture(),
     onReady: @Sendable () throws -> Void = {}, makeCue: CaptureDelivery.CueFactory? = nil,
+    makeSpeakers: CaptureDelivery.SpeakerFactory? = nil,
     progress: @escaping @Sendable (String) -> Void,
     makeConsumer: (UInt32) throws -> any CaptureConsumer
   ) throws {
@@ -256,7 +257,8 @@ enum LiveSession {
     }
     try capture.start()
     try journal.checkCancellation()
-    let consumer = CaptureDelivery(consumer: try makeConsumer(capture.sampleRate), journal: journal, makeCue: makeCue)
+    let consumer = CaptureDelivery(consumer: try makeConsumer(capture.sampleRate), journal: journal, makeCue: makeCue,
+      makeSpeakers: makeSpeakers)
     activeConsumer = consumer
     journal.attach(EngineControl(
       setPaused: { consumer.setPaused($0) }, sentSeconds: { consumer.sentSeconds() }))

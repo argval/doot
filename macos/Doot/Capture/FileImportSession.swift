@@ -45,6 +45,7 @@ enum FileImportSession {
   /// Captures the directory before the engine exists and resolves the finished session after stop.
   static func run(
     url: URL, settings: EngineSettings, route: SpeechRoute, journal: EventJournal, soundCues: Bool,
+    speakerModel: URL? = nil,
     confirm: @escaping @Sendable (Double) async -> Bool,
     onReady: @Sendable () throws -> Void,
     progress: @escaping @Sendable (ImportProgress) -> Void,
@@ -73,7 +74,8 @@ enum FileImportSession {
         progress: { journal.captureStatus($0) })(16_000)
     } else {
       consumer = CaptureDelivery(consumer: try GeminiConsumer(settings: settings, journal: journal),
-        journal: journal, makeCue: soundCues ? CaptureDelivery.soundDetector : nil)
+        journal: journal, makeCue: soundCues ? CaptureDelivery.soundDetector : nil,
+        makeSpeakers: CaptureDelivery.speakerDetector(model: speakerModel))
     }
     var cues: SoundCueDetector?
     if soundCues, let apple = consumer as? AppleRouteConsumer {

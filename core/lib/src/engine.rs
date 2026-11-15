@@ -1,7 +1,7 @@
 //! Engine: owns the tokio runtime and wires the pipeline.
 //!
 //! push_audio -> [audio: resample, gate] -> [provider: voice model, reconnect]
-//!            -> [dispatcher: captions (segment IDs, History), sound cues, learned names] -> listener
+//!            -> [dispatcher: captions (segment IDs, History), sound cues, speakers, learned names] -> listener
 //!
 //! Every hop is bounded. The two audio hops use `DropOldest`, so a slow
 //! provider costs old audio, never memory and never delay on the audio-in path.
@@ -21,7 +21,7 @@ use std::time::Duration;
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
@@ -34,8 +34,8 @@ pub struct Engine {
     paused: Arc<AtomicBool>,
     /// The provider's count of 16 kHz samples sent.
     sent: Arc<AtomicU64>,
-    /// Sound cues with the time `add_cue` was called.
-    cues: mpsc::Sender<(String, Instant)>,
+    /// Sound cues and speaker turns from the host, with their times.
+    notes: mpsc::Sender<HostNote>,
     /// The runtime and the dispatcher task, which ends after the last event.
     runtime: Mutex<Option<(Runtime, JoinHandle<()>)>>,
 }
@@ -67,7 +67,7 @@ impl Engine {
         let ingest = Arc::new(DropOldest::new(256)); // raw push_audio chunks
         let audio = Arc::new(DropOldest::new(256)); // 16 kHz chunks
         let (out_tx, out_rx) = mpsc::channel(256);
-        let (cues, cue_rx) = mpsc::channel(64);
+        let (notes, note_rx) = mpsc::channel(256);
         let paused = Arc::new(AtomicBool::new(false));
         let (closed_tx, closed_rx) = watch::channel(false);
         let sent = provider.sent_samples();
@@ -81,9 +81,9 @@ impl Engine {
 
         runtime.spawn(run_audio(ingest.clone(), audio.clone(), config.silence_gate, paused.clone(), closed_tx));
         runtime.spawn(run_provider(provider.clone(), audio, closed_rx, out_tx));
-        let dispatcher = runtime.spawn(run_dispatcher(out_rx, cue_rx, Captions::new(&config), listener, learner, provider));
+        let dispatcher = runtime.spawn(run_dispatcher(out_rx, note_rx, Captions::new(&config), listener, learner, provider));
 
-        Ok(Self { ingest, paused, sent, cues, runtime: Mutex::new(Some((runtime, dispatcher))) })
+        Ok(Self { ingest, paused, sent, notes, runtime: Mutex::new(Some((runtime, dispatcher))) })
     }
 
     /// Mono f32 samples at the real device rate. Never blocks, safe from any thread.
@@ -109,8 +109,31 @@ impl Engine {
     /// the open caption. Never blocks, safe from any thread; works while paused, gated,
     /// or reconnecting. Ignored after `stop`.
     pub fn add_cue(&self, text: String) {
-        if let Err(mpsc::error::TrySendError::Full(_)) = self.cues.try_send((text, Instant::now())) {
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.notes.try_send(HostNote::Cue(text, Instant::now())) {
             tracing::warn!("dropped a sound cue: the listener is behind");
+        }
+    }
+
+    /// A span where one speaker talked, from the host's speaker model. `speaker` counts
+    /// from 1. The span is given as how long ago it started and ended, because the host
+    /// knows it only after the audio. A caption that finishes later takes the speaker who
+    /// talked longest in its span. Never blocks, safe from any thread. Ignored after `stop`.
+    pub fn add_speaker(&self, speaker: u8, start_ago_ms: u32, end_ago_ms: u32) {
+        let now = Instant::now();
+        let at = |ago_ms: u32| now.checked_sub(Duration::from_millis(ago_ms.into())).unwrap_or(now);
+        let note = HostNote::Speaker { speaker, start: at(start_ago_ms), end: at(end_ago_ms) };
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.notes.try_send(note) {
+            tracing::warn!("dropped a speaker turn: the listener is behind");
+        }
+    }
+
+    /// The host's speaker model has reported every turn up to `covered_ago_ms` ago. Finished
+    /// captions that end before that time get their speaker now. Never blocks. Ignored after `stop`.
+    pub fn speakers_covered(&self, covered_ago_ms: u32) {
+        let now = Instant::now();
+        let covered = now.checked_sub(Duration::from_millis(covered_ago_ms.into())).unwrap_or(now);
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.notes.try_send(HostNote::Covered(covered)) {
+            tracing::warn!("dropped a speaker progress note: the listener is behind");
         }
     }
 
@@ -184,21 +207,41 @@ async fn learned_changed(learner: &mut Option<Learner>) -> Result<(), watch::err
 /// segment IDs reach the listener in order. Ends after the provider task ends.
 async fn run_dispatcher<P: SpeechProvider>(
     mut rx: mpsc::Receiver<Out>,
-    mut cues: mpsc::Receiver<(String, Instant)>,
+    mut notes: mpsc::Receiver<HostNote>,
     mut captions: Captions,
     listener: Arc<dyn CaptionListener>,
     mut learner: Option<Learner>,
     provider: Arc<P>,
 ) {
-    let cue = |captions: &mut Captions, (text, at): (String, Instant)| captions.cue(&text, captions.ms(at));
+    let note = |captions: &mut Captions, note: HostNote| match note {
+        HostNote::Cue(text, at) => captions.cue(&text, captions.ms(at)),
+        HostNote::Speaker { speaker, start, end } => {
+            captions.add_speaker(speaker, captions.ms(start), captions.ms(end));
+            Vec::new()
+        }
+        HostNote::Covered(at) => captions.speakers_covered(captions.ms(at), captions.ms(Instant::now())),
+    };
     loop {
+        // A finished caption that waits for its speaker is decided by this time at the latest.
+        let deadline = captions.next_deadline();
         let shown = tokio::select! {
             out = rx.recv() => match out {
                 Some(Out::Shown(event)) => vec![event],
-                Some(Out::Provider(event)) => captions.apply(match &learner { Some(learner) => learner.fix(event), None => event }),
+                Some(Out::Provider(event)) => {
+                    // The speaker turns that are already here count for a line this event finishes.
+                    let mut shown = Vec::new();
+                    while let Ok(item) = notes.try_recv() {
+                        shown.extend(note(&mut captions, item));
+                    }
+                    shown.extend(captions.apply(match &learner { Some(learner) => learner.fix(event), None => event }));
+                    shown
+                }
                 None => break,
             },
-            Some(item) = cues.recv() => cue(&mut captions, item),
+            Some(item) = notes.recv() => note(&mut captions, item),
+            () = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
+                captions.settle(captions.ms(Instant::now()))
+            }
             Ok(()) = learned_changed(&mut learner) => {
                 if let Some(learner) = &mut learner {
                     let prompt = learner.learned.borrow_and_update().speech_bias(&learner.hint);
@@ -209,10 +252,23 @@ async fn run_dispatcher<P: SpeechProvider>(
         };
         shown.into_iter().for_each(|event| listener.on_event(event));
     }
-    captions.finish_open().into_iter().for_each(|event| listener.on_event(event));
-    while let Ok(item) = cues.try_recv() {
-        cue(&mut captions, item).into_iter().for_each(|event| listener.on_event(event));
+    // The last speaker turns come before the open caption is finished, so it can take them.
+    // Then every caption that still waits takes the speaker known now, and is saved.
+    let mut late = Vec::new();
+    while let Ok(item) = notes.try_recv() {
+        late.extend(note(&mut captions, item));
     }
+    let open = captions.finish_open();
+    let rest = captions.settle_all();
+    open.into_iter().chain(late).chain(rest).for_each(|event| listener.on_event(event));
+}
+
+/// What the host adds beside the audio, with the time it belongs to.
+enum HostNote {
+    Cue(String, Instant),
+    Speaker { speaker: u8, start: Instant, end: Instant },
+    /// The speaker model has reported every turn up to this time.
+    Covered(Instant),
 }
 
 // ---------- provider task: connect, stream, reconnect with backoff ----------
@@ -568,6 +624,39 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].preview, "Hello");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_line_gets_its_speaker_when_the_model_catches_up_or_at_the_deadline() {
+        let mut config = config();
+        config.speaker_labels = true;
+        let (tx, rx) = mpsc::channel(8);
+        let (note_tx, note_rx) = mpsc::channel(8);
+        let collected = Arc::new(Collect(Mutex::new(Vec::new())));
+        let task = tokio::spawn(run_dispatcher(rx, note_rx, Captions::new(&config), collected.clone(), None, Arc::new(Prompts::default())));
+        let speakers = || -> Vec<CaptionEvent> {
+            collected.0.lock().unwrap().iter().filter(|e| matches!(e, CaptionEvent::Speaker { .. })).cloned().collect()
+        };
+        let start = Instant::now();
+        let end = start + Duration::from_secs(1);
+        tx.send(Out::Provider(ProviderEvent::Final { source: "Hola.".into(), translation: "Hello.".into(), start, end })).await.unwrap();
+        note_tx.send(HostNote::Speaker { speaker: 2, start, end }).await.ok().unwrap();
+        sleep(Duration::from_millis(10)).await;
+        assert!(speakers().is_empty(), "the model has not covered the line yet");
+        note_tx.send(HostNote::Covered(end)).await.ok().unwrap();
+        sleep(Duration::from_millis(10)).await;
+        assert_eq!(speakers(), vec![CaptionEvent::Speaker { segment: 1, speaker: 2 }], "a late label for a shown line");
+
+        // No progress at all: the timer decides the line `SPEAKER_WAIT_MS` after its audio.
+        let (start, end) = (Instant::now(), Instant::now() + Duration::from_secs(1));
+        note_tx.send(HostNote::Speaker { speaker: 1, start, end }).await.ok().unwrap();
+        tx.send(Out::Provider(ProviderEvent::Final { source: "Adiós.".into(), translation: "Bye.".into(), start, end })).await.unwrap();
+        sleep(Duration::from_millis(1_000 + crate::captions::SPEAKER_WAIT_MS - 100)).await;
+        assert_eq!(speakers().len(), 1);
+        sleep(Duration::from_millis(200)).await;
+        assert_eq!(speakers().last(), Some(&CaptionEvent::Speaker { segment: 2, speaker: 1 }));
+        drop(tx);
+        task.await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]

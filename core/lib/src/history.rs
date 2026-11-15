@@ -20,6 +20,9 @@ pub struct HistorySegment {
     /// Audio time from the start of the session.
     pub start_ms: u64,
     pub end_ms: u64,
+    /// Who spoke, counted from 1 in the order the voices were first heard. `None` = not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -275,7 +278,23 @@ mod tests {
     }
 
     fn segment(source: &str, text: &str, start_ms: u64, end_ms: u64) -> HistorySegment {
-        HistorySegment { source: source.into(), text: text.into(), start_ms, end_ms }
+        HistorySegment { source: source.into(), text: text.into(), start_ms, end_ms, speaker: None }
+    }
+
+    #[test]
+    fn a_speaker_is_saved_only_when_known_and_old_files_still_load() {
+        let dir = temp_dir("speaker");
+        let mut writer = HistoryWriter::new(dir.clone(), "en", None);
+        writer.append(&HistorySegment { speaker: Some(2), ..segment("", "Hello", 0, 1_000) }).unwrap();
+        writer.append(&segment("", "Bye", 1_000, 2_000)).unwrap();
+        let id = list(&dir, "").unwrap()[0].id.clone();
+        let file = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        let raw = fs::read_to_string(&file).unwrap();
+        assert_eq!(raw.matches("\"speaker\"").count(), 1, "a line without a speaker has the same shape as before: {raw}");
+        let speakers: Vec<_> = load(&dir, &id).unwrap().segments.iter().map(|s| s.speaker).collect();
+        assert_eq!(speakers, vec![Some(2), None]);
+        assert!(export(&load(&dir, &id).unwrap(), ExportFormat::Json).contains("\"speaker\": 2"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

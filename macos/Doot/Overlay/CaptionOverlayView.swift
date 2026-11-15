@@ -241,7 +241,9 @@ struct CaptionOverlayView: View {
             newestLines(captionText(line)
                 .font(.system(size: model.preferences.fontSize, weight: .medium))
                 .lineSpacing(isLooseScript ? 5 : 2)
-                .fixedSize(horizontal: false, vertical: true), height: tail?.translation)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityLabel(line.speaker.map { "Speaker \($0): \(line.text)" } ?? line.text),
+                height: tail?.translation)
             if showSource {
                 newestLines(Text(line.sourceText)
                     .font(.system(size: model.preferences.fontSize * 0.7))
@@ -258,6 +260,8 @@ struct CaptionOverlayView: View {
             RoundedRectangle(cornerRadius: 2)
                 .fill(barColor(for: line))
                 .frame(width: 3)
+                // The speaker comes up to about 3 s after the line finishes, so its colour fades in.
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.3), value: line.speaker)
         }
     }
 
@@ -431,7 +435,17 @@ struct CaptionOverlayView: View {
         }
     }
     private func barColor(for line: CaptionLine) -> Color {
-        line.isLive ? DootStyle.accent : DootStyle.ink.opacity(0.3)
+        line.isLive ? DootStyle.accent : Self.finishedBarColor(speaker: line.speaker)
+    }
+
+    /// Bar colour of a finished line. Speakers 1 to 3 have a colour. Others keep the grey bar.
+    static func finishedBarColor(speaker: UInt8?) -> Color {
+        switch speaker {
+        case 1: DootStyle.accent
+        case 2: DootStyle.ink
+        case 3: DootStyle.olive
+        default: DootStyle.ink.opacity(0.3)
+        }
     }
 
     /// Keeps the committed prefix readable while the tentative tail can still change.

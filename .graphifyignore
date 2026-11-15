@@ -1,0 +1,5 @@
+# Downloaded code, models, and test audio for experiments/speakers. Not Doot code.
+experiments/speakers/vendor/
+experiments/speakers/fluidaudio-runner/.build/
+experiments/speakers/clips/
+experiments/speakers/out/

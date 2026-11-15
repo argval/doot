@@ -18,12 +18,13 @@ final class DemoCaptionsTests: XCTestCase {
     for translating in [true, false] {
       let journal = EventJournal { _ in }
       var store = CaptionStore()
-      for step in DemoCaptions.script(translating: translating) {
+      for step in DemoCaptions.script(translating: translating, speakers: true) {
         journal.onEvent(event: step.event)
         XCTAssertTrue(store.accept(step.event), "The store rejected \(step.event).")
       }
       try journal.verify()
       XCTAssertTrue(journal.isComplete(quiet: 0))
+      XCTAssertEqual(store.lines.map(\.speaker), [1, 2, 3], "Each sample line shows one speaker colour.")
     }
   }
 
