@@ -40,7 +40,7 @@ struct AccountSettings: View {
     }
     switch account.access {
     case .minutesUsedUp: warning("The minutes of this period are used up.")
-    case .noPlan: note("Choose a plan to use cloud captions.")
+    case .noPlan: if account.offersPlans { note("Choose a plan to use cloud captions.") }
     case .ok: if let limit = account.limitNote { warning(limit) }
     }
     if account.offersPlans {

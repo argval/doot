@@ -67,8 +67,9 @@ struct Account: Decodable, Equatable {
     return formatter.date(from: text)
   }
 
-  /// True when a plan exists that the user can manage in the billing page.
-  var hasPlan: Bool { plan != nil && status != nil && status != .revoked && access != .noPlan }
+  /// True when a plan exists that the user can manage in the billing page. A plan with a failed
+  /// payment (`pastDue`) gives no access, but the user repairs it there.
+  var hasPlan: Bool { plan != nil && status != nil && status != .revoked }
 
   /// The plan's display name. The server may send a plan id, so the list of plans names it.
   var planName: String {
@@ -80,7 +81,7 @@ struct Account: Decodable, Equatable {
 
   /// When the minutes reset, or when a canceled plan ends.
   var periodText: String? {
-    guard hasPlan, let periodEnd else { return nil }
+    guard hasPlan, status != .pastDue, let periodEnd else { return nil }
     let day = periodEnd.formatted(date: .long, time: .omitted)
     return status == .canceledUntilPeriodEnd ? "The plan ends on \(day)." : "Minutes reset on \(day)."
   }

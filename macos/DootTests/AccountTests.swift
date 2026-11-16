@@ -78,6 +78,13 @@ final class AccountTests: XCTestCase {
     }
   }
 
+  func testPlanWithFailedPaymentCanBeManaged() throws {
+    let account = try decode(AccountFixture.json(status: "\"past_due\"", periodEnd: "\"2026-12-01T00:00:00Z\"", access: "no_plan"))
+    XCTAssertTrue(account.hasPlan, "Manage Plan must show, so the user can repair the payment.")
+    XCTAssertEqual(account.planName, "Pro")
+    XCTAssertNil(account.periodText, "The minutes do not reset while the payment fails.")
+  }
+
   func testWarningStartsAtEightyPercentWhileAccessIsOk() throws {
     XCTAssertFalse(try decode(AccountFixture.json(used: 239)).nearLimit, "79.7% of 300 s")
     XCTAssertTrue(try decode(AccountFixture.json(used: 240)).nearLimit, "80%")
