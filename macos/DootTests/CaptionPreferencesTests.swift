@@ -42,6 +42,7 @@ final class CaptionPreferencesTests: XCTestCase {
     XCTAssertFalse(value.soundCues)
     XCTAssertTrue(value.speakerColours, "Speaker colours are on for preferences saved before they existed.")
     XCTAssertTrue(value.learnNames, "Name learning is on for preferences saved before it existed.")
+    XCTAssertTrue(value.lateCaptionNote, "The late note is on for preferences saved before it existed.")
     XCTAssertEqual(value.glossaryText, "")
     XCTAssertFalse(value.nameSearch, "Google Search costs extra, so it stays off for older preferences.")
   }
@@ -57,6 +58,14 @@ final class CaptionPreferencesTests: XCTestCase {
     preferences.glossaryText = String(repeating: "x", count: 5_000)
     preferences.normalize()
     XCTAssertEqual(preferences.glossaryText.count, CaptionPreferences.glossaryTextLimit)
+  }
+
+  func testLateCaptionNoteIsOnByDefaultAndRoundTripsWhenOff() throws {
+    var preferences = CaptionPreferences()
+    XCTAssertTrue(preferences.lateCaptionNote)
+    preferences.lateCaptionNote = false
+    let back = try JSONDecoder().decode(CaptionPreferences.self, from: try JSONEncoder().encode(preferences))
+    XCTAssertFalse(back.lateCaptionNote)
   }
 
   func testSpeakerColoursAreOnByDefaultAndRoundTripWhenOff() throws {

@@ -64,6 +64,8 @@ struct SessionSnapshot {
   var fileImport: ImportProgress?
   /// Bytes received while the phase is `.downloading`.
   var download: DownloadProgress?
+  /// Whole seconds live captions run behind, for the overlay's late note. `nil` hides it.
+  var lateSeconds: Int?
   /// What name learning knows, for the menu: "Listening to: Arsenal vs Chelsea · 28 names".
   var listeningTo: String?
 

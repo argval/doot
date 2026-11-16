@@ -380,7 +380,13 @@ final class AppModel: ObservableObject {
       for await event in events.stream {
         guard let self, self.sessionID == id, !Task.isCancelled else { return }
         self.accept(event)
-        if let lag = self.journal?.captionLag, lag != self.captionLag { self.captionLag = lag }
+        if let lag = self.journal?.captionLag, lag != self.captionLag {
+          self.captionLag = lag
+          // Only live capture shows the late note. A paused or stopping capture clears it.
+          if importURL == nil, !self.snapshot.phase.isPaused, self.snapshot.phase != .stopping {
+            self.snapshot.lateSeconds = lag.lateSeconds(showing: self.snapshot.lateSeconds != nil)
+          }
+        }
       }
     }
     logTask = Task { [weak self] in
@@ -493,6 +499,7 @@ final class AppModel: ObservableObject {
         self.snapshot.audioWarning = nil
         self.snapshot.pauseReason = nil
         self.snapshot.fileImport = nil
+        self.snapshot.lateSeconds = nil
         if let completedFailure { self.snapshot.failure = completedFailure }
         // The engine has stopped, so this last read counts everything that was sent.
         self.pollUsage()
@@ -726,6 +733,7 @@ final class AppModel: ObservableObject {
   func pause(reason: String? = nil) {
     guard snapshot.phase == .capturing || snapshot.phase == .importing, !quitting else { return }
     snapshot.pauseReason = reason
+    snapshot.lateSeconds = nil
     snapshot.phase = snapshot.phase == .importing ? .importPaused : .paused
     journal?.setPaused(true)
   }
@@ -806,6 +814,7 @@ final class AppModel: ObservableObject {
     if snapshot.phase == .downloading { cancelDownload(); return }
     snapshot.phase = .stopping
     snapshot.pauseReason = nil
+    snapshot.lateSeconds = nil
     snapshot.notice = "Stopping…"
     journal?.cancel()
     if let importAlert {

@@ -28,6 +28,8 @@ struct CaptionPreferences: Codable, Equatable {
   var soundCues = false
   /// Colour finished captions by speaker. It works once the speaker model is downloaded in Settings.
   var speakerColours = true
+  /// Show a note on the overlay when live captions run about 3 s or more behind the sound.
+  var lateCaptionNote = true
   /// Let Gemini read recent captions to learn the show and fix name spellings. Needs a Gemini key.
   var learnNames = true
   /// Names and terms the user knows are spelled right, one per line or separated by commas.
@@ -70,6 +72,7 @@ struct CaptionPreferences: Codable, Equatable {
     glossaryText = try values.decodeIfPresent(String.self, forKey: .glossaryText) ?? glossaryText
     nameSearch = try values.decodeIfPresent(Bool.self, forKey: .nameSearch) ?? nameSearch
     speakerColours = try values.decodeIfPresent(Bool.self, forKey: .speakerColours) ?? speakerColours
+    lateCaptionNote = try values.decodeIfPresent(Bool.self, forKey: .lateCaptionNote) ?? lateCaptionNote
   }
 
   /// Clamps numbers and replaces a language that the cloud route does not offer with a default.

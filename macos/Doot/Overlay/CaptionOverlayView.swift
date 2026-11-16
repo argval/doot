@@ -40,8 +40,13 @@ struct CaptionOverlayView: View {
 
     var body: some View {
         VStack(alignment: .trailing, spacing: OverlayMetrics.hoverChromeGap) {
+            // The late note sits in this reserved row, so it never moves the caption lines.
             HStack {
-                Spacer(minLength: 0)
+                if let lateSeconds {
+                    lateNote(lateSeconds)
+                        .padding(.leading, OverlayMetrics.chromePadding)
+                }
+                Spacer(minLength: 8)
                 if showsChrome {
                     languageChip
                         .padding(.trailing, OverlayMetrics.chromePadding)
@@ -49,7 +54,7 @@ struct CaptionOverlayView: View {
                 }
             }
             .frame(height: OverlayMetrics.hoverChromeHeight, alignment: .bottom)
-            .accessibilityHidden(!showsChrome)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: lateSeconds != nil)
 
             // Caption glyphs must not steal hits — they sit above OverlayDragRegion /
             // the hosting view, which is what actually moves the panel.
@@ -331,6 +336,28 @@ struct CaptionOverlayView: View {
                                     : (model.snapshot.phase.isPaused ? "pause.fill" : "ellipsis"),
                                 busy: busy, lineLimit: lineLimit, actions: actions)
             .padding(.trailing, OverlayMetrics.resizeHandle)
+    }
+
+    private var lateSeconds: Int? {
+        model.preferences.lateCaptionNote ? model.snapshot.lateSeconds : nil
+    }
+
+    /// A short note in the status style, on the same glass as the language chip.
+    private func lateNote(_ seconds: Int) -> some View {
+        let message = "Captions about \(seconds) s behind"
+        return HStack(spacing: 8) {
+            Image(systemName: "clock").foregroundStyle(DootStyle.accent)
+            Text(message).foregroundStyle(DootStyle.ink.opacity(0.75)).lineLimit(1)
+        }
+        .font(.system(size: 12, weight: .medium))
+        .padding(.horizontal, OverlayMetrics.chipPaddingX)
+        .padding(.vertical, OverlayMetrics.chipPaddingY)
+        .background(OverlayGlass(fill: fill, capsule: true))
+        .clipShape(Capsule())
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(message)
+        .transition(.opacity)
     }
 
     private var languageChip: some View {

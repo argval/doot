@@ -35,7 +35,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         let terms: String = switch self {
         case .setup: "Preview sample captions demo try Gemini Apple on-device experimental speech download languages API key Keychain language auto detect translate translation target what's playing hint show match names spelling audio permission privacy billing advanced model names Live Translate Transcribe Live"
         case .general: "overlay show hide click-through position size reset"
-        case .captions: "appearance preview transparency opacity font text size original speech sound cues applause laughter music experimental speaker colours colors voices download model remove"
+        case .captions: "appearance preview transparency opacity font text size original speech late behind lag delay note sound cues applause laughter music experimental speaker colours colors voices download model remove"
         case .history: "saved sessions transcript captions save keep retention days delete old search rename copy export txt srt vtt webvtt json import file audio video subtitles cancel"
         case .connection: "Core Audio capture status failure notice delay latency lag p50 p95 median events log usage sent minutes month cost estimate price pause after limit session silence gate billing"
         case .about: "Doot version SwiftUI AppKit Rust"
@@ -231,6 +231,9 @@ struct DootSettingsView: View {
                 }
                 Toggle("Show original speech below translations", isOn: preference(\.showOriginalText))
                 Text("The preview uses the current overlay appearance. macOS accessibility settings can make the background opaque.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Toggle("Show a note when captions are late", isOn: preference(\.lateCaptionNote))
+                Text("Live captures only. The note shows when new captions start about 3 s or more after the sound. Music before speech can make the number too high.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Sound cues") {

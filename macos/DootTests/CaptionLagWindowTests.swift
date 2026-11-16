@@ -88,6 +88,32 @@ final class CaptionLagWindowTests: XCTestCase {
     XCTAssertEqual(window.recordText(segment: 4, at: ms(55_000)), 15_000, "Exactly 15 s is allowed.")
   }
 
+  func testRecentMedianUsesTheNewestFiveSamples() {
+    var window = CaptionLagWindow()
+    sample(&window, segment: 1, start: 0, lag: 9_000)
+    sample(&window, segment: 2, start: 20_000, lag: 4_000)
+    XCTAssertNil(window.summary.recentMedianMilliseconds, "Two samples are not enough.")
+    sample(&window, segment: 3, start: 40_000, lag: 1_000)
+    XCTAssertEqual(window.summary.recentMedianMilliseconds, 4_000)
+    for index in 4...6 { sample(&window, segment: UInt64(index), start: UInt64(index) * 20_000, lag: 1_000) }
+    XCTAssertEqual(window.summary.recentMedianMilliseconds, 1_000, "The 9 s sample is older than the newest five.")
+  }
+
+  func testLateNoteShowsAtThreeSecondsAndHidesBelowTwoAndAHalf() {
+    let late = { (median: Double?, showing: Bool) in
+      CaptionLagSummary(recentMedianMilliseconds: median).lateSeconds(showing: showing)
+    }
+    XCTAssertNil(late(nil, false), "Too few samples show nothing.")
+    XCTAssertNil(late(2_999, false))
+    XCTAssertEqual(late(3_000, false), 3)
+    XCTAssertEqual(late(4_600, false), 5, "Rounded to a whole second.")
+    XCTAssertEqual(late(2_600, true), 3, "A showing note stays until the median drops below 2.5 s.")
+    XCTAssertEqual(late(2_500, true), 3)
+    XCTAssertNil(late(2_499, true))
+    XCTAssertNil(late(2_600, false), "A hidden note does not come back below 3 s.")
+    XCTAssertNil(late(nil, true))
+  }
+
   func testSummaryText() {
     XCTAssertEqual(CaptionLagSummary().text, "Not enough data yet · 0 of 3 samples")
     XCTAssertEqual(

@@ -188,6 +188,31 @@ final class AppModelLifecycleTests: XCTestCase {
     try await until("second idle") { model.snapshot.phase == .idle }
   }
 
+  func testLateNoteShowsWhenCaptionsRunLateAndClearsOnPause() async throws {
+    let engine = FakeEngine()
+    let model = AppModel(runner: { _, journal, onReady, _ in
+      journal.attach(engine.control)
+      try onReady()
+      // Onsets 9, 7, and 5 s ago, each after 2 s of quiet: lags of about 9, 7, and 5 s.
+      let now = AudioConvertHostTimeToNanos(AudioGetCurrentHostTime())
+      for (segment, ago) in [(UInt64(1), UInt64(9)), (2, 7), (3, 5)] {
+        journal.recordCapturedAudio([0.5], nanoseconds: now - ago * 1_000_000_000, sampleRate: 48_000)
+        journal.onEvent(event: .sourcePartial(segment: segment, committed: "", tentative: "late"))
+      }
+      try Self.waitForCancel(journal)
+    }, defaults: try throwawayDefaults())
+    XCTAssertNil(model.snapshot.lateSeconds)
+    model.start()
+    try await until("late note") { model.snapshot.lateSeconds != nil }
+    XCTAssertEqual(model.snapshot.lateSeconds, 7, "The median of the newest samples, in whole seconds.")
+    try await until("capturing") { model.snapshot.phase == .capturing }
+    model.pause()
+    XCTAssertNil(model.snapshot.lateSeconds, "Pause clears the note.")
+    model.stop()
+    try await until("idle") { model.snapshot.phase == .idle }
+    XCTAssertNil(model.snapshot.lateSeconds)
+  }
+
   /// A model whose fake worker lends `engine` to the journal and reports ready, like the real one.
   private func pausableModel(_ engine: FakeEngine, defaults: UserDefaults) -> AppModel {
     let model = AppModel(runner: { _, journal, onReady, _ in
