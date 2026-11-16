@@ -388,6 +388,27 @@ final class AppModelLifecycleTests: XCTestCase {
     XCTAssertEqual(seen.value?.dstLang, "ta")
   }
 
+  func testOpenAIStartUsesTheOpenAIKeyAndNoGeminiModel() async throws {
+    let seen = SettingsBox()
+    let model = AppModel(runner: { settings, _, _, _ in seen.value = settings }, defaults: try throwawayDefaults())
+    model.updatePreferences {
+      $0.speechRoute = .openai
+      $0.sourceLanguage = "es"
+      $0.translateEnabled = true
+      $0.targetLanguage = "en"
+      $0.liveTranslateModel = "gemini-only-model"
+    }
+    model.openaiKey = "openai-key"
+    model.geminiKey = "gemini-key"
+    model.start()
+    try await until("settings") { seen.value != nil }
+    XCTAssertEqual(seen.value?.service, .openAi)
+    XCTAssertEqual(seen.value?.apiKey, "openai-key")
+    XCTAssertEqual(seen.value?.contextKey, "gemini-key", "Name learning still uses the Gemini key.")
+    XCTAssertNil(seen.value?.model, "Gemini model names must not reach OpenAI.")
+    XCTAssertEqual(seen.value?.dstLang, "en")
+  }
+
   func testGlossaryAndNameSearchReachTheEngineSettings() async throws {
     let seen = SettingsBox()
     let model = AppModel(runner: { settings, _, _, _ in seen.value = settings }, defaults: try throwawayDefaults())

@@ -92,6 +92,9 @@ struct CaptionPreferences: Codable, Equatable {
     case .sarvam:
       if !CaptionLanguage.sarvamCodes.contains(sourceLanguage) { sourceLanguage = "hi" }
       if !CaptionLanguage.sarvamTargetCodes.contains(targetLanguage) { targetLanguage = "en" }
+    case .openai:
+      if !CaptionLanguage.codes.contains(sourceLanguage) { sourceLanguage = "en" }
+      if !CaptionLanguage.targetCodes.contains(targetLanguage) { targetLanguage = "de" }
     case .apple:
       break
     }
@@ -147,12 +150,13 @@ struct CaptionPreferences: Codable, Equatable {
 
 /// The service that turns captured audio into captions. The raw value is stored in preferences.
 enum SpeechRoute: String, Codable, CaseIterable {
-  case gemini, apple, sarvam
+  case gemini, apple, sarvam, openai
 
   var label: String {
     switch self {
     case .gemini: return "Gemini Live"
     case .sarvam: return "Sarvam · Indian languages"
+    case .openai: return "OpenAI Realtime"
     case .apple: return "Apple · On-device · Experimental"
     }
   }
@@ -162,6 +166,7 @@ enum SpeechRoute: String, Codable, CaseIterable {
     switch self {
     case .gemini: return "Gemini"
     case .sarvam: return "Sarvam"
+    case .openai: return "OpenAI"
     case .apple: return nil
     }
   }

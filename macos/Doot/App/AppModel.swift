@@ -44,6 +44,7 @@ final class AppModel: ObservableObject {
   @Published private(set) var snapshot = SessionSnapshot()
   @Published var geminiKey = ""
   @Published var sarvamKey = ""
+  @Published var openaiKey = ""
   @Published var message: String?
   @Published private(set) var keyStatus = ""
   /// Keychain accounts read without an error. Only these are saved back, so a failed read
@@ -193,6 +194,8 @@ final class AppModel: ObservableObject {
     switch preferences.speechRoute {
     case .gemini: return CaptionLanguage.choices(allowingAuto: source, transcribing: source && !preferences.translates)
     case .sarvam: return CaptionLanguage.sarvamChoices(source: source, from: preferences.sourceLanguage)
+    // ponytail: Gemini's list; OpenAI publishes none, so a refused language fails at connect.
+    case .openai: return CaptionLanguage.choices(allowingAuto: source)
     case .apple: break
     }
     let codes = source ? appleChoices.speech : appleChoices.translation
@@ -267,11 +270,12 @@ final class AppModel: ObservableObject {
     switch preferences.speechRoute {
     case .gemini: return "gemini"
     case .sarvam: return "sarvam"
+    case .openai: return "openai"
     case .apple: return nil
     }
   }
 
-  /// Both cloud keys load: Sarvam captions can still use the Gemini key to learn names.
+  /// Every cloud key loads: Sarvam and OpenAI captions can still use the Gemini key to learn names.
   /// Each key loads on its own, so one Keychain error affects only that key.
   func loadKeys() {
     guard preferences.speechRoute.isCloud, !preview, !languagesLocked else { return }
@@ -279,6 +283,7 @@ final class AppModel: ObservableObject {
     var problems: [String] = []
     do { geminiKey = try Keychain.read("gemini"); loaded.insert("gemini") } catch { problems.append("Gemini key: \(error.localizedDescription)") }
     do { sarvamKey = try Keychain.read("sarvam"); loaded.insert("sarvam") } catch { problems.append("Sarvam key: \(error.localizedDescription)") }
+    do { openaiKey = try Keychain.read("openai"); loaded.insert("openai") } catch { problems.append("OpenAI key: \(error.localizedDescription)") }
     loadedKeys = loaded
     keyStatus = problems.isEmpty ? "Keys loaded from Keychain." : problems.joined(separator: " ")
   }
@@ -288,14 +293,15 @@ final class AppModel: ObservableObject {
     guard preferences.speechRoute.isCloud, !preview, keysLoaded, !languagesLocked else { return false }
     geminiKey = geminiKey.trimmingCharacters(in: .whitespacesAndNewlines)
     sarvamKey = sarvamKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    openaiKey = openaiKey.trimmingCharacters(in: .whitespacesAndNewlines)
     var problems: [String] = []
     var routeSaved = false
-    for (account, value) in [("gemini", geminiKey), ("sarvam", sarvamKey)] where loadedKeys.contains(account) {
+    for (account, value) in [("gemini", geminiKey), ("sarvam", sarvamKey), ("openai", openaiKey)] where loadedKeys.contains(account) {
       do {
         try Keychain.save(value, account: account)
         if account == routeAccount { routeSaved = true }
       } catch {
-        problems.append("\(account == "gemini" ? "Gemini" : "Sarvam") key: \(error.localizedDescription)")
+        problems.append("\(SpeechRoute(rawValue: account)?.serviceName ?? account) key: \(error.localizedDescription)")
       }
     }
     keyStatus = problems.isEmpty ? "Keys saved to Keychain." : problems.joined(separator: " ")
@@ -322,6 +328,7 @@ final class AppModel: ObservableObject {
     switch preferences.speechRoute {
     case .gemini: return geminiKey
     case .sarvam: return sarvamKey
+    case .openai: return openaiKey
     case .apple: return ""
     }
   }
@@ -361,10 +368,15 @@ final class AppModel: ObservableObject {
     sessionSource = options.audioSource
     let source = options.audioSource
     limitMinutes = options.speechRoute == .apple ? 0 : options.sessionLimitMinutes
-    // The Advanced model names are Gemini models, so Sarvam keeps its default.
+    // The Advanced model names are Gemini models, so Sarvam and OpenAI keep their defaults.
+    let service: SpeechService = switch options.speechRoute {
+    case .sarvam: .sarvam
+    case .openai: .openAi
+    case .gemini, .apple: .gemini
+    }
     let settings = EngineSettings(
       srcLang: options.sourceLanguage, dstLang: options.translates ? options.targetLanguage : nil,
-      apiKey: speechKey, service: options.speechRoute == .sarvam ? .sarvam : .gemini,
+      apiKey: speechKey, service: service,
       historyDir: options.saveHistory && !preview ? historyDirectory.path : nil,
       contextHint: options.contextHint, model: options.speechRoute == .gemini ? options.activeModel : nil,
       silenceGate: options.silenceGate, contextKey: learningKey(options), speakerLabels: speakerModel != nil,

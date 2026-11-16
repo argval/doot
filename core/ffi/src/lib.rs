@@ -117,6 +117,7 @@ pub fn transcribe_live_supports(language: String) -> bool {
 pub enum SpeechService {
     Gemini,
     Sarvam,
+    OpenAi,
 }
 
 #[derive(Clone, uniffi::Record)]
@@ -241,6 +242,7 @@ impl EngineSettings {
         config.service = match self.service {
             SpeechService::Gemini => Service::Gemini,
             SpeechService::Sarvam => Service::Sarvam,
+            SpeechService::OpenAi => Service::OpenAi,
         };
         config.context_key = context_key.map(Secret::new);
         config.speaker_labels = self.speaker_labels;
@@ -487,6 +489,8 @@ mod tests {
 
         let sarvam = EngineSettings { service: SpeechService::Sarvam, context_key: Some(" gemini-key ".into()), ..settings() }.into_config().unwrap();
         assert_eq!((sarvam.service, sarvam.context_key.map(|k| k.expose().to_owned()).as_deref()), (Service::Sarvam, Some("gemini-key")));
+        let openai = EngineSettings { service: SpeechService::OpenAi, api_key: "openai-key".into(), ..settings() }.into_config().unwrap();
+        assert_eq!((openai.service, openai.api_key.expose()), (Service::OpenAi, "openai-key"));
         assert!(EngineSettings { context_key: Some("  ".into()), ..settings() }.into_config().unwrap().context_key.is_none(), "a blank key turns learning off");
     }
 
