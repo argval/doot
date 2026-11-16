@@ -171,12 +171,15 @@ export function createServer(options: ServerOptions) {
       if (this.remainingMs <= 0) this.end(CLOSE.minutes_used_up, "minutes_used_up");
     }
 
-    /** Writes the whole milliseconds counted since the last save. The fraction stays for the next save. */
-    private save(): void {
-      const whole = Math.floor(this.unsavedMs);
+    /**
+     * Writes the whole milliseconds counted since the last save. The fraction stays for the
+     * next save; the last save of a session rounds it up, so no audio is lost.
+     */
+    private save(last = false): void {
+      const whole = last ? Math.ceil(this.unsavedMs) : Math.floor(this.unsavedMs);
       if (whole > 0) {
         db.addUsage(this.user.id, this.id, this.route, whole, now());
-        this.unsavedMs -= whole;
+        this.unsavedMs = Math.max(0, this.unsavedMs - whole);
       }
     }
 
@@ -190,7 +193,7 @@ export function createServer(options: ServerOptions) {
       if (this.state === "ended") return;
       this.state = "ended";
       clearInterval(this.timer);
-      this.save();
+      this.save(true);
       if (lives.get(this.user.id) === this) lives.delete(this.user.id);
       this.upstream.socket.onmessage = this.upstream.socket.onclose = null;
       this.upstream.socket.close();
@@ -251,6 +254,11 @@ export function createServer(options: ServerOptions) {
 
     const upstream = await connectUpstream(rules, connectTimeoutMs);
     if (!upstream) return REFUSALS.upstream();
+    // The connect took time. The token can be signed out since the first check.
+    if (!authed(request)) {
+      upstream.socket.close();
+      return REFUSALS.unauthorized();
+    }
     // The older session saves its usage in `end`, so the access below includes it.
     lives.get(user.id)?.end(CLOSE.replaced, "replaced");
     const current = accessFor(user);
@@ -267,6 +275,10 @@ export function createServer(options: ServerOptions) {
 
   /** Forwards one text call (name learning or Sarvam translation) with the real key. */
   async function text(request: Request, kind: "gemini" | "sarvam"): Promise<Response> {
+    if (!authed(request)) return REFUSALS.unauthorized();
+    // A client can send the body slowly. So the account is checked after the body is read,
+    // with no wait between that check and the provider call.
+    const raw = await request.text();
     const user = authed(request);
     if (!user) return REFUSALS.unauthorized();
     const allowed = accessFor(user);
@@ -276,8 +288,7 @@ export function createServer(options: ServerOptions) {
     const wait = textLimits[kind](user.id);
     if (wait > 0) return refuse(429, "rate_limited", "Too many requests.", { "Retry-After": String(wait) });
 
-    const raw = await request.text();
-    if (raw.length > MAX_TEXT_BODY) return refuse(400, "bad_request", "The body is too large.");
+    if (Buffer.byteLength(raw, "utf8") > MAX_TEXT_BODY) return refuse(400, "bad_request", "The body is too large.");
     let body: unknown;
     try {
       body = JSON.parse(raw);

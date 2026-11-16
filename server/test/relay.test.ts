@@ -39,6 +39,12 @@ test("pcmMs counts 16-bit samples from the base64 length, with any padding", () 
   expect(pcmMs("", 16_000)).toBe(0);
 });
 
+test("pcmMs refuses base64 that a lenient decoder could read as more bytes", () => {
+  for (const loose of ["AAA==", "AAAA=", "AA", "AAAA AAAA", "AAAA\nAAAA", "AA-_", "AAAA===="]) expect(pcmMs(loose, 16_000)).toBeNull();
+  const live = open("sarvam", SARVAM);
+  expect(code(live.check({ event: "audio_input", audio: "AAA==" }))).toBe("bad_request");
+});
+
 test("a frame is one JSON object; a repeated key keeps one value, which is the value that is forwarded", () => {
   expect(parseFrame("not json")).toBeNull();
   expect(parseFrame("[1]")).toBeNull();
@@ -125,6 +131,15 @@ test("text calls: name learning without tools and with a small reply; Sarvam wit
   expect(code(checkGeminiText({ ...body, generationConfig: { maxOutputTokens: 100_000 } }))).toBe("bad_request");
   expect(code(checkGeminiText({ ...body, generationConfig: {} }))).toBe("bad_request");
   expect(code(checkGeminiText([]))).toBe("bad_request");
+  // Audio or a file in a text call would be transcription that uses no minutes.
+  const media = [{ inlineData: { mimeType: "audio/wav", data: "AAAA" } }, { fileData: { fileUri: "https://example.com/a.wav" } }, { text: "p", inlineData: {} }];
+  for (const part of media) {
+    expect(code(checkGeminiText({ ...body, contents: [{ parts: [part] }] }))).toBe("bad_request");
+    expect(code(checkGeminiText({ ...body, systemInstruction: { parts: [part] } }))).toBe("bad_request");
+  }
+  expect(code(checkGeminiText({ ...body, contents: "p" }))).toBe("bad_request");
+  expect(code(checkGeminiText({ ...body, generationConfig: { maxOutputTokens: 512, responseModalities: ["AUDIO"] } }))).toBe("bad_request");
+  expect(checkGeminiText({ ...body, generationConfig: { temperature: 0, maxOutputTokens: 512, responseMimeType: "application/json", thinkingConfig: { thinkingBudget: 0 } } })).toBeNull();
   expect(checkSarvamTranslate({ input: "नमस्ते", model: "mayura:v1" })).toBeNull();
   expect(code(checkSarvamTranslate({ input: "x", model: "sarvam-m" }))).toBe("model_not_allowed");
 });

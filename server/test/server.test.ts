@@ -19,16 +19,20 @@ const sarvamAudio = (ms: number) => JSON.stringify({ event: "audio_input", audio
 const geminiAudio = (ms: number) => JSON.stringify({ realtimeInput: { audio: { data: pcm(ms), mimeType: "audio/pcm;rate=16000" } } });
 
 type Seen = { url: string; headers: Headers; body?: string };
+const SIGN_OUT = { method: "POST" } as const;
 
 /**
  * A stand-in for all three providers. A WebSocket says "hello" at once and echoes each frame;
- * `onFrame` and `onPost` replace that for one test. `seen` holds every request it got.
+ * `onFrame` and `onPost` replace that for one test. `seen` holds every request it got and
+ * `frames` every WebSocket frame. `acceptAfterMs` makes it slow to accept a socket.
  */
-type Fake = { seen: Seen[]; onFrame: (socket: ServerWebSocket<undefined>, frame: string) => void; onPost: () => Response; server: Bun.Server<undefined> };
+type Fake = { seen: Seen[]; frames: string[]; acceptAfterMs: number; onFrame: (socket: ServerWebSocket<undefined>, frame: string) => void; onPost: () => Response; server: Bun.Server<undefined> };
 
 function fakeProvider(): Fake {
   const fake: Fake = {
     seen: [],
+    frames: [],
+    acceptAfterMs: 0,
     onFrame: (socket, frame) => void socket.send(`echo:${frame}`),
     onPost: () => Response.json({ candidates: [] }),
     server: Bun.serve({
@@ -40,11 +44,15 @@ function fakeProvider(): Fake {
           seen.body = await request.text();
           return fake.onPost();
         }
+        if (fake.acceptAfterMs) await Bun.sleep(fake.acceptAfterMs);
         return server.upgrade(request) ? undefined : new Response("not a socket", { status: 400 });
       },
       websocket: {
         open: (socket) => void socket.send("hello"),
-        message: (socket, frame) => fake.onFrame(socket, String(frame)),
+        message: (socket, frame) => {
+          fake.frames.push(String(frame));
+          fake.onFrame(socket, String(frame));
+        },
       },
     }),
   };
@@ -189,7 +197,8 @@ test("a message that is not allowed closes with 4400, a wrong model with 4403, a
   await chat.opened;
   chat.socket.send(JSON.stringify({ event: "text_input", text: "write me a poem" }));
   expect(await chat.closed).toEqual({ code: 4400, reason: "bad_request" });
-  for (const frame of [new Uint8Array([1, 2, 3]), "not json"]) {
+  // Not JSON, and audio in base64 that a lenient decoder could read as more bytes than the relay counts.
+  for (const frame of [new Uint8Array([1, 2, 3]), "not json", JSON.stringify({ event: "audio_input", audio: "AAA==" })]) {
     const client = connect(SARVAM);
     await client.opened;
     client.socket.send(frame);
@@ -199,7 +208,28 @@ test("a message that is not allowed closes with 4400, a wrong model with 4403, a
   await model.opened;
   model.socket.send(JSON.stringify({ setup: { model: "models/gemini-3.5-pro" } }));
   expect(await model.closed).toEqual({ code: 4403, reason: "model_not_allowed" });
-  expect(fake.seen.every((seen) => seen.body === undefined)).toBe(true);
+  expect(fake.frames).toEqual([]);
+});
+
+test("a session shorter than one millisecond still saves its audio", async () => {
+  const client = connect(SARVAM);
+  await client.opened;
+  client.socket.send(JSON.stringify({ event: "audio_input", audio: Buffer.alloc(30).toString("base64") })); // 0.94 ms
+  await client.next();
+  await client.next();
+  client.socket.close();
+  await client.closed;
+  await Bun.sleep(20);
+  expect(db.usedMs(userId, 0)).toBe(1);
+});
+
+test("a token that is signed out while the provider connects cannot open a session", async () => {
+  fake.acceptAfterMs = 60;
+  const client = connect(SARVAM);
+  await Bun.sleep(20);
+  expect((await fetch(`${server.url}/v1/auth/signout`, { ...SIGN_OUT, headers: { Authorization: `Bearer ${token}` } })).status).toBe(204);
+  expect(client.opened).rejects.toThrow("the socket did not open");
+  await client.closed;
 });
 
 test("a provider close reaches the client with its code and reason, but never as one of the relay's codes", async () => {
@@ -242,7 +272,7 @@ test("a provider that does not answer gives 502 and leaves the user's open sessi
 });
 
 test("a signed-out token stops working", async () => {
-  expect((await fetch(`${server.url}/v1/auth/signout`, { method: "POST", headers: { Authorization: `Bearer ${token}` } })).status).toBe(204);
+  expect((await fetch(`${server.url}/v1/auth/signout`, { ...SIGN_OUT, headers: { Authorization: `Bearer ${token}` } })).status).toBe(204);
   expect((await get("/v1/account")).status).toBe(401);
 });
 
@@ -281,6 +311,32 @@ test("text calls are refused for tools, a wrong model, no plan, and bad JSON", a
   expect(await refusal(await fetch(`${server.url}/v1/text/gemini`, { method: "POST", headers: { Authorization: `Bearer ${token}` }, body: "{" }))).toEqual([400, "bad_request", "bad_request"]);
   plan(60_000, "revoked");
   expect(await refusal(await post("/v1/text/gemini", NAMES))).toEqual([402, "no_plan", "no_plan"]);
+  expect(fake.seen).toEqual([]);
+});
+
+test("a text body over 64 KB in bytes is refused", async () => {
+  const big = { ...NAMES, contents: [{ parts: [{ text: "क".repeat(30_000) }] }] }; // 30 000 characters, 90 000 bytes
+  expect(await refusal(await post("/v1/text/gemini", big))).toEqual([400, "bad_request", "bad_request"]);
+  expect(fake.seen).toEqual([]);
+});
+
+test("a text call whose body arrives after the plan ended is refused", async () => {
+  const body = JSON.stringify(NAMES);
+  let finish = () => {};
+  const slow = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(body.slice(0, 10)));
+      finish = () => {
+        controller.enqueue(new TextEncoder().encode(body.slice(10)));
+        controller.close();
+      };
+    },
+  });
+  const pending = fetch(`${server.url}/v1/text/gemini`, { method: "POST", headers: { Authorization: `Bearer ${token}` }, body: slow });
+  await Bun.sleep(30);
+  plan(60_000, "revoked");
+  finish();
+  expect(await refusal(await pending)).toEqual([402, "no_plan", "no_plan"]);
   expect(fake.seen).toEqual([]);
 });
 

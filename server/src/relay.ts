@@ -80,11 +80,22 @@ function extraKey(value: Json, allowed: readonly string[]): string | undefined {
   return Object.keys(value).find((key) => !allowed.includes(key));
 }
 
-/** Milliseconds of 16-bit mono PCM in a base64 string, from its length alone. */
-export function pcmMs(base64: string, rate: number): number {
+const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+/**
+ * Milliseconds of 16-bit mono PCM in a base64 string, from its length alone. `null` when the
+ * string is not canonical base64: a lenient decoder at the provider could then read more bytes
+ * than the relay counts.
+ */
+export function pcmMs(base64: string, rate: number): number | null {
+  if (!BASE64.test(base64)) return null;
   const padding = base64.endsWith("==") ? 2 : base64.endsWith("=") ? 1 : 0;
-  const bytes = Math.max(0, Math.floor((base64.length * 3) / 4) - padding);
-  return (bytes / 2 / rate) * 1000;
+  return (((base64.length * 3) / 4 - padding) / 2 / rate) * 1000;
+}
+
+/** The audio of one message, counted at `rate`, or a refusal when it is not canonical base64. */
+function counted(base64: string, rate: number): number | Refusal {
+  return pcmMs(base64, rate) ?? bad("The audio must be canonical base64.");
 }
 
 /** The value of a query parameter that must be given exactly once. A repeat could hide a second value. */
@@ -121,7 +132,7 @@ function gemini(key: string, upstreams: Upstreams): LiveRules {
       if (input.audio === undefined) return 0;
       const audio = input.audio;
       if (!isRecord(audio) || typeof audio.data !== "string" || audio.mimeType !== "audio/pcm;rate=16000" || extraKey(audio, ["data", "mimeType"])) return bad("Audio must be 16 kHz PCM.");
-      return pcmMs(audio.data, 16_000);
+      return counted(audio.data, 16_000);
     },
   };
 }
@@ -139,7 +150,7 @@ function sarvam(key: string, request: URL, upstreams: Upstreams): LiveRules | Re
       switch (message.event) {
         case "audio_input":
           if (typeof message.audio !== "string" || extraKey(message, ["event", "audio"])) return bad("audio_input takes only the audio.");
-          return pcmMs(message.audio, 16_000);
+          return counted(message.audio, 16_000);
         case "end":
         case "ping":
         case "config.update":
@@ -166,7 +177,7 @@ function openaiInput(message: Json): Json | null {
 function openai(key: string, rest: string, request: URL, upstreams: Upstreams): LiveRules | Refusal {
   const query = request.searchParams;
   const headers = { Authorization: `Bearer ${key}` };
-  const append = (message: Json) => (typeof message.audio === "string" && !extraKey(message, ["type", "audio"]) ? pcmMs(message.audio, 24_000) : bad("An append takes only the audio."));
+  const append = (message: Json) => (typeof message.audio === "string" && !extraKey(message, ["type", "audio"]) ? counted(message.audio, 24_000) : bad("An append takes only the audio."));
 
   if (rest === "/translations") {
     const model = single(query, "model");
@@ -234,14 +245,26 @@ export function openLive(route: Route, rest: string, request: URL, key: string, 
 /** Most tokens one name-learning reply can have. The core asks for 512. */
 const MAX_OUTPUT_TOKENS = 1024;
 
-/** Name learning: a plain `generateContent` body with a small reply. Tools (Google Search) are refused. */
+/** True for Gemini content that holds text parts only: no audio, image, or file reference. */
+function textOnly(content: unknown): boolean {
+  if (!isRecord(content) || extraKey(content, ["role", "parts"]) || !Array.isArray(content.parts)) return false;
+  return content.parts.every((part) => isRecord(part) && typeof part.text === "string" && !extraKey(part, ["text"]));
+}
+
+/**
+ * Name learning: a `generateContent` body with text only, the core's generation settings, and a
+ * small reply. Media parts would be unmetered transcription, and tools (Google Search) are billed
+ * for each use, so both are refused.
+ */
 export function checkGeminiText(body: unknown): Refusal | null {
   if (!isRecord(body)) return bad("The body must be a JSON object.");
   const extra = extraKey(body, ["systemInstruction", "contents", "generationConfig"]);
   if (extra) return bad(extra === "tools" ? "Google Search is not available." : `${extra} is not allowed.`);
+  if (body.systemInstruction !== undefined && !textOnly(body.systemInstruction)) return bad("systemInstruction must be text only.");
+  if (!Array.isArray(body.contents) || !body.contents.every(textOnly)) return bad("contents must be text only.");
   const config = body.generationConfig;
-  const tokens = isRecord(config) ? config.maxOutputTokens : undefined;
-  if (typeof tokens !== "number" || tokens > MAX_OUTPUT_TOKENS) return bad(`maxOutputTokens must be at most ${MAX_OUTPUT_TOKENS}.`);
+  if (!isRecord(config) || extraKey(config, ["temperature", "maxOutputTokens", "responseMimeType", "thinkingConfig"])) return bad("generationConfig has a setting that is not allowed.");
+  if (typeof config.maxOutputTokens !== "number" || config.maxOutputTokens > MAX_OUTPUT_TOKENS) return bad(`maxOutputTokens must be at most ${MAX_OUTPUT_TOKENS}.`);
   return null;
 }
 

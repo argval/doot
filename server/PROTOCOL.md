@@ -22,7 +22,7 @@ Rules:
 - One live session for each account. A newer session replaces the older one (close code 4409).
 - The relay accepts only the messages that the Doot core sends, with an allowed model. `src/relay.ts` holds the lists. This stops other uses of the provider keys.
 - Client messages are JSON text frames. The relay refuses binary frames from the client.
-- Audio is 16-bit mono PCM in base64: 16 kHz for Gemini and Sarvam, 24 kHz for OpenAI. The relay refuses other rates, because it counts audio from the size of the data.
+- Audio is 16-bit mono PCM in canonical base64 (standard alphabet, correct padding, no spaces): 16 kHz for Gemini and Sarvam, 24 kHz for OpenAI. The relay refuses other rates and other encodings, because it counts audio from the size of the data.
 
 ## Text endpoints (HTTP POST, JSON)
 
@@ -33,7 +33,12 @@ Rules:
 
 The body goes to the provider unchanged. The provider's status and body come back unchanged, with one exception: if the provider refuses the server's key (401 or 403), the relay answers 502.
 
-Limits: a body of at most 64 KB. `tools` (Google Search) is refused. `generationConfig.maxOutputTokens` is required and is at most 1024. Each account has a call limit for each endpoint (429 with `Retry-After`).
+Limits:
+
+- A body of at most 64 KB.
+- The Gemini body holds text parts only. Audio, images, and file references are refused, because they would be transcription that uses no minutes. `tools` (Google Search) is refused.
+- `generationConfig` takes only `temperature`, `maxOutputTokens` (required, at most 1024), `responseMimeType`, and `thinkingConfig`.
+- Each account has a call limit for each endpoint (429 with `Retry-After`).
 
 ## Account endpoints
 
@@ -75,6 +80,6 @@ Every other close comes from the provider. The relay forwards its code and reaso
 ## Metering
 
 - The relay counts the audio in each client message: bytes ÷ 2 ÷ sample rate.
-- Usage is saved every 15 seconds and when the session ends, in whole milliseconds.
+- Usage is saved every 15 seconds and when the session ends, in whole milliseconds. The last save rounds up.
 - The message that crosses the limit is forwarded and counted. Then the relay closes with 4402.
 - The relay checks the plan when a session starts. A period that ends during a session does not end that session; the next session is refused.
