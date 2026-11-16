@@ -57,6 +57,9 @@ struct TranscribeArgs {
     /// "What's playing?" hint, such as a show or match name.
     #[arg(long, default_value = "")]
     hint: String,
+    /// Names and terms spelled right, comma-separated: "Kylian Mbappé,Vinícius". Gemini and Sarvam only.
+    #[arg(long, default_value = "")]
+    glossary: String,
     /// Text file with the correct caption text. Prints the word error rate.
     /// For translation, it must be the expected translation, which scores more noisily.
     #[arg(long)]
@@ -135,6 +138,7 @@ impl CaptionListener for Printer {
                 println!("[{t:7.3}s] Translation   #{segment} r{revision} {status:?}  {committed}{tentative}");
             }
             CaptionEvent::Speaker { segment, speaker } => println!("[{t:7.3}s] Speaker       #{segment}  {speaker}"),
+            CaptionEvent::Context { title, names } => println!("[{t:7.3}s] Context       {title}  ({names} names)"),
             CaptionEvent::Status { message } => {
                 s.connected |= message == CONNECTED;
                 println!("[{t:7.3}s] Status        {message}");
@@ -184,6 +188,7 @@ fn run(cli: Cli) -> Result<(), String> {
     config.model = args.model;
     config.history_dir = args.history_dir;
     config.context_hint = doot_core::config::normalize_hint(&args.hint);
+    config.glossary = doot_core::config::clean_glossary(&args.glossary.split(',').collect::<Vec<_>>());
 
     let printer = Arc::new(Printer { start: Instant::now(), translating, state: Mutex::new(State::default()) });
     let state = || printer.state.lock().unwrap_or_else(|e| e.into_inner());

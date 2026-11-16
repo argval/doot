@@ -19,6 +19,7 @@ final class CaptionPreferencesTests: XCTestCase {
     XCTAssertEqual(value.idleOpacity, 0.5)
     XCTAssertTrue(value.saveHistory, "A key that the old build never wrote keeps its default.")
     XCTAssertEqual(value.contextHint, "")
+    XCTAssertEqual(value.glossaryText, "", "The donor's \"glossary\" key is not read as the names glossary.")
   }
 
   func testPreferencesSavedBeforeThisChangeKeepTheirValuesAndGetNewDefaults() throws {
@@ -41,6 +42,21 @@ final class CaptionPreferencesTests: XCTestCase {
     XCTAssertFalse(value.soundCues)
     XCTAssertTrue(value.speakerColours, "Speaker colours are on for preferences saved before they existed.")
     XCTAssertTrue(value.learnNames, "Name learning is on for preferences saved before it existed.")
+    XCTAssertEqual(value.glossaryText, "")
+    XCTAssertFalse(value.nameSearch, "Google Search costs extra, so it stays off for older preferences.")
+  }
+
+  func testGlossaryAndNameSearchRoundTripAndSplitIntoTerms() throws {
+    var preferences = CaptionPreferences()
+    preferences.glossaryText = "Kylian Mbappé, Vinícius Júnior\nJude Bellingham,,"
+    preferences.nameSearch = true
+    let back = try JSONDecoder().decode(CaptionPreferences.self, from: try JSONEncoder().encode(preferences))
+    XCTAssertEqual(back.glossaryText, preferences.glossaryText)
+    XCTAssertTrue(back.nameSearch)
+    XCTAssertEqual(back.glossaryTerms, ["Kylian Mbappé", " Vinícius Júnior", "Jude Bellingham"], "The engine trims each term.")
+    preferences.glossaryText = String(repeating: "x", count: 5_000)
+    preferences.normalize()
+    XCTAssertEqual(preferences.glossaryText.count, CaptionPreferences.glossaryTextLimit)
   }
 
   func testSpeakerColoursAreOnByDefaultAndRoundTripWhenOff() throws {

@@ -57,4 +57,8 @@ pub trait SpeechProvider: Send + Sync + 'static {
     /// Replaces the spelling prompt (the hint plus learned names). Each provider uses it
     /// when it can; one that cannot ignores it.
     fn set_prompt(&self, _prompt: String) {}
+
+    /// Replaces the word list (glossary and names) for a service that takes one. A service that
+    /// reads it only when it connects uses it from the next connection.
+    fn set_terms(&self, _terms: Vec<String>) {}
 }

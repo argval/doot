@@ -330,6 +330,20 @@ final class AppModelLifecycleTests: XCTestCase {
     XCTAssertEqual(seen.value?.dstLang, "ta")
   }
 
+  func testGlossaryAndNameSearchReachTheEngineSettings() async throws {
+    let seen = SettingsBox()
+    let model = AppModel(runner: { settings, _, _, _ in seen.value = settings }, defaults: try throwawayDefaults())
+    model.updatePreferences {
+      $0.glossaryText = "Kylian Mbappé\nVinícius Júnior, Jude Bellingham"
+      $0.nameSearch = true
+    }
+    model.geminiKey = "gemini-key"
+    model.start()
+    try await until("settings") { seen.value != nil }
+    XCTAssertEqual(seen.value?.glossary, ["Kylian Mbappé", "Vinícius Júnior", " Jude Bellingham"])
+    XCTAssertEqual(seen.value?.nameSearch, true)
+  }
+
   func testNameLearningIsOffWhenTurnedOffOrWithoutAGeminiKey() async throws {
     for (learn, key) in [(false, "gemini-key"), (true, "")] {
       let seen = SettingsBox()

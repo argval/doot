@@ -30,11 +30,18 @@ struct CaptionPreferences: Codable, Equatable {
   var speakerColours = true
   /// Let Gemini read recent captions to learn the show and fix name spellings. Needs a Gemini key.
   var learnNames = true
+  /// Names and terms the user knows are spelled right, one per line or separated by commas.
+  /// Kept as typed; the engine cleans the terms. Empty means none.
+  var glossaryText = ""
+  /// Let name learning look names up with Google Search. Google bills each search, so it is off by default.
+  var nameSearch = false
 
   /// The engine keeps this many characters of the hint.
   static let contextHintLimit = 80
   /// The engine rejects a longer model name.
   static let modelNameLimit = 100
+  /// The engine keeps 50 terms and rejects more than 10,000 characters, so longer text is cut.
+  static let glossaryTextLimit = 3_000
 
   init() {}
 
@@ -60,6 +67,8 @@ struct CaptionPreferences: Codable, Equatable {
     speechRoute = (try? values.decodeIfPresent(SpeechRoute.self, forKey: .speechRoute)) ?? speechRoute
     soundCues = try values.decodeIfPresent(Bool.self, forKey: .soundCues) ?? soundCues
     learnNames = try values.decodeIfPresent(Bool.self, forKey: .learnNames) ?? learnNames
+    glossaryText = try values.decodeIfPresent(String.self, forKey: .glossaryText) ?? glossaryText
+    nameSearch = try values.decodeIfPresent(Bool.self, forKey: .nameSearch) ?? nameSearch
     speakerColours = try values.decodeIfPresent(Bool.self, forKey: .speakerColours) ?? speakerColours
   }
 
@@ -81,6 +90,7 @@ struct CaptionPreferences: Codable, Equatable {
     }
     // Not trimmed here: this runs on every keystroke, and the engine trims the hint.
     if contextHint.count > Self.contextHintLimit { contextHint = String(contextHint.prefix(Self.contextHintLimit)) }
+    if glossaryText.count > Self.glossaryTextLimit { glossaryText = String(glossaryText.prefix(Self.glossaryTextLimit)) }
     if !SessionLimit.choices.contains(sessionLimitMinutes) { sessionLimitMinutes = 0 }
     if let cost = costPerMinute, !(cost.isFinite && cost >= 0) { costPerMinute = nil }
     liveTranslateModel = Self.cleanModelName(liveTranslateModel)
@@ -96,6 +106,11 @@ struct CaptionPreferences: Codable, Equatable {
   var activeModel: String? {
     let name = (translates ? liveTranslateModel : transcribeModel).trimmingCharacters(in: .whitespacesAndNewlines)
     return name.isEmpty ? nil : name
+  }
+
+  /// The glossary split at commas and line breaks. The engine trims the terms and drops empty and repeated ones.
+  var glossaryTerms: [String] {
+    glossaryText.split(whereSeparator: { $0 == "," || $0.isNewline }).map(String.init)
   }
 
   mutating func toggleTranslation() { translateEnabled.toggle() }

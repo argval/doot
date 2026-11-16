@@ -358,7 +358,8 @@ final class AppModel: ObservableObject {
       apiKey: speechKey, service: options.speechRoute == .sarvam ? .sarvam : .gemini,
       historyDir: options.saveHistory && !preview ? historyDirectory.path : nil,
       contextHint: options.contextHint, model: options.speechRoute == .gemini ? options.activeModel : nil,
-      silenceGate: options.silenceGate, contextKey: learningKey(options), speakerLabels: speakerModel != nil)
+      silenceGate: options.silenceGate, contextKey: learningKey(options), speakerLabels: speakerModel != nil,
+      glossary: options.glossaryTerms, nameSearch: options.nameSearch)
     // A blocked UI drops old display updates instead of queuing work without a bound.
     let events = AsyncStream<DootCore.CaptionEvent>.makeStream(bufferingPolicy: .bufferingNewest(128))
     let logs = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1_000))
@@ -747,6 +748,7 @@ final class AppModel: ObservableObject {
     snapshot.lines = store.lines
     switch event {
     case .error(let message): snapshot.failure = CaptionFailure(message: message)
+    case .context(let title, let names): snapshot.listeningTo = SessionSnapshot.listeningTo(title: title, names: names)
     case .status(let text):
       if snapshot.phase != .stopping {
         let connected = text == connectedStatus()

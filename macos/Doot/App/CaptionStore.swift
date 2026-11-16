@@ -64,6 +64,19 @@ struct SessionSnapshot {
   var fileImport: ImportProgress?
   /// Bytes received while the phase is `.downloading`.
   var download: DownloadProgress?
+  /// What name learning knows, for the menu: "Listening to: Arsenal vs Chelsea · 28 names".
+  var listeningTo: String?
+
+  /// The menu line for a `context` event. `nil` when nothing is known yet.
+  static func listeningTo(title: String, names: UInt32) -> String? {
+    let count = names == 1 ? "1 name" : "\(names) names"
+    switch (title.isEmpty, names == 0) {
+    case (true, true): return nil
+    case (true, false): return "Learned \(count)"
+    case (false, true): return "Listening to: \(title)"
+    case (false, false): return "Listening to: \(title) · \(count)"
+    }
+  }
   /// A failure ends the session, so it wins over a warning about a running one. Nothing is sent
   /// while paused, so a silence warning would mislead.
   var banner: CaptionFailure? { failure ?? (phase.isPaused ? nil : audioWarning) }

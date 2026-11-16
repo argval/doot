@@ -203,6 +203,8 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
         "Translation #\(segment) r\(revision) \(status)  \(head)\(tail.isEmpty ? "" : " ⟨\(tail)⟩")\(note)"
     case .speaker(let segment, let speaker):
       description = "Speaker #\(segment)  \(speaker)"
+    case .context(let title, let names):
+      description = "Context  \(title)  (\(names) names)"
     case .status(let message):
       connected = connected || message == connectedStatus()
       description = "Status  \(message)"

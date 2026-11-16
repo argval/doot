@@ -409,9 +409,18 @@ struct SetupView: View {
 
             if model.preferences.speechRoute.isCloud {
             Section {
-                TextField("What's playing?", text: preference(\.contextHint), prompt: Text("Real Madrid vs Barcelona"))
+                TextField("What's playing? (optional)", text: preference(\.contextHint), prompt: Text("Doot guesses this from the captions"))
+                    .accessibilityHint("Optional. Type a show or match name only when Doot guesses it wrong.")
+                TextField("Names and terms", text: preference(\.glossaryText), prompt: Text("Kylian Mbappé, Vinícius Júnior"), axis: .vertical)
+                    .lineLimit(2...5)
+                    .accessibilityHint("One name or term per line, or separate them with commas.")
                 Toggle("Learn names from captions", isOn: preference(\.learnNames))
                     .accessibilityHint("Gemini reads recent captions to find the show and fix the spelling of names.")
+                Toggle("Use Google Search for name lists", isOn: preference(\.nameSearch))
+                    .disabled(!nameLearningOn)
+                    .accessibilityHint("Name lists come from Google Search instead of Gemini alone. This costs extra.")
+                Text("When Doot knows what is playing, Gemini lists the names likely to be said, such as both squads or the main cast, so they are right from the start. With this on, Gemini checks the list with Google Search, which finds recent changes. It costs extra on your Google account. If Google refuses the search, Doot goes on without it. Needs name learning.")
+                    .font(.caption).foregroundStyle(.secondary)
             } header: {
                 Text("Spelling help")
             } footer: {
@@ -494,12 +503,17 @@ struct SetupView: View {
         }
         .task { await model.refreshAppleChoices() }
     }
+    /// Name learning runs only when it is on and a Gemini key is set.
+    private var nameLearningOn: Bool {
+        model.preferences.learnNames && !model.geminiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
-    /// Says what the hint and name learning do on this route, and what learning sends where.
+    /// Says what the hint, the glossary, and name learning do on this route, and what they send where.
     private var spellingFooter: String {
-        let hint = "A show, film, or match name helps the service spell names."
+        let service = model.preferences.speechRoute.serviceName ?? "the speech service"
+        let hint = "A show, film, or match name helps the service spell names. Names and terms are spellings that Doot always uses: one per line, or separated by commas. Doot sends them to \(service), and to Gemini when name learning is on. It keeps up to 50 terms of 2 to 48 characters."
         guard model.preferences.learnNames else { return hint + " Applies to the next capture." }
-        let noKey = model.geminiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let noKey = !nameLearningOn
         let learning = noKey
             ? "Name learning needs a Gemini API key; without one it is off."
             : model.preferences.speechRoute == .sarvam

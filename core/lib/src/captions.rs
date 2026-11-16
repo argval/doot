@@ -77,6 +77,8 @@ pub struct Captions {
     covered_ms: u64,
     /// Finished lines that wait for their speaker, oldest first.
     waiting: VecDeque<Waiting>,
+    /// False after a History rewrite failed: it is reported once, and saving continues.
+    rewrites: bool,
 }
 
 impl Captions {
@@ -92,6 +94,7 @@ impl Captions {
             speakers: config.speaker_labels,
             covered_ms: 0,
             waiting: VecDeque::new(),
+            rewrites: true,
         }
     }
 
@@ -231,6 +234,26 @@ impl Captions {
             out.push(CaptionEvent::Error { message: format!("Could not save this session to History: {e}") });
         }
         out
+    }
+
+    /// Applies `fix` to the source and shown text of the finished lines of this session: the
+    /// lines that wait for their speaker, and the lines saved in History (see
+    /// `HistoryWriter::rewrite`). The app is not told: it keeps a finished line as it was shown.
+    pub fn correct(&mut self, fix: impl Fn(&str) -> String) -> Vec<CaptionEvent> {
+        for line in &mut self.waiting {
+            line.saved.source = fix(&line.saved.source);
+            line.saved.text = fix(&line.saved.text);
+        }
+        let Some(writer) = self.history.as_ref().filter(|_| self.rewrites) else { return Vec::new() };
+        match writer.rewrite(|saved| HistorySegment { source: fix(&saved.source), text: fix(&saved.text), ..saved.clone() }) {
+            Ok(_) => Vec::new(),
+            Err(e) => {
+                // Report once and stop: the old file is kept, and new lines are still saved.
+                tracing::warn!("could not correct names in History: {e}");
+                self.rewrites = false;
+                vec![CaptionEvent::Status { message: format!("Could not correct names in the saved lines: {e}") }]
+            }
+        }
     }
 
     /// The speaker who talked longest inside the span. `None` when no known turn overlaps it.
@@ -444,6 +467,26 @@ mod tests {
         assert!(captions.settle_all().is_empty(), "no turn in the line: saved without a speaker");
         drop(captions);
         assert_eq!(saved(&dir), vec![Some(2), Some(2), None, None, Some(1), None], "History keeps the speaker of each line");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_correction_is_reported_once_and_saving_continues() {
+        let dir = std::env::temp_dir().join(format!("doot-captions-correct-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut config = EngineConfig::new("en", None, Secret::new("k"));
+        config.history_dir = Some(dir.clone());
+        let mut captions = Captions::new(&config);
+        captions.finish("Embappe scores.".into(), String::new(), 0, 1_000);
+        let file = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        std::fs::create_dir(file.with_extension("jsonl.tmp")).unwrap();
+        let fix = |text: &str| text.replace("Embappe", "Mbappé");
+        assert!(matches!(captions.correct(fix).as_slice(), [CaptionEvent::Status { message }] if message.starts_with("Could not correct names")));
+        assert!(captions.correct(fix).is_empty(), "reported once");
+        captions.finish("Bye.".into(), String::new(), 1_000, 2_000);
+        let id = crate::history::list(&dir, "").unwrap()[0].id.clone();
+        let texts: Vec<_> = crate::history::load(&dir, &id).unwrap().segments.into_iter().map(|s| s.text).collect();
+        assert_eq!(texts, ["Embappe scores.", "Bye."]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

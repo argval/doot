@@ -52,6 +52,11 @@ pub struct EngineConfig {
     pub context_key: Option<Secret>,
     /// The host runs a speaker model, so finished captions wait up to `SPEAKER_WAIT_MS` for a speaker.
     pub speaker_labels: bool,
+    /// Names and terms the user knows are spelled right (see `clean_glossary`). They go into the
+    /// speech prompt from the first connection, and into every name-learning prompt.
+    pub glossary: Vec<String>,
+    /// Name learning may look names up with Google Search (billed per search by Google).
+    pub name_search: bool,
 }
 
 impl EngineConfig {
@@ -71,6 +76,8 @@ impl EngineConfig {
             silence_gate: false,
             context_key: None,
             speaker_labels: false,
+            glossary: Vec::new(),
+            name_search: false,
         }
     }
 }
@@ -81,4 +88,39 @@ pub const HINT_MAX_CHARS: usize = 80;
 /// Collapses whitespace and keeps at most `HINT_MAX_CHARS` characters.
 pub fn normalize_hint(hint: &str) -> String {
     crate::text::normalize(hint).chars().take(HINT_MAX_CHARS).collect()
+}
+
+/// Most glossary terms kept; later ones are dropped.
+pub const GLOSSARY_MAX_TERMS: usize = 50;
+/// Shortest and longest glossary term kept, in characters (the learner's name limits).
+pub const GLOSSARY_TERM_CHARS: std::ops::RangeInclusive<usize> = 2..=48;
+
+/// Collapses whitespace in each term, then keeps the first `GLOSSARY_MAX_TERMS` terms of 2 to 48
+/// characters, without a repeat that differs only in case.
+pub fn clean_glossary<S: AsRef<str>>(terms: &[S]) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::new();
+    for term in terms.iter().map(|term| crate::text::normalize(term.as_ref())) {
+        if GLOSSARY_TERM_CHARS.contains(&term.chars().count()) && !kept.iter().any(|seen| seen.to_lowercase() == term.to_lowercase()) {
+            kept.push(term);
+        }
+        if kept.len() == GLOSSARY_MAX_TERMS {
+            break;
+        }
+    }
+    kept
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_glossary_is_trimmed_collapsed_deduplicated_and_capped() {
+        let long = "x".repeat(49);
+        let terms = ["  Kylian \n Mbappé ", "", "   ", "A", "MBAPPÉ", "kylian mbappé", "Yhwach", &long, "Ab"];
+        assert_eq!(clean_glossary(&terms), ["Kylian Mbappé", "MBAPPÉ", "Yhwach", "Ab"]);
+        let many: Vec<String> = (0..80).map(|i| format!("Term {i}")).collect();
+        let kept = clean_glossary(&many);
+        assert_eq!((kept.len(), kept[49].as_str()), (50, "Term 49"));
+    }
 }

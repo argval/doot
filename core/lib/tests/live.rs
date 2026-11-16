@@ -118,7 +118,7 @@ fn run_provider(wav: &str, src: &str, dst: Option<&str>, silence_gate: bool, pro
                 }
             }
             // Only a host with a speaker model adds speakers. These tests have none.
-            CaptionEvent::Speaker { .. } => {}
+            CaptionEvent::Speaker { .. } | CaptionEvent::Context { .. } => {}
             CaptionEvent::Status { message } => statuses.push(message),
             CaptionEvent::Error { message } => panic!("engine error: {message}"),
         }

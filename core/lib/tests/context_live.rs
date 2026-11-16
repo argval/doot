@@ -5,7 +5,7 @@
 //! Run with: cargo test -p doot-core --test context_live -- --ignored --nocapture
 
 use doot_core::Secret;
-use doot_core::context::{GeminiText, TextError, TextModel, spawn_with_deadline};
+use doot_core::context::{GeminiText, Lookup, TextError, TextModel, spawn_with_deadline};
 use std::time::{Duration, Instant};
 
 /// Passes calls to `GeminiText` and prints how long they took and what came back
@@ -24,9 +24,10 @@ impl Drop for CutShort {
 }
 
 impl TextModel for Logged {
-    async fn generate(&self, system: &str, prompt: &str) -> Result<String, TextError> {
+    async fn generate(&self, system: &str, prompt: &str, search: bool) -> Result<String, TextError> {
         let mut guard = CutShort(Some(Instant::now()));
-        let result = self.0.generate(system, prompt).await;
+        let result = self.0.generate(system, prompt, search).await;
+        println!("search: {search}");
         println!("call took {:?}: {result:?}", guard.0.take().unwrap().elapsed());
         result
     }
@@ -41,7 +42,7 @@ async fn the_learner_fixes_a_misspelled_name_with_the_real_model() {
     if let Ok(name) = std::env::var("CONTEXT_MODEL") {
         model = model.with_endpoint(format!("https://generativelanguage.googleapis.com/v1beta/models/{name}:generateContent"));
     }
-    let (handle, mut learned) = spawn_with_deadline(Logged(model), "", "en", Duration::from_secs(20));
+    let (handle, mut learned) = spawn_with_deadline(Logged(model), "", &[], "en", Duration::from_secs(20), Lookup::Off);
     handle.note_final("", "Kilian Embappe scores again for Real Madrid.");
     handle.note_final("", "That is his second goal tonight, and Embappe is on fire.");
 
@@ -54,4 +55,24 @@ async fn the_learner_fixes_a_misspelled_name_with_the_real_model() {
     println!("names: {:?}", learned.names);
     println!("applied: {}", learned.apply("Kilian Embappe scores again for Real Madrid."));
     assert!(learned.names.iter().any(|n| n.heard.contains("embappe")), "expected a fix for Embappe: {learned:?}");
+}
+
+/// One real lookup: the hint alone should bring the likely names. `NAME_SEARCH=1` tries Google
+/// Search first; a refused search falls back to a lookup without it (a second call).
+#[tokio::test]
+#[ignore = "calls the real Gemini API"]
+async fn a_hint_brings_likely_names() {
+    let _ = dotenvy::dotenv();
+    let key = std::env::var("GEMINI_API_KEY").expect("set GEMINI_API_KEY (a repo-root .env works)");
+    let lookup = if std::env::var("NAME_SEARCH").is_ok_and(|v| v == "1") { Lookup::WithSearch } else { Lookup::WithoutSearch };
+    let model = GeminiText::new(Secret::new(key));
+    let (_handle, mut learned) = spawn_with_deadline(Logged(model), "Arsenal vs Chelsea, Premier League", &[], "en", Duration::from_secs(20), lookup);
+    let learned = tokio::time::timeout(Duration::from_secs(35), learned.wait_for(|l| !l.likely.is_empty()))
+        .await
+        .expect("no likely names within 35 s (see the call lines above)")
+        .expect("the learner stopped")
+        .clone();
+    println!("search refused: {}", learned.search_refused);
+    println!("likely: {:?}", learned.likely);
+    println!("bias: {}", learned.speech_bias("", &[]));
 }

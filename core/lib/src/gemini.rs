@@ -7,6 +7,7 @@
 
 use crate::audio::{SAMPLE_RATE, rms};
 use crate::config::{EngineConfig, Secret};
+use crate::context::Learned;
 use crate::provider::{ProviderConnection, ProviderError, ProviderEvent, SpeechProvider, Timed};
 use crate::text::{append_committed, drop_source_leaks, merge_streaming, normalize, split_sentence, text_after_committed};
 use data_encoding::BASE64;
@@ -79,9 +80,9 @@ pub struct GeminiLive {
     model: String,
     /// Live Translate session handle. A reconnect with it continues the same session.
     resume: Arc<Mutex<Option<String>>>,
-    /// "What's playing?" hint for the setup's spelling bias. Empty = none.
-    hint: String,
-    /// The latest learned prompt (hint plus names). Empty = use the hint alone.
+    /// The spelling prompt before anything is learned: the hint and the glossary. Empty = none.
+    base: String,
+    /// The latest learned prompt (hint, glossary, and names). Empty = use `base`.
     learned: Mutex<String>,
     /// Audio a stalled session did not answer, for the next connection to send first.
     replay: Arc<Mutex<Vec<Timed>>>,
@@ -112,25 +113,19 @@ impl GeminiLive {
             target: config.dst_lang.clone(),
             model: config.model.clone().unwrap_or_else(|| default.into()),
             resume: Arc::default(),
-            hint: config.context_hint.clone(),
+            base: Learned::default().speech_bias(&config.context_hint, &config.glossary),
             learned: Mutex::default(),
             replay: Arc::default(),
             sent: Arc::default(),
         }
     }
 
-    /// The first message of a session, with the hint as spelling bias (doot's wording). A new
-    /// session also gets the learned names; a resumed one keeps the hint alone, as in doot.
+    /// The first message of a session, with the hint and glossary as spelling bias (doot's
+    /// wording). A new session also gets the learned names; a resumed one keeps the base prompt, as in doot.
     fn setup(&self, handle: Option<&str>) -> Value {
         let mut setup = self.setup_fields(handle);
         let learned = if handle.is_none() { lock(&self.learned).clone() } else { String::new() };
-        let prompt = if !learned.is_empty() {
-            learned
-        } else if !self.hint.is_empty() {
-            format!("The listener is watching or listening to: {}. Prefer these spellings.", self.hint)
-        } else {
-            String::new()
-        };
+        let prompt = if learned.is_empty() { self.base.clone() } else { learned };
         if !prompt.is_empty() {
             setup["setup"]["systemInstruction"] = json!({"parts": [{"text": prompt}]});
         }
@@ -976,6 +971,16 @@ pub(crate) mod tests {
         let instruction = |setup: Value| setup["setup"]["systemInstruction"]["parts"][0]["text"].as_str().map(String::from);
         assert_eq!(instruction(gemini.setup(None)).as_deref(), Some("Names heard so far: Mbappé. Prefer these spellings."));
         assert_eq!(instruction(gemini.setup(Some("h"))).as_deref(), Some("The listener is watching or listening to: La Liga. Prefer these spellings."));
+    }
+
+    #[test]
+    fn the_glossary_is_in_the_first_setup_and_in_a_resumed_one() {
+        let config = EngineConfig { glossary: vec!["Mbappé".into(), "Vinícius".into()], ..EngineConfig::new("es", None, Secret::new("k")) };
+        let instruction = |setup: Value| setup["setup"]["systemInstruction"]["parts"][0]["text"].as_str().map(String::from);
+        let expected = "Known names and terms: Mbappé, Vinícius. Prefer these spellings.";
+        let gemini = live(&config, "");
+        assert_eq!(instruction(gemini.setup(None)).as_deref(), Some(expected), "no hint and no learning");
+        assert_eq!(instruction(gemini.setup(Some("h"))).as_deref(), Some(expected));
     }
 
     #[test]

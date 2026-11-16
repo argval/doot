@@ -93,4 +93,12 @@ final class CaptionStoreTests: XCTestCase {
     XCTAssertEqual(store.lines[0].updatedAt, shown, "A label must not make a line live longer.")
     XCTAssertTrue(store.lines[0].faded)
   }
+
+  func testMenuLineForWhatNameLearningKnows() {
+    XCTAssertNil(SessionSnapshot.listeningTo(title: "", names: 0))
+    XCTAssertEqual(SessionSnapshot.listeningTo(title: "", names: 1), "Learned 1 name")
+    XCTAssertEqual(SessionSnapshot.listeningTo(title: "Frieren", names: 0), "Listening to: Frieren")
+    XCTAssertEqual(
+      SessionSnapshot.listeningTo(title: "Arsenal vs Chelsea", names: 28), "Listening to: Arsenal vs Chelsea · 28 names")
+  }
 }

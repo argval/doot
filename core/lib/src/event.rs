@@ -28,6 +28,9 @@ pub enum CaptionEvent {
     /// Who spoke a finished segment: 1 is the first voice heard in the session, 2 the next.
     /// Sent after the segment's final events, and only when the host's speaker model knows.
     Speaker { segment: u64, speaker: u8 },
+    /// What name learning knows: the program it guessed (or the hint) and how many names it
+    /// holds (heard and likely). Sent when either changes.
+    Context { title: String, names: u32 },
     Status { message: String },
     Error { message: String },
 }
