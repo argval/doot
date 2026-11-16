@@ -2,6 +2,7 @@ import type { ServerWebSocket } from "bun";
 import type { Db, User } from "./db.ts";
 import { access, type Access } from "./plans.ts";
 import { Refusal, UPSTREAMS, checkGeminiText, checkSarvamTranslate, isRoute, openLive, parseFrame, type LiveRules, type Route, type Upstreams } from "./relay.ts";
+import { createSignIn, type Google } from "./signin.ts";
 
 export type Keys = Partial<Record<Route, string>>;
 
@@ -9,6 +10,8 @@ export type ServerOptions = {
   db: Db;
   keys: Keys;
   upstreams?: Upstreams;
+  /** Sign in with Google. Without it, the sign-in calls answer 503 and only the admin makes tokens. */
+  google?: Google;
   port?: number;
   hostname?: string;
   now?: () => number;
@@ -113,6 +116,7 @@ export function createServer(options: ServerOptions) {
   /** The one live session of each user. */
   const lives = new Map<string, Live>();
   const textLimits = { gemini: limiter(10, 20, now), sarvam: limiter(30, 120, now) };
+  const signIn = options.google ? createSignIn(options.google, db, now) : null;
 
   /**
    * One relayed live session. It is `open` until `end`, which saves the usage and closes both sockets.
@@ -318,6 +322,22 @@ export function createServer(options: ServerOptions) {
     return new Response(reply.body, { status: reply.status, headers });
   }
 
+  /** The three sign-in calls. They take no session token: they are how a client gets one. */
+  async function auth(request: Request, url: URL): Promise<Response | null> {
+    const step = /^\/v1\/auth\/(google\/start|google\/callback|exchange)$/.exec(url.pathname)?.[1];
+    if (!step || request.method !== (step === "exchange" ? "POST" : "GET")) return null;
+    if (!signIn) return new Response("Sign-in is not set up on this server.", { status: 503 });
+    if (step === "google/start") {
+      const target = signIn.start(url.searchParams.get("challenge"));
+      return target ? Response.redirect(target, 302) : refuse(400, "bad_request", "The sign-in request is not valid.");
+    }
+    if (step === "google/callback") return new Response(null, { status: 302, headers: { Location: await signIn.callback(url.searchParams) } });
+    const body: unknown = await request.json().catch(() => null);
+    const { code, verifier } = typeof body === "object" && body !== null ? (body as Record<string, unknown>) : {};
+    const session = signIn.exchange(code, verifier);
+    return session ? Response.json(session, { headers: { "Cache-Control": "no-store" } }) : refuse(400, "bad_request", "The sign-in code is not valid. Sign in again.");
+  }
+
   const server = Bun.serve<Live>({
     port: options.port ?? 8787,
     hostname: options.hostname ?? "127.0.0.1",
@@ -337,6 +357,8 @@ export function createServer(options: ServerOptions) {
         const user = authed(request);
         return user ? account(user) : REFUSALS.unauthorized();
       }
+      const signedIn = await auth(request, url);
+      if (signedIn) return signedIn;
       if (path === "/v1/auth/signout" && request.method === "POST") {
         const token = bearer(request);
         if (token) db.revokeSession(token);

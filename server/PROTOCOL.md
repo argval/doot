@@ -6,7 +6,18 @@ The relay forwards each provider's messages in both directions. So each speech s
 
 ## Credential
 
-Every request carries `Authorization: Bearer <session token>`. A token looks like `doot_…`. The server never accepts a token in a URL.
+Every request carries `Authorization: Bearer <session token>`. A token looks like `doot_…`. The server never accepts a token in a URL. Only the sign-in calls and `/healthz` take no token.
+
+## Sign in with Google
+
+The server does the Google part, so the app never holds a Google credential. The app proves that it started the sign-in with a secret called the verifier (the PKCE method, S256).
+
+1. The app makes a `verifier`: 32 random bytes in base64url without padding. The `challenge` is the SHA-256 of the verifier, in base64url without padding (43 characters).
+2. The app opens `GET /v1/auth/google/start?challenge=<challenge>` in a browser window. The server answers 302 to Google. A challenge of another shape gets 400 `bad_request`.
+3. Google sends the browser to `GET /v1/auth/google/callback`. The server gets the user's verified email from Google. Then it answers 302 to `doot://auth?code=<one-time code>`, or to `doot://auth?error=access_denied` (the user said no) or `doot://auth?error=failed` (all other problems).
+4. The app calls `POST /v1/auth/exchange` with `{"code":"…","verifier":"…"}`. The answer is `{"token":"doot_…","email":"…"}`. A code that is wrong, used, or older than 2 minutes, or a verifier that does not match, gets 400 `bad_request`. A code works one time, also when the verifier was wrong.
+
+A sign-in must reach step 3 in 10 minutes. An account is the verified email. A server without the Google settings answers 503 to these calls.
 
 ## Live endpoints (WebSocket)
 
@@ -47,8 +58,6 @@ Limits:
 | `GET /v1/account` | `{ email, plan, status, periodEnd, allowanceSeconds, usedSeconds, access }`. `access` is `ok`, `no_plan`, or `minutes_used_up`. |
 | `POST /v1/auth/signout` | 204. The token stops working. |
 | `GET /healthz` | `ok`, without a token. |
-
-Sign-in is not in this version.
 
 ## Refusals before the upgrade, and for HTTP calls
 

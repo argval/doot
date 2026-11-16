@@ -4,7 +4,7 @@ The server for Doot accounts. It holds the Gemini, Sarvam, and OpenAI keys, so t
 
 [PROTOCOL.md](PROTOCOL.md) is the contract between the app and this server.
 
-**Status (2026-11-16):** phase 1 of the credits plan. The relay, the metering, the plan rules, and the admin commands are built and tested against fake providers. **Not built yet:** sign-in, payments, and deployment. **Not checked:** a run against the real Gemini, Sarvam, or OpenAI services. The app does not use this server yet.
+**Status (2026-11-16):** phase 1 of the credits plan. The relay, the metering, the plan rules, sign in with Google, and the admin commands are built and tested against fake providers and a fake Google. **Not built yet:** payments and deployment. **Not checked:** a run against the real Gemini, Sarvam, or OpenAI services, and a sign-in with the real Google. The app does not use this server yet.
 
 ## Run it
 
@@ -23,7 +23,7 @@ The server speaks plain HTTP. In production, put it behind a host that adds HTTP
 
 ## Accounts
 
-There is no sign-in and no payment yet. The operator makes test accounts with the admin commands, on the machine that holds the database:
+A user signs in with Google (see the next section). There is no payment yet, so the operator gives each account its plan with the admin commands, on the machine that holds the database. The admin can also make a token without a sign-in:
 
 ```sh
 bun run admin plan you@example.com beta --days 30 --minutes 300   # make the account and give it a plan
@@ -40,6 +40,17 @@ Check an account with the token:
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8787/v1/account
 ```
 
+## Sign in with Google
+
+The steps of a sign-in are in [PROTOCOL.md](PROTOCOL.md). To turn it on, make an OAuth client one time:
+
+1. Open the [Google Cloud console](https://console.cloud.google.com/apis/credentials), make a project, and set up the OAuth consent screen. The server asks only for the `openid` and `email` scopes.
+2. Make an OAuth client ID of the type **Web application** (not "Desktop": the server holds the secret, the app does not).
+3. Add the authorized redirect URI `<PUBLIC_URL>/v1/auth/google/callback`. For a local run this is `http://localhost:8787/v1/auth/google/callback`.
+4. Put the client ID, the client secret, and `PUBLIC_URL` in `.env`.
+
+A sign-in makes the account if it is new. A new account has no plan.
+
 ## Checks
 
 ```sh
@@ -55,15 +66,18 @@ The tests start a fake provider on a local port. They make no call to a real ser
 | `src/plans.ts` | The plans, the subscription states, and the rule that decides access. |
 | `src/db.ts` | The SQLite tables: users, sessions (token hashes), subscriptions, usage. |
 | `src/relay.ts` | What a client may send to each provider, and how much audio a message holds. No network code. |
+| `src/signin.ts` | Sign in with Google: the three steps, the waiting sign-ins, and the check of Google's answer. |
 | `src/server.ts` | The HTTP and WebSocket server: accounts, the live relay, the text relay, the limits. |
 | `src/main.ts` | Reads the environment and starts the server. |
 | `src/admin.ts` | The admin commands. |
 
 ## Known limits
 
-- **One process.** The live sessions and the call limits are in memory. SQLite is one file. This is enough for hundreds of users. More than one server needs a shared store.
+- **One process.** The live sessions, the call limits, and the sign-ins that wait are in memory. SQLite is one file. This is enough for hundreds of users. More than one server needs a shared store.
 - **No database migrations.** The tables are created if they are missing. The first change to a table after launch needs a migration step.
 - **A crash loses up to 15 seconds of usage** for each open session, because usage is saved at that interval.
+- **A session token does not expire.** Sign-out ends it. There is no "sign out everywhere" yet.
+- **The sign-in start has no call limit for each address.** At most 10,000 sign-ins can wait at one time; more are refused until the old ones are 10 minutes old. Phase 5 adds a limit at the host.
 - **Model names are fixed in `src/relay.ts`.** When a provider renames a model, change the list and the app together.
 - **Google Search for name lists is refused.** Google bills each search, and no plan covers it yet.
 - **`past_due` gives no access.** Payments (phase 4) will decide if a failed payment gets some days of grace.
