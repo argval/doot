@@ -20,8 +20,8 @@ let clock: number;
 let server: ReturnType<typeof createServer>;
 let token: string;
 let userId: string;
-/** A stand-in for the Polar API. `subscriptions` is what it knows; `fail` makes each call answer 500. */
-let polar: { subscriptions: Map<string, Remote>; seen: Seen[]; fail: boolean; server: Bun.Server<undefined> };
+/** A stand-in for the Polar API. `subscriptions` is what it knows; `fail` makes each call answer 500; `broken` makes a list answer 200 with bad JSON. */
+let polar: { subscriptions: Map<string, Remote>; seen: Seen[]; fail: boolean; broken: boolean; server: Bun.Server<undefined> };
 
 /** A Polar subscription of the test user, one day into a 30-day period. */
 const subscription = (changes: Remote = {}): Remote => ({
@@ -47,16 +47,20 @@ beforeEach(() => {
     subscriptions,
     seen,
     fail: false,
+    broken: false,
     server: Bun.serve({
       port: 0,
       async fetch(request) {
-        const path = new URL(request.url).pathname;
+        const url = new URL(request.url);
+        const path = url.pathname;
         seen.push({ method: request.method, path, headers: request.headers, body: request.method === "POST" ? await request.json() : null });
         if (polar.fail) return new Response("down", { status: 500 });
         if (path === "/v1/checkouts/") return Response.json({ url: "https://polar.example/checkout/1" }, { status: 201 });
         if (path === "/v1/customer-sessions/") return subscriptions.size ? Response.json({ customer_portal_url: "https://polar.example/portal/1" }, { status: 201 }) : Response.json({ error: "ResourceNotFound" }, { status: 404 });
-        const found = subscriptions.get(path.replace("/v1/subscriptions/", ""));
-        return found ? Response.json(found) : Response.json({ error: "ResourceNotFound" }, { status: 404 });
+        if (path !== "/v1/subscriptions/") return Response.json({ error: "ResourceNotFound" }, { status: 404 });
+        if (polar.broken) return new Response("{", { headers: { "content-type": "application/json" } });
+        const customer = url.searchParams.get("external_customer_id");
+        return Response.json({ items: [...subscriptions.values()].filter((item) => (item.customer as { external_id: string }).external_id === customer), pagination: {} });
       },
     }),
   };
@@ -88,10 +92,13 @@ function deliver(event: unknown, key: Buffer = Buffer.from(SECRET.slice(6), "bas
   return fetch(`${server.url}/v1/billing/webhook`, { method: "POST", headers: { "webhook-id": "msg_1", "webhook-timestamp": timestamp, "webhook-signature": `v1,${signature}` }, body });
 }
 
+/** The webhook Polar sends for a subscription: the event names it and its customer. */
+const eventFor = (remote: Remote, type = "subscription.updated") => ({ type, data: { id: remote.id, customer: remote.customer } });
+
 /** Sets what Polar knows about a subscription, then delivers the webhook for it. */
 async function polarSays(remote: Remote, type = "subscription.updated"): Promise<number> {
   polar.subscriptions.set(String(remote.id), remote);
-  return (await deliver({ type, data: { id: remote.id } })).status;
+  return (await deliver(eventFor(remote, type))).status;
 }
 
 test("the checkout asks Polar for a page for this user and plan", async () => {
@@ -146,18 +153,19 @@ test("a new period starts the count of minutes again", async () => {
   expect(await account()).toMatchObject({ usedSeconds: 0, access: "ok", periodEnd: new Date(clock + 30 * DAY).toISOString() });
 });
 
-test("the server reads the subscription from Polar, so an old or repeated webhook changes nothing", async () => {
+test("the server reads the subscriptions from Polar, so an old or repeated webhook changes nothing", async () => {
   await polarSays(subscription());
   await polarSays(subscription({ status: "canceled" }));
   // Polar sends an older "active" event late. What Polar knows now is still "canceled".
-  expect((await deliver({ type: "subscription.active", data: { id: SUB, status: "active" } })).status).toBe(202);
-  expect((await deliver({ type: "subscription.active", data: { id: SUB, status: "active" } })).status).toBe(202);
+  const late = { type: "subscription.active", data: { id: SUB, status: "active", customer: { external_id: userId } } };
+  expect((await deliver(late)).status).toBe(202);
+  expect((await deliver(late)).status).toBe(202);
   expect(await account()).toMatchObject({ status: "revoked", access: "no_plan" });
 });
 
 test("a webhook with a wrong signature or an old timestamp is refused and changes nothing", async () => {
   polar.subscriptions.set(SUB, subscription());
-  const event = { type: "subscription.active", data: { id: SUB } };
+  const event = eventFor(subscription(), "subscription.active");
   expect((await deliver(event, Buffer.from("another key"))).status).toBe(403);
   expect((await deliver(event, undefined, clock - 301_000)).status).toBe(403);
   expect((await deliver(event, undefined, clock + 301_000)).status).toBe(403);
@@ -169,35 +177,53 @@ test("a webhook with a wrong signature or an old timestamp is refused and change
   expect((await account()).plan).toBe("plus");
 });
 
-test("a webhook is answered with 500 when Polar cannot be read, so Polar sends it again", async () => {
+test("a webhook is answered with 500 when Polar cannot be read or sends a broken answer, so Polar sends it again", async () => {
   polar.subscriptions.set(SUB, subscription());
+  const event = eventFor(subscription(), "subscription.active");
   polar.fail = true;
-  expect((await deliver({ type: "subscription.active", data: { id: SUB } })).status).toBe(500);
-  expect((await account()).plan).toBeNull();
+  expect((await deliver(event)).status).toBe(500);
   polar.fail = false;
-  expect((await deliver({ type: "subscription.active", data: { id: SUB } })).status).toBe(202);
+  polar.broken = true;
+  expect((await deliver(event)).status).toBe(500);
+  expect((await account()).plan).toBeNull();
+  polar.broken = false;
+  expect((await deliver(event)).status).toBe(202);
   expect((await account()).plan).toBe("plus");
 });
 
-test("only the subscription that gave the access can take it away", async () => {
+test("with two subscriptions, the account follows the better one in any order", async () => {
+  await polarSays(subscription({ id: OTHER_SUB, product_id: PRO }));
+  await polarSays(subscription()); // Plus arrives last, but Pro gives more minutes
+  expect(await account()).toMatchObject({ plan: "pro", status: "active" });
+  await polarSays(subscription({ status: "canceled" }), "subscription.revoked");
+  expect(await account()).toMatchObject({ plan: "pro", status: "active", access: "ok" });
+  await polarSays(subscription({ id: OTHER_SUB, product_id: PRO, status: "past_due" }));
+  expect(await account()).toMatchObject({ plan: "pro", status: "past_due" }); // a failed payment is better than an ended plan: it can be repaired
+});
+
+test("a subscription that gives no access does not end a free plan from the admin", async () => {
   db.setSubscription(userId, { plan: "beta", status: "active", allowanceMs: 60_000, periodStart: NOW - DAY, periodEnd: NOW + DAY, billingId: null });
   await polarSays(subscription({ status: "incomplete" })); // the first payment is not done
   await polarSays(subscription({ status: "incomplete_expired" })); // the user left the checkout
   expect(await account()).toMatchObject({ plan: "beta", access: "ok" });
-
   await polarSays(subscription());
-  await polarSays(subscription({ id: OTHER_SUB, status: "canceled" }));
-  expect(await account()).toMatchObject({ plan: "plus", status: "active", access: "ok" });
+  expect(await account()).toMatchObject({ plan: "plus", status: "active" });
+});
+
+test("a paid subscription stays managed after its period end until Polar says it ended", async () => {
+  await polarSays(subscription());
+  clock = NOW + 30 * DAY; // the period ended, and the renewal webhook is late
+  expect((await account()).plans).toEqual([]);
+  expect(await refusal(await post("/v1/billing/checkout", { plan: "pro" }))).toEqual([400, "bad_request"]);
 });
 
 test("webhooks that are not about a Doot subscription are accepted and ignored", async () => {
-  expect((await deliver({ type: "order.paid", data: { id: SUB } })).status).toBe(202);
-  expect((await deliver({ type: "subscription.active", data: { id: "../customers" } })).status).toBe(202);
+  expect((await deliver({ type: "order.paid", data: { customer: { external_id: userId } } })).status).toBe(202);
+  expect((await deliver({ type: "subscription.active", data: { id: SUB } })).status).toBe(202);
+  expect((await deliver({ type: "subscription.active", data: { id: SUB, customer: { external_id: "not-a-user" } } })).status).toBe(202);
   expect(polar.seen).toEqual([]);
   expect(await polarSays(subscription({ id: OTHER_SUB, product_id: "33333333-3333-4333-8333-333333333333" }))).toBe(202); // a product that is not a plan
-  expect(await polarSays(subscription({ customer: { external_id: "not-a-user" } }))).toBe(202);
   expect(await polarSays(subscription({ current_period_end: null }))).toBe(202);
-  expect((await deliver({ type: "subscription.active", data: { id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc" } })).status).toBe(202); // Polar answers 404
   expect((await account()).plan).toBeNull();
 });
 

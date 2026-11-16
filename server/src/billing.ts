@@ -1,6 +1,6 @@
 // Payments with Polar (polar.sh). Polar sells the plans and sends a webhook for each change.
-// A webhook only says which subscription changed. The server then reads that subscription
-// from Polar, so repeated webhooks and webhooks in the wrong order do no harm.
+// A webhook only says which customer changed. The server then reads all subscriptions of that
+// customer from Polar, so repeated webhooks and webhooks in the wrong order do no harm.
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { Db, User } from "./db.ts";
 import { PLANS, isPlanId, type PlanId, type Subscription, type SubscriptionStatus } from "./plans.ts";
@@ -22,7 +22,6 @@ const API_VERSION = "2026-10";
 const TIMEOUT_MS = 8_000;
 /** A webhook with a timestamp further than this from the server clock is refused. */
 const TOLERANCE_S = 300;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const UNAVAILABLE: Billed = { error: "upstream_unavailable", message: "Payments are not available. Try again." };
 
 /**
@@ -47,12 +46,20 @@ function statusOf(status: unknown, cancelAtPeriodEnd: boolean): SubscriptionStat
 }
 
 /**
- * True for a Polar subscription that still lives. The user changes it in Polar's portal.
- * Such an account cannot buy a second subscription, which would bill it two times.
+ * True for a Polar subscription that Polar has not ended. The user changes it in Polar's portal.
+ * Such an account cannot buy a second subscription, which would bill it two times. A period end
+ * alone does not end it: the renewal webhook can come late.
  */
-function managed(subscription: Subscription | null, now: number): boolean {
-  if (!subscription?.billingId) return false;
-  return subscription.status === "past_due" || (subscription.status !== "revoked" && now < subscription.periodEnd);
+function managed(subscription: Subscription | null): boolean {
+  return Boolean(subscription?.billingId) && subscription?.status !== "revoked";
+}
+
+/** Paid subscriptions first, then `past_due`, then ended ones. */
+const RANK: Record<SubscriptionStatus, number> = { active: 0, canceled_until_period_end: 0, past_due: 1, revoked: 2 };
+
+/** The order that picks the subscription an account follows: rank, then more minutes, then the later period end, then the id. */
+function better(a: Subscription, b: Subscription): number {
+  return RANK[a.status] - RANK[b.status] || b.allowanceMs - a.allowanceMs || b.periodEnd - a.periodEnd || (a.billingId ?? "").localeCompare(b.billingId ?? "");
 }
 
 /** The checkout, the portal, the plans for sale, and the webhook that keeps subscriptions current. */
@@ -68,8 +75,11 @@ export function createBilling(polar: Polar, db: Db, now: () => number) {
       const headers: Record<string, string> = { authorization: `Bearer ${polar.accessToken}`, "polar-version": API_VERSION };
       if (body) headers["content-type"] = "application/json";
       const reply = await fetch(`${polar.api}${path}`, { method, headers, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(TIMEOUT_MS) });
-      const json: unknown = await reply.json().catch(() => null);
-      return { status: reply.status, body: typeof json === "object" && json !== null ? (json as Record<string, unknown>) : {} };
+      if (!reply.ok) return { status: reply.status, body: {} };
+      // A body that stalls or is not a JSON object is a failed call, not an empty answer.
+      const json: unknown = await reply.json();
+      if (typeof json !== "object" || json === null) throw new TypeError("the answer is not a JSON object");
+      return { status: reply.status, body: json as Record<string, unknown> };
     } catch (error) {
       console.warn(`polar: ${method} failed: ${error instanceof Error ? error.name : "unknown error"}`);
       return null;
@@ -98,40 +108,46 @@ export function createBilling(polar: Polar, db: Db, now: () => number) {
     });
   }
 
-  /**
-   * Writes the state of one Polar subscription to its Doot account. A change that takes access
-   * away counts only for the subscription that gave the access, so another subscription of the
-   * same user (or a plan from the admin) is not ended by it.
-   */
-  function apply(remote: Record<string, unknown>): void {
-    const { id, status, product_id: product, cancel_at_period_end: cancels, current_period_start: start, current_period_end: end } = remote;
-    const externalId = (remote.customer as { external_id?: unknown } | null | undefined)?.external_id;
-    const user = typeof externalId === "string" ? db.userById(externalId) : null;
+  /** The Doot form of one Polar subscription. `null` for another product, a bad period, or a status that changes nothing. */
+  function fromPolar(remote: unknown): Subscription | null {
+    if (typeof remote !== "object" || remote === null) return null;
+    const { id, status, product_id: product, cancel_at_period_end: cancels, current_period_start: start, current_period_end: end } = remote as Record<string, unknown>;
     const plan = (Object.keys(polar.products) as PlanId[]).find((key) => polar.products[key] === product);
+    const mapped = statusOf(status, cancels === true);
     const periodStart = Date.parse(String(start));
     const periodEnd = Date.parse(String(end));
-    if (typeof id !== "string" || !user || !plan || !(periodEnd > periodStart)) return console.warn(`polar: subscription ${String(id)} is not for a Doot account and plan`);
-    const mapped = statusOf(status, cancels === true);
-    if (!mapped) return;
-    const paid = mapped === "active" || mapped === "canceled_until_period_end";
-    if (!paid && db.subscription(user.id)?.billingId !== id) return;
-    db.setSubscription(user.id, { plan, status: mapped, allowanceMs: PLANS[plan].minutes * 60_000, periodStart, periodEnd, billingId: id });
-    console.log(`polar: user ${user.id} plan ${plan} is ${mapped}`);
+    if (typeof id !== "string" || !plan || !mapped || !(periodEnd > periodStart)) return null;
+    return { plan, status: mapped, allowanceMs: PLANS[plan].minutes * 60_000, periodStart, periodEnd, billingId: id };
   }
 
-  /** Reads one subscription from Polar and applies it. `false` when the read failed and Polar must send the webhook again. */
-  async function sync(id: string): Promise<boolean> {
-    const reply = await call("GET", `/v1/subscriptions/${id}`);
-    if (reply?.status === 404) return true;
-    if (reply?.status !== 200) return false;
-    apply(reply.body);
+  /**
+   * Reads all subscriptions of one account from Polar and keeps the best one (see `better`).
+   * A free plan from the admin that still runs is not ended by a subscription that gives no access.
+   * `false` when the read failed and Polar must send the webhook again.
+   */
+  async function sync(userId: string): Promise<boolean> {
+    const user = db.userById(userId);
+    if (!user) {
+      console.warn("polar: a webhook for a customer that is not a Doot account");
+      return true;
+    }
+    // ponytail: the first 100 subscriptions only. Polar allows one live subscription for each customer by default.
+    const reply = await call("GET", `/v1/subscriptions/?${new URLSearchParams({ external_customer_id: user.id, limit: "100" })}`);
+    if (reply?.status !== 200 || !Array.isArray(reply.body.items)) return false;
+    const best = reply.body.items.map(fromPolar).filter((item) => item !== null).sort(better)[0];
+    if (!best) return true;
+    const current = db.subscription(user.id);
+    const free = current?.billingId === null && current.status === "active" && now() < current.periodEnd;
+    if (free && RANK[best.status] > 0) return true;
+    db.setSubscription(user.id, best);
+    console.log(`polar: user ${user.id} plan ${best.plan} is ${best.status}`);
     return true;
   }
 
   return {
     /** The plans this user can buy now. Empty for an account that already pays for one. */
     plans(user: User) {
-      if (managed(db.subscription(user.id), now())) return [];
+      if (managed(db.subscription(user.id))) return [];
       // `price` is `null` until the prices are decided. The checkout page shows the price.
       return (Object.keys(polar.products) as PlanId[]).map((id) => ({ id, name: PLANS[id].name, minutes: PLANS[id].minutes, price: null }));
     },
@@ -140,7 +156,7 @@ export function createBilling(polar: Polar, db: Db, now: () => number) {
     async checkout(user: User, plan: unknown): Promise<Billed> {
       const product = typeof plan === "string" && isPlanId(plan) ? polar.products[plan] : undefined;
       if (!product) return { error: "bad_request", message: "This plan is not for sale." };
-      if (managed(db.subscription(user.id), now())) return { error: "bad_request", message: "This account already has a plan. Use Manage plan to change it." };
+      if (managed(db.subscription(user.id))) return { error: "bad_request", message: "This account already has a plan. Use Manage plan to change it." };
       return page(await call("POST", "/v1/checkouts/", { products: [product], external_customer_id: user.id, customer_email: user.email }), "url");
     },
 
@@ -154,15 +170,16 @@ export function createBilling(polar: Polar, db: Db, now: () => number) {
     /** Handles one webhook. Returns the HTTP status: 202 (done, or not about a subscription), 403 (bad signature), 500 (send it again). */
     async webhook(headers: Headers, body: string): Promise<number> {
       if (!signed(headers, body)) return 403;
-      let event: { type?: unknown; data?: { id?: unknown } | null } | null;
+      let event: { type?: unknown; data?: { customer?: { external_id?: unknown } | null } | null } | null;
       try {
         event = JSON.parse(body);
       } catch {
         return 202;
       }
-      const id = typeof event?.type === "string" && event.type.startsWith("subscription.") ? event.data?.id : null;
-      if (typeof id !== "string" || !UUID.test(id)) return 202;
-      const done = queue.then(() => sync(id));
+      // The signature proves that Polar sent the customer's external id: the Doot user id from the checkout.
+      const userId = typeof event?.type === "string" && event.type.startsWith("subscription.") ? event.data?.customer?.external_id : null;
+      if (typeof userId !== "string" || !userId) return 202;
+      const done = queue.then(() => sync(userId));
       queue = done.catch(() => undefined);
       return (await done.catch(() => false)) ? 202 : 500;
     },

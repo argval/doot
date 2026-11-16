@@ -58,7 +58,7 @@ A sign-in makes the account if it is new. A new account has no plan. The account
 Set it up in the Polar **sandbox** first (no real money):
 
 1. In the [sandbox dashboard](https://sandbox.polar.sh), make an organization and one product for each plan to sell (Plus, Pro) with a monthly recurring price. Copy each product ID.
-2. Make an organization access token with the scopes `checkouts:write`, `customer_sessions:write`, and `subscriptions:read`.
+2. Make an organization access token with the scopes `checkouts:write`, `customer_sessions:write`, and `subscriptions:read`. Keep **Organization Settings → Subscriptions → Allow multiple subscriptions** off (the default), so Polar refuses a second live subscription for one customer.
 3. Add a webhook endpoint with the URL `<PUBLIC_URL>/v1/billing/webhook`, the format "Raw", and all `subscription.*` events. Copy its secret. Polar must reach this URL, so a local server needs a tunnel.
 4. Put the token, the secret, the product IDs, and `POLAR_SANDBOX=1` in `.env`.
 5. Buy a plan with a [test card](https://docs.stripe.com/testing#cards) and check the account with `bun run admin show <email>`.
@@ -74,6 +74,8 @@ How a subscription at Polar becomes the account's state:
 | `past_due` | `past_due` | no |
 | `canceled`, `unpaid`, `incomplete_expired`, `paused` | `revoked` | no |
 | `incomplete` (the first payment is not done) | no change | |
+
+A webhook only tells the server which customer changed. The server then reads all subscriptions of that customer from Polar and follows the best one: one with access first, then a failed payment, then an ended one; among equals, the plan with more minutes. A subscription without access does not end a free plan from the admin that still runs.
 
 The minutes of a plan are in `src/plans.ts`. The price is in Polar.
 
@@ -112,4 +114,5 @@ The tests start a fake provider on a local port. They make no call to a real ser
 - **A period that ends during a live session does not end the session.** The next session is refused. The same is true for a plan that is refunded or upgraded during a session.
 - **A change of plan in the middle of a period** keeps the minutes already used in that period, unless Polar starts a new period.
 - **The webhook check is not proven against a real Polar delivery.** It follows the Standard Webhooks rules and accepts both key forms that Polar's documentation describes. The sandbox purchase in step 5 proves it.
-- **A webhook is handled one at a time**, and each one reads the subscription from Polar. This is slow for a burst of many webhooks, and correct.
+- **A webhook is handled one at a time**, and each one reads the customer's subscriptions from Polar (the first 100). This is slow for a burst of many webhooks, and correct.
+- **Two checkout pages can open at the same time** for one account before the first payment arrives. Polar refuses the second live subscription (see the setup step 2). A plan that Polar has not ended counts as live also after its period end, because the renewal webhook can come late.
