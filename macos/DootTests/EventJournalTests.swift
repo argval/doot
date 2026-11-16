@@ -17,7 +17,7 @@ final class EventJournalTests: XCTestCase {
       }
       XCTAssertEqual(journal.captionLag.count, 0)
       XCTAssertTrue(journal.isCue(segment: 1))
-      journal.onEvent(event: .sourcePartial(segment: 2, text: "speech"))
+      journal.onEvent(event: .sourcePartial(segment: 2, committed: "", tentative: "speech"))
       XCTAssertEqual(journal.captionLag.count, 1)
       try journal.verify()
     }
@@ -32,7 +32,7 @@ final class EventJournalTests: XCTestCase {
 
   func testLiveRevisionsThenFinalTranslationPass() throws {
     let journal = EventJournal { _ in }
-    journal.onEvent(event: .sourcePartial(segment: 7, text: "hello"))
+    journal.onEvent(event: .sourcePartial(segment: 7, committed: "", tentative: "hello"))
     journal.onEvent(
       event: .translation(
         segment: 7, committed: "", tentative: "Hallo", status: .tentative, revision: 1))
@@ -76,7 +76,7 @@ final class EventJournalTests: XCTestCase {
   /// A segment may end with a source final and no translation. The quiet interval ends the wait.
   func testSegmentWithSourceFinalAndNoTranslationCompletesAfterQuiet() {
     let journal = EventJournal { _ in }
-    journal.onEvent(event: .sourcePartial(segment: 1, text: "hello"))
+    journal.onEvent(event: .sourcePartial(segment: 1, committed: "", tentative: "hello"))
     journal.onEvent(event: .sourceFinal(segment: 1, text: "hello there"))
     XCTAssertTrue(journal.isComplete(quiet: 0))
     XCTAssertFalse(journal.isComplete(quiet: 60))
@@ -84,7 +84,7 @@ final class EventJournalTests: XCTestCase {
 
   func testSegmentWithoutSourceFinalIsNeverComplete() {
     let journal = EventJournal { _ in }
-    journal.onEvent(event: .sourcePartial(segment: 1, text: "hello"))
+    journal.onEvent(event: .sourcePartial(segment: 1, committed: "", tentative: "hello"))
     XCTAssertFalse(journal.isComplete(quiet: 0))
     journal.onEvent(event: .sourceFinal(segment: 2, text: "other"))
     XCTAssertFalse(journal.isComplete(quiet: 0))
@@ -93,7 +93,7 @@ final class EventJournalTests: XCTestCase {
   func testRejectsSkippedRevisionAndLatePartial() {
     let journal = EventJournal { _ in }
     journal.onEvent(event: .sourceFinal(segment: 1, text: "hello"))
-    journal.onEvent(event: .sourcePartial(segment: 1, text: "hello"))
+    journal.onEvent(event: .sourcePartial(segment: 1, committed: "", tentative: "hello"))
     journal.onEvent(
       event: .translation(
         segment: 1, committed: "Hallo", tentative: "", status: .final, revision: 2))
@@ -121,7 +121,7 @@ final class EventJournalTests: XCTestCase {
 /// Long sessions must not grow the journal's state or message list without bound.
 final class EventJournalBoundsTests: XCTestCase {
   private func complete(_ journal: EventJournal, _ id: UInt64) {
-    journal.onEvent(event: .sourcePartial(segment: id, text: "hi"))
+    journal.onEvent(event: .sourcePartial(segment: id, committed: "", tentative: "hi"))
     journal.onEvent(event: .sourceFinal(segment: id, text: "hi there"))
     journal.onEvent(
       event: .translation(segment: id, committed: "Hallo", tentative: "", status: .final, revision: 1))
@@ -137,7 +137,7 @@ final class EventJournalBoundsTests: XCTestCase {
 
   func testEvictedSegmentThatNeverFinishedKeepsCompletionFalse() {
     let journal = EventJournal { _ in }
-    journal.onEvent(event: .sourcePartial(segment: 1, text: "stuck"))
+    journal.onEvent(event: .sourcePartial(segment: 1, committed: "", tentative: "stuck"))
     for id in 2...700 { complete(journal, UInt64(id)) }
     XCTAssertFalse(journal.isComplete(quiet: 0))
   }
@@ -145,7 +145,7 @@ final class EventJournalBoundsTests: XCTestCase {
   func testLateEventForEvictedSegmentIsIgnored() throws {
     let journal = EventJournal { _ in }
     for id in 1...700 { complete(journal, UInt64(id)) }
-    journal.onEvent(event: .sourcePartial(segment: 1, text: "late"))
+    journal.onEvent(event: .sourcePartial(segment: 1, committed: "", tentative: "late"))
     XCTAssertLessThanOrEqual(journal.trackedSegmentCount, EventJournal.trackedSegments)
     try journal.verify()
   }

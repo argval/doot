@@ -27,18 +27,18 @@ final class LiveCaptureTests: XCTestCase {
     let now = AudioConvertHostTimeToNanos(AudioGetCurrentHostTime())
     journal.recordCapturedAudio([0, 0.001], nanoseconds: now - 2_000_000_000, sampleRate: 48_000)
     journal.recordCapturedAudio([0, 0.02], nanoseconds: now - 1_000_000_000, sampleRate: 48_000)
-    journal.onEvent(event: .sourcePartial(segment: 1, text: "hello"))
+    journal.onEvent(event: .sourcePartial(segment: 1, committed: "", tentative: "hello"))
     let delay = try XCTUnwrap(journal.firstSourceDelayMilliseconds)
     XCTAssertGreaterThan(delay, 900)
     XCTAssertLessThan(delay, 1_500)
-    journal.onEvent(event: .sourcePartial(segment: 1, text: "hello world"))
+    journal.onEvent(event: .sourcePartial(segment: 1, committed: "", tentative: "hello world"))
     XCTAssertEqual(journal.firstSourceDelayMilliseconds, delay)
     XCTAssertEqual(journal.captionLag.count, 1)
   }
 
   func testNoDelayWithoutCapturedAudio() {
     let journal = EventJournal { _ in }
-    journal.onEvent(event: .sourcePartial(segment: 1, text: "hello"))
+    journal.onEvent(event: .sourcePartial(segment: 1, committed: "", tentative: "hello"))
     XCTAssertNil(journal.firstSourceDelayMilliseconds)
   }
 }

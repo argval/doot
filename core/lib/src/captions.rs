@@ -5,7 +5,7 @@ use crate::config::EngineConfig;
 use crate::event::{CaptionEvent, TranslationStatus};
 use crate::history::{HistorySegment, HistoryWriter};
 use crate::provider::ProviderEvent;
-use crate::text::normalize;
+use crate::text::{normalize, stable_split};
 use std::collections::VecDeque;
 use tokio::time::Instant;
 
@@ -34,10 +34,33 @@ struct Waiting {
 
 struct Open {
     id: u64,
-    source: String,
-    translation: String,
+    source: Track,
+    translation: Track,
     revision: u32,
     start_ms: u64,
+}
+
+/// One text track (source or translation) of the open caption: the latest hypothesis and how
+/// it is shown, a stable prefix that only grows and a tentative tail.
+#[derive(Default)]
+struct Track {
+    heard: String,
+    stable: String,
+    tentative: String,
+}
+
+impl Track {
+    /// Takes a new hypothesis. True when the shown split changed. Empty or repeated text changes nothing.
+    fn hear(&mut self, text: &str) -> bool {
+        if text.is_empty() || text == self.heard {
+            return false;
+        }
+        let (stable, tentative) = stable_split(&self.heard, &self.stable, text);
+        self.heard = text.to_owned();
+        let changed = stable != self.stable || tentative != self.tentative;
+        (self.stable, self.tentative) = (stable, tentative);
+        changed
+    }
 }
 
 pub struct Captions {
@@ -78,7 +101,7 @@ impl Captions {
         let start_ms = self.started.elapsed().as_millis() as u64;
         self.open.get_or_insert_with(|| {
             *last_id += 1;
-            Open { id: *last_id, source: String::new(), translation: String::new(), revision: 0, start_ms }
+            Open { id: *last_id, source: Track::default(), translation: Track::default(), revision: 0, start_ms }
         })
     }
 
@@ -88,17 +111,16 @@ impl Captions {
             ProviderEvent::Partial { source, translation } => {
                 let translating = self.translating;
                 let open = self.open();
-                if !source.is_empty() && source != open.source {
-                    open.source.clone_from(&source);
-                    out.push(CaptionEvent::SourcePartial { segment: open.id, text: source });
+                if open.source.hear(&source) {
+                    let (committed, tentative) = (open.source.stable.clone(), open.source.tentative.clone());
+                    out.push(CaptionEvent::SourcePartial { segment: open.id, committed, tentative });
                 }
-                if translating && !translation.is_empty() && translation != open.translation {
-                    open.translation.clone_from(&translation);
+                if translating && open.translation.hear(&translation) {
                     open.revision += 1;
                     out.push(CaptionEvent::Translation {
                         segment: open.id,
-                        committed: String::new(),
-                        tentative: translation,
+                        committed: open.translation.stable.clone(),
+                        tentative: open.translation.tentative.clone(),
                         status: TranslationStatus::Tentative,
                         revision: open.revision,
                     });
@@ -124,14 +146,15 @@ impl Captions {
         self.close(segment, revision, source, translation, start_ms, end_ms)
     }
 
-    /// Finishes and saves a caption the provider left open, with the text it showed.
-    /// For a provider that ended without a Final, such as one that Stop gave up on.
+    /// Finishes and saves a caption the provider left open, with its latest text (a final
+    /// replaces the stable part too). For a provider that ended without a Final, such as one
+    /// that Stop gave up on.
     pub fn finish_open(&mut self) -> Vec<CaptionEvent> {
-        let Some(open) = self.open.take().filter(|o| !o.source.is_empty() || !o.translation.is_empty()) else {
+        let Some(open) = self.open.take().filter(|o| !o.source.heard.is_empty() || !o.translation.heard.is_empty()) else {
             return Vec::new();
         };
         let end_ms = self.ms(Instant::now());
-        self.close(open.id, open.revision + 1, open.source, open.translation, open.start_ms, end_ms)
+        self.close(open.id, open.revision + 1, open.source.heard, open.translation.heard, open.start_ms, end_ms)
     }
 
     /// A sound cue such as "[applause]": a finished segment with a new ID, shown in
@@ -144,7 +167,7 @@ impl Captions {
         }
         // The app drops a new segment with an ID below one it has shown, so an open
         // caption that showed nothing yet takes a new ID after the cue.
-        if self.open.as_ref().is_some_and(|o| o.source.is_empty() && o.translation.is_empty()) {
+        if self.open.as_ref().is_some_and(|o| o.source.heard.is_empty() && o.translation.heard.is_empty()) {
             self.open = None;
         }
         self.last_id += 1;
@@ -275,6 +298,14 @@ mod tests {
         CaptionEvent::Translation { segment, committed: committed.into(), tentative: tentative.into(), status, revision }
     }
 
+    fn live_translation(segment: u64, committed: &str, tentative: &str, revision: u32) -> CaptionEvent {
+        CaptionEvent::Translation { segment, committed: committed.into(), tentative: tentative.into(), status: TranslationStatus::Tentative, revision }
+    }
+
+    fn source(segment: u64, committed: &str, tentative: &str) -> CaptionEvent {
+        CaptionEvent::SourcePartial { segment, committed: committed.into(), tentative: tentative.into() }
+    }
+
     #[test]
     fn segments_get_ids_and_translations_get_growing_revisions() {
         let mut captions = Captions::new(&EngineConfig::new("es", Some("en".into()), Secret::new("k")));
@@ -282,7 +313,7 @@ mod tests {
         assert_eq!(captions.apply(partial("", "Hello")), vec![translation(1, "Hello", Tentative, 1)], "a translation can come first");
         assert_eq!(
             captions.apply(partial("Hola mundo", "Hello world")),
-            vec![CaptionEvent::SourcePartial { segment: 1, text: "Hola mundo".into() }, translation(1, "Hello world", Tentative, 2)]
+            vec![source(1, "", "Hola mundo"), live_translation(1, "Hello", " world", 2)]
         );
         assert!(captions.apply(partial("Hola mundo", "Hello world")).is_empty(), "unchanged text is not sent again");
         assert_eq!(
@@ -301,13 +332,45 @@ mod tests {
     #[test]
     fn transcription_only_sends_no_translation() {
         let mut captions = Captions::new(&EngineConfig::new("en", None, Secret::new("k")));
-        assert_eq!(captions.apply(partial("Hello", "ignored")), vec![CaptionEvent::SourcePartial { segment: 1, text: "Hello".into() }]);
+        assert_eq!(captions.apply(partial("Hello", "ignored")), vec![source(1, "", "Hello")]);
         assert_eq!(captions.apply(done("Hello.", "")), vec![CaptionEvent::SourceFinal { segment: 1, text: "Hello.".into() }]);
     }
 
     #[test]
+    fn live_text_shows_a_stable_prefix_that_only_grows_and_the_final_replaces_it() {
+        for translating in [false, true] {
+            let mut captions = Captions::new(&EngineConfig::new("es", translating.then(|| "en".to_owned()), Secret::new("k")));
+            // Each hypothesis goes to both tracks, so both get the same split.
+            let steps = [
+                ("Hola", "", "Hola", "the first hypothesis has nothing stable"),
+                ("Hola mundo", "Hola", " mundo", "growth: the agreed word becomes stable"),
+                ("Hola mundo que tal", "Hola mundo", " que tal", ""),
+                ("Hola mundo qué tal", "Hola mundo", " qué tal", "a revised tail stays tentative"),
+                ("Hola mando qué tal estás", "Hola mundo", " qué tal estás", "a revision inside the stable part does not shrink it"),
+            ];
+            for (revision, (text, committed, tentative, why)) in (1..).zip(steps) {
+                let mut expected = vec![source(1, committed, tentative)];
+                if translating {
+                    expected.push(live_translation(1, committed, tentative, revision));
+                }
+                assert_eq!(captions.apply(partial(text, text)), expected, "{why} (translating: {translating})");
+            }
+            assert!(captions.apply(partial("Hola mando qué tal estás", "Hola mando qué tal estás")).is_empty(), "an unchanged repeat sends nothing");
+            let mut expected = vec![CaptionEvent::SourceFinal { segment: 1, text: "Hola mando, ¿qué tal?".into() }];
+            if translating {
+                expected.push(translation(1, "Hello, how are you?", TranslationStatus::Final, 6));
+            }
+            assert_eq!(captions.apply(done("Hola mando, ¿qué tal?", "Hello, how are you?")), expected, "the final replaces everything");
+        }
+
+        let mut spaceless = Captions::new(&EngineConfig::new("ja", None, Secret::new("k")));
+        spaceless.apply(partial("これは", ""));
+        assert_eq!(spaceless.apply(partial("これは文です", "")), vec![source(1, "これは", "文です")], "text without spaces agrees per character");
+    }
+
+    #[test]
     fn a_cue_is_its_own_segment_and_the_open_caption_continues() {
-        use TranslationStatus::{Final, Tentative};
+        use TranslationStatus::Final;
         let mut captions = Captions::new(&EngineConfig::new("es", Some("en".into()), Secret::new("k")));
         captions.apply(partial("Hola", "Hello"));
         assert_eq!(
@@ -317,15 +380,15 @@ mod tests {
         );
         assert!(captions.cue(" \n ", 600).is_empty(), "a blank cue is ignored");
         assert_eq!(captions.cue(&"x".repeat(100), 700).len(), 2);
-        assert_eq!(captions.apply(partial("Hola mundo", "")), vec![CaptionEvent::SourcePartial { segment: 1, text: "Hola mundo".into() }]);
-        assert_eq!(captions.apply(partial("", "Hello world")), vec![translation(1, "Hello world", Tentative, 2)]);
+        assert_eq!(captions.apply(partial("Hola mundo", "")), vec![source(1, "Hola", " mundo")]);
+        assert_eq!(captions.apply(partial("", "Hello world")), vec![live_translation(1, "Hello", " world", 2)]);
         assert_eq!(captions.apply(done("Hola mundo.", "Hello world.")), vec![CaptionEvent::SourceFinal { segment: 1, text: "Hola mundo.".into() }, translation(1, "Hello world.", Final, 3)]);
-        assert_eq!(captions.apply(partial("Adiós", "")), vec![CaptionEvent::SourcePartial { segment: 4, text: "Adiós".into() }], "IDs keep growing after cues");
+        assert_eq!(captions.apply(partial("Adiós", "")), vec![source(4, "", "Adiós")], "IDs keep growing after cues");
 
         let mut plain = Captions::new(&EngineConfig::new("en", None, Secret::new("k")));
         plain.apply(partial("", "not shown")); // opens a caption that shows nothing
         assert_eq!(plain.cue("[music]", 0), vec![CaptionEvent::SourceFinal { segment: 2, text: "[music]".into() }], "with translation off, a final source line");
-        assert_eq!(plain.apply(partial("Hi", "")), vec![CaptionEvent::SourcePartial { segment: 3, text: "Hi".into() }], "a caption that showed nothing gets an ID above the cue");
+        assert_eq!(plain.apply(partial("Hi", "")), vec![source(3, "", "Hi")], "a caption that showed nothing gets an ID above the cue");
         let long = plain.cue(&format!("{} y", "x".repeat(CUE_MAX_CHARS - 1)), 0);
         assert_eq!(long, vec![CaptionEvent::SourceFinal { segment: 4, text: "x".repeat(CUE_MAX_CHARS - 1) }], "cut to the limit without a trailing space");
     }

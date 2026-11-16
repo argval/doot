@@ -21,7 +21,8 @@ pub enum TranslationStatus {
 
 #[uniffi::remote(Enum)]
 pub enum CaptionEvent {
-    SourcePartial { segment: u64, text: String },
+    /// `committed` + `tentative` is the shown source text. `committed` only grows until SourceFinal.
+    SourcePartial { segment: u64, committed: String, tentative: String },
     /// The text can be empty when the service returned a translation without a transcript.
     SourceFinal { segment: u64, text: String },
     Translation { segment: u64, committed: String, tentative: String, status: TranslationStatus, revision: u32 },

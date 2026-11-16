@@ -78,6 +78,10 @@ The speaker model runs on this Mac: NVIDIA Nemotron 3 Diarization, an 8-bit Core
 - It works on the Gemini and Sarvam routes, for live capture and for imports. The Apple on-device route has no speaker colours.
 - `experiments/speakers/` has the comparison that chose this model, with the numbers and their limits.
 
+### Stable text and the late note
+
+A live caption has a **stable** part in the normal colour and a lighter tail that can still change. A word becomes stable when two updates in a row agree on it (the "LocalAgreement" rule of WhisperLiveKit). Text without spaces, such as Chinese, Japanese, and Thai, agrees per character. Stable text does not change before the line finishes; only the final line can replace it. If the service changes a stable word, the stable text stays, the tail shows the new words, and the final line corrects it. This applies to the original speech and to the translation.
+
 ### Name learning
 
 **Setup → Spelling help → Learn names from captions** is on by default and needs a Gemini API key. Without a key it is off. It is off on the Apple route. After two finished lines (or one line of at least 24 characters), and then on the next finished line after 6 more lines or 8 s, the core sends the last 12 captions (and the original speech lines when translating) and your **What's playing?** hint to `gemini-3.5-flash`. The model names the show and corrects proper names, for example "Kilian Embappe" → "Kylian Mbappé". The core then:

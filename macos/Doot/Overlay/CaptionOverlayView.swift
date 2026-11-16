@@ -448,11 +448,13 @@ struct CaptionOverlayView: View {
         }
     }
 
-    /// Keeps the committed prefix readable while the tentative tail can still change.
+    /// Keeps the committed prefix readable while the tentative tail can still change. Both parts
+    /// are one text with one font, so a word that becomes committed only changes colour.
     private func captionText(_ line: CaptionLine) -> Text {
-        guard line.hasTranslation else { return Text(line.sourceText).foregroundColor(DootStyle.ink) }
-        return Text(line.committed).foregroundColor(DootStyle.ink)
-            + Text(line.tentative).foregroundColor(DootStyle.ink.opacity(0.65))
+        let (committed, tentative) = line.hasTranslation
+            ? (line.committed, line.tentative) : (line.sourceCommitted, line.sourceTentative)
+        return Text(committed).foregroundColor(DootStyle.ink)
+            + Text(tentative).foregroundColor(DootStyle.ink.opacity(0.65))
     }
     private var displayLanguage: String {
         let language = model.preferences.translateEnabled ? model.preferences.targetLanguage : model.preferences.sourceLanguage

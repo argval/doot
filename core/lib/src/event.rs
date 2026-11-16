@@ -9,14 +9,15 @@ pub enum TranslationStatus {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum CaptionEvent {
-    /// Latest recognition preview. It can change before SourceFinal.
-    SourcePartial { segment: u64, text: String },
+    /// Latest recognition preview, split as for `Translation`: `committed` + `tentative` is the
+    /// shown source text. It can change before SourceFinal, but `committed` only grows.
+    SourcePartial { segment: u64, committed: String, tentative: String },
     /// The source text of a finished segment. It can be empty when the
     /// provider returned a translation without a transcript.
     SourceFinal { segment: u64, text: String },
-    /// `committed` + `tentative` is the whole translation so far. The UI
-    /// replaces the line and draws `tentative` lighter. `revision` grows by one
-    /// for every Translation event of a segment.
+    /// `committed` + `tentative` is the whole translation so far. Before the Final,
+    /// `committed` holds the words two updates in a row agreed on and only grows. The UI
+    /// draws `tentative` lighter. `revision` grows by one for every Translation event of a segment.
     Translation {
         segment: u64,
         committed: String,

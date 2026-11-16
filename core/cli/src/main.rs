@@ -116,9 +116,10 @@ impl CaptionListener for Printer {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.last_event = Some(Instant::now());
         match &event {
-            CaptionEvent::SourcePartial { segment, text } => {
+            CaptionEvent::SourcePartial { segment, committed, tentative } => {
+                let text = format!("{committed}{tentative}");
                 if !self.translating {
-                    s.show(*segment, text, false);
+                    s.show(*segment, &text, false);
                 }
                 println!("[{t:7.3}s] SourcePartial #{segment}  {text}");
             }

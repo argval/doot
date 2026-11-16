@@ -166,12 +166,13 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
     lastEvent = Date()
     let description: String
     switch event {
-    case .sourcePartial(let segment, let text):
+    case .sourcePartial(let segment, let head, let tail):
       update(segment) { state in
         if state.sourceFinal { addProblem("Partial after source final for #\(segment)") }
         state.opened = true
       }
-      description = "SourcePartial #\(segment)  \(text)\(lagNote(segment, hasText: !text.isEmpty))"
+      let note = lagNote(segment, hasText: !head.isEmpty || !tail.isEmpty)
+      description = "SourcePartial #\(segment)  \(head)\(tail.isEmpty ? "" : " ⟨\(tail)⟩")\(note)"
     case .sourceFinal(let segment, let text):
       update(segment) { state in
         if state.sourceFinal { addProblem("Duplicate source final for #\(segment)") }

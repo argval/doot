@@ -222,6 +222,35 @@ pub fn text_after_committed(incoming: &str, committed: &str) -> String {
     if boundary { rest.trim().to_owned() } else { incoming }
 }
 
+/// Splits a new hypothesis of a live caption into a stable prefix and a tentative tail
+/// ("LocalAgreement"): words that `previous` and `next` share at the start become stable.
+/// `stable` never shrinks. When `next` revises it, the tail is what `next` adds after it.
+pub fn stable_split(previous: &str, stable: &str, next: &str) -> (String, String) {
+    if !next.starts_with(stable) {
+        return (stable.to_owned(), tail_after(stable, next));
+    }
+    let words = tokenize(next);
+    let agreed = tokenize(previous).iter().zip(&words).take_while(|(a, b)| a == b).count();
+    let cut = agreed.checked_sub(1).map_or(0, |last| word_end(next, words[last])).max(stable.len());
+    (next[..cut].to_owned(), next[cut..].to_owned())
+}
+
+/// What `next` adds after the words of `stable`, which it revised. A letter match (a dropped
+/// space, new punctuation) finds the cut; else as many words as `stable` has are skipped.
+fn tail_after(stable: &str, next: &str) -> String {
+    let mut rest = text_after_committed(next, stable);
+    if rest == normalize(next) {
+        let words = tokenize(next);
+        rest = words.get(tokenize(stable).len()..).map_or_else(String::new, |tail| join_tokens(next, tail));
+    }
+    if rest.is_empty() || !next.contains(' ') { rest } else { format!(" {rest}") }
+}
+
+/// Byte offset in `text` just after `word`, a slice of `text` from `tokenize`.
+fn word_end(text: &str, word: &str) -> usize {
+    word.as_ptr() as usize - text.as_ptr() as usize + word.len()
+}
+
 pub fn append_committed(base: &str, next: &str) -> String {
     let (left, right) = (normalize(base), normalize(next));
     if left.is_empty() || right.starts_with(&left) {
@@ -369,6 +398,26 @@ mod tests {
         assert_eq!(text_after_committed("Hello everyone, and welcome to the show. Thank you.", "Hello everyone and welcome to the show"), "Thank you.");
         assert_eq!(text_after_committed("これは文です。次の", "これは文です。"), "次の");
         assert_eq!(append_committed("He shoots.", "He scores."), "He shoots. He scores.");
+    }
+
+    #[test]
+    fn stable_text_is_what_two_hypotheses_agree_on() {
+        let split = |previous, stable, next| {
+            let (stable, tentative) = stable_split(previous, stable, next);
+            format!("{stable}|{tentative}")
+        };
+        assert_eq!(split("", "", "He shoots"), "|He shoots", "the first hypothesis has nothing stable");
+        assert_eq!(split("He shoots", "", "He shoots the ball"), "He shoots| the ball", "growth: the agreed words become stable");
+        assert_eq!(split("He shoots the bal", "He shoots", "He shoots the ball"), "He shoots the| ball", "a revised tail stays tentative");
+        assert_eq!(split("He shoots the", "He shoots the", "He shoots the ball"), "He shoots the| ball");
+        assert_eq!(split("He shoots", "He", "He shoots, and"), "He| shoots, and", "a word that gained punctuation is not agreed");
+        assert_eq!(split("He shoots", "He shoots", "He shoots, and"), "He shoots|, and", "stable + tentative is the hypothesis exactly");
+        // A revision inside the stable part: the stable text stays and does not shrink.
+        assert_eq!(split("He shoots the ball", "He shoots the", "He shot the ball in"), "He shoots the| ball in");
+        assert_eq!(split("He shoots the ball", "He shoots the", "He shot"), "He shoots the|", "a shorter revision adds nothing");
+        assert_eq!(split("Hello everyone and welcome", "Hello everyone and welcome", "Hello everyone andwelcome to the show"), "Hello everyone and welcome| to the show", "a dropped space is matched by letters");
+        assert_eq!(split("これは文", "", "これは文です"), "これは文|です", "text without spaces agrees per character");
+        assert_eq!(split("これは文です", "これは文", "これが文です。次"), "これは文|です。次");
     }
 
     #[test]

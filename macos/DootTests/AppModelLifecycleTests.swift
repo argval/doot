@@ -174,7 +174,7 @@ final class AppModelLifecycleTests: XCTestCase {
       if starts.value == 1 {
         let now = AudioConvertHostTimeToNanos(AudioGetCurrentHostTime())
         journal.recordCapturedAudio([0.5], nanoseconds: now - 500_000_000, sampleRate: 48_000)
-        journal.onEvent(event: .sourcePartial(segment: 1, text: "hello"))
+        journal.onEvent(event: .sourcePartial(segment: 1, committed: "", tentative: "hello"))
       }
       try Self.waitForCancel(journal)
     }

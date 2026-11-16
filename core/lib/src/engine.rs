@@ -829,7 +829,7 @@ mod tests {
             *collected.0.lock().unwrap(),
             vec![
                 CaptionEvent::Status { message: CONNECTED.into() },
-                CaptionEvent::SourcePartial { segment: 1, text: "Hola".into() },
+                CaptionEvent::SourcePartial { segment: 1, committed: String::new(), tentative: "Hola".into() },
                 t(1, "Hello", Tentative, 1),
                 CaptionEvent::SourceFinal { segment: 2, text: String::new() },
                 t(2, "[applause]", Final, 1),

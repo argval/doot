@@ -7,12 +7,12 @@ final class CaptionStoreTests: XCTestCase {
   func testCueDoesNotFinishOrReplaceTheOpenSpeechCaption() {
     for translating in [false, true] {
       var store = CaptionStore()
-      store.accept(.sourcePartial(segment: 1, text: "speaking"))
+      store.accept(.sourcePartial(segment: 1, committed: "", tentative: "speaking"))
       store.accept(.sourceFinal(segment: 2, text: translating ? "" : "[applause]"))
       if translating {
         store.accept(.translation(segment: 2, committed: "[applause]", tentative: "", status: .final, revision: 1))
       }
-      store.accept(.sourcePartial(segment: 1, text: "speaking continues"))
+      store.accept(.sourcePartial(segment: 1, committed: "", tentative: "speaking continues"))
       XCTAssertEqual(store.lines.map(\.text), ["speaking continues", "[applause]"])
       XCTAssertTrue(store.lines[0].isLive)
       XCTAssertFalse(store.lines[1].isLive)
@@ -28,10 +28,25 @@ final class CaptionStoreTests: XCTestCase {
 
   func testEmptySourceFinalKeepsThePartialText() {
     var store = CaptionStore()
-    store.accept(.sourcePartial(segment: 1, text: "hello"))
+    store.accept(.sourcePartial(segment: 1, committed: "", tentative: "hello"))
     store.accept(.sourceFinal(segment: 1, text: ""))
     XCTAssertEqual(store.lines.first?.sourceText, "hello")
     XCTAssertEqual(store.lines.first?.sourceFinal, true)
+  }
+
+  func testSourceCommittedPartOnlyGrowsUntilTheFinal() {
+    var store = CaptionStore()
+    store.accept(.sourcePartial(segment: 1, committed: "", tentative: "He shoots"))
+    XCTAssertTrue(store.accept(.sourcePartial(segment: 1, committed: "He shoots", tentative: " the bal")))
+    XCTAssertEqual(store.lines[0].sourceCommitted, "He shoots")
+    XCTAssertEqual(store.lines[0].text, "He shoots the bal")
+    XCTAssertFalse(store.accept(.sourcePartial(segment: 1, committed: "He", tentative: " shot")),
+                   "A committed part that does not extend the shown one is rejected.")
+    XCTAssertEqual(store.lines[0].text, "He shoots the bal")
+    store.accept(.sourceFinal(segment: 1, text: "He shot the ball."))
+    XCTAssertEqual(store.lines[0].sourceCommitted, "He shot the ball.", "The final replaces everything.")
+    XCTAssertEqual(store.lines[0].sourceTentative, "")
+    XCTAssertFalse(store.lines[0].isLive)
   }
 
   func testLiveTranslationKeepsWholeTextTentativeUntilFinal() {

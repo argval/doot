@@ -2,6 +2,7 @@ import DootCore
 
 /// A scripted run of real `CaptionEvent` values for the sample caption preview. It follows the
 /// engine's event order: source partials, growing tentative translations, the finals, then the speaker.
+/// As in the engine, words that an earlier partial showed are committed and the newest are tentative.
 enum DemoCaptions {
   struct Step {
     let delay: Duration
@@ -28,12 +29,13 @@ enum DemoCaptions {
       let target = line.english.split(separator: " ").map(String.init)
       var revision: UInt32 = 0
       var shown = 0
-      var first = true
       while shown < source.count {
+        let stable = shown
         shown = min(source.count, shown + wordsPerPartial)
-        let pause: Duration = first ? .milliseconds(offset == 0 ? 600 : 1_300) : .milliseconds(450)
-        first = false
-        steps.append(Step(delay: pause, event: .sourcePartial(segment: segment, text: source[..<shown].joined(separator: " "))))
+        let pause: Duration = stable == 0 ? .milliseconds(offset == 0 ? 600 : 1_300) : .milliseconds(450)
+        steps.append(Step(delay: pause, event: .sourcePartial(
+          segment: segment, committed: source[..<stable].joined(separator: " "),
+          tentative: (stable > 0 ? " " : "") + source[stable..<shown].joined(separator: " "))))
         guard translating else { continue }
         let known = target.count * shown / source.count
         let committed = max(0, known - tentativeWords)

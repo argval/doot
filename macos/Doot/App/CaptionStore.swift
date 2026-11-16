@@ -32,9 +32,11 @@ struct CaptionFailure: Equatable {
 }
 
 /// Keeps source and translation tracks separate so a source final cannot seal a translation early.
+/// Each track has a committed (stable) part that only grows and a tentative tail.
 struct CaptionLine: Identifiable, Equatable {
   let id: UInt64
-  var sourceText = ""
+  var sourceCommitted = ""
+  var sourceTentative = ""
   var committed = ""
   var tentative = ""
   var sourceFinal = false
@@ -44,6 +46,7 @@ struct CaptionLine: Identifiable, Equatable {
   var faded = false
   /// Who spoke a finished line, counted from 1. `nil` until the core labels it.
   var speaker: UInt8?
+  var sourceText: String { sourceCommitted + sourceTentative }
   var hasTranslation: Bool { !committed.isEmpty || !tentative.isEmpty }
   var text: String { hasTranslation ? committed + tentative : sourceText }
   var isLive: Bool { !(translationFinal || (sourceFinal && !hasTranslation)) }
@@ -75,7 +78,7 @@ struct CaptionStore {
   mutating func accept(_ event: DootCore.CaptionEvent) -> Bool {
     let segment: UInt64
     switch event {
-    case .sourcePartial(let id, _), .sourceFinal(let id, _), .translation(let id, _, _, _, _):
+    case .sourcePartial(let id, _, _), .sourceFinal(let id, _), .translation(let id, _, _, _, _):
       segment = id
     case .speaker(let id, let speaker):
       // A label only marks a shown line. It never makes a line, and it does not keep it alive.
@@ -97,12 +100,15 @@ struct CaptionStore {
     }
     guard let index else { return false }
     switch event {
-    case .sourcePartial(_, let text):
-      guard !lines[index].sourceFinal, !lines[index].translationFinal else { return false }
-      lines[index].sourceText = text
+    case .sourcePartial(_, let committed, let tentative):
+      guard !lines[index].sourceFinal, !lines[index].translationFinal,
+        committed.hasPrefix(lines[index].sourceCommitted) else { return false }
+      lines[index].sourceCommitted = committed
+      lines[index].sourceTentative = tentative
     case .sourceFinal(_, let text):
       guard !lines[index].sourceFinal, !lines[index].translationFinal else { return false }
-      if !text.isEmpty { lines[index].sourceText = text }
+      lines[index].sourceCommitted = text.isEmpty ? lines[index].sourceText : text
+      lines[index].sourceTentative = ""
       lines[index].sourceFinal = true
     case .translation(_, let committed, let tentative, let status, let revision):
       guard !lines[index].translationFinal,
