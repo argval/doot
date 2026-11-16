@@ -1,4 +1,5 @@
 import AppKit
+import AuthenticationServices
 import DootCore
 import SwiftUI
 import UniformTypeIdentifiers
@@ -42,16 +43,9 @@ final class AppModel: ObservableObject {
 
   @Published private(set) var preferences: CaptionPreferences
   @Published private(set) var snapshot = SessionSnapshot()
-  @Published var geminiKey = ""
-  @Published var sarvamKey = ""
-  @Published var openaiKey = ""
   @Published var message: String?
-  @Published private(set) var keyStatus = ""
-  /// Keychain accounts read without an error. Only these are saved back, so a failed read
-  /// never erases a stored key, and one broken key does not block the other route.
-  @Published private(set) var loadedKeys: Set<String> = []
-  /// The chosen route's key was read. Apple needs no key.
-  var keysLoaded: Bool { routeAccount.map(loadedKeys.contains) ?? false }
+  /// The Doot sign-in. Cloud captions need `signedIn`; Apple captions never read it.
+  @Published private(set) var account = AccountState.signedOut()
   @Published private(set) var overlayVisible = true
   @Published private(set) var clickThrough = false
   @Published private(set) var quitting = false
@@ -89,12 +83,16 @@ final class AppModel: ObservableObject {
   private let importRunner: ImportSessionRunner?
   private let downloader: MediaDownloader?
   private let offersImportExport: Bool
-  private let ledger: UsageLedger
+  private let accounts: AccountServices
+  private var accountTask: Task<Void, Never>?
+  private var accountPollTask: Task<Void, Never>?
+  private var activeObserver: NSObjectProtocol?
+  /// A one-time overlay note for this session (few minutes left). The first translated line clears it.
+  private var sessionNote: String?
   private let defaults: UserDefaults
   private var limit = SessionLimit()
   /// "Pause after" as it was when the capture started.
   private var limitMinutes = 0
-  private var lastSentSeconds = 0.0
   private var sessionRoute = SpeechRoute.gemini
   /// The audio source of the running or last capture. Imports ignore it.
   private(set) var sessionSource = AudioSource.systemAudio
@@ -106,13 +104,16 @@ final class AppModel: ObservableObject {
   var demoTimeScale = 1.0
   /// How often the usage meter reads the sent audio. Tests use a small value.
   var usagePollInterval = Duration.seconds(1)
+  /// How often the account loads again while a cloud session runs.
+  var accountPollInterval = Duration.seconds(60)
 
-  /// Tests pass a throwaway `defaults` suite and a fixed `now`, so the real defaults stay untouched.
+  /// Tests pass a throwaway `defaults` suite and fake `accounts`, so the real defaults and Keychain stay untouched.
   init(
     preview: Bool = false, runner: SessionRunner? = nil, appleRunner: HostedSessionRunner? = nil,
-    defaults: UserDefaults = .standard, now: @escaping () -> Date = Date.init,
+    defaults: UserDefaults = .standard,
     importRunner: ImportSessionRunner? = nil, offersImportExport: Bool = true,
-    historyDirectory: URL? = nil, downloader: MediaDownloader? = nil, speakerModels: SpeakerModelStore? = nil
+    historyDirectory: URL? = nil, downloader: MediaDownloader? = nil, speakerModels: SpeakerModelStore? = nil,
+    accounts: AccountServices? = nil
   ) {
     self.preview = preview
     self.runner = runner
@@ -121,7 +122,7 @@ final class AppModel: ObservableObject {
     self.downloader = downloader
     self.offersImportExport = offersImportExport
     self.defaults = defaults
-    ledger = UsageLedger(defaults: defaults, now: now)
+    self.accounts = accounts ?? .live
     let appFolder = URL.applicationSupportDirectory
       .appending(path: Bundle.main.bundleIdentifier ?? "dev.doot.phase2", directoryHint: .isDirectory)
     self.historyDirectory = historyDirectory ?? appFolder.appending(path: "History", directoryHint: .isDirectory)
@@ -217,9 +218,6 @@ final class AppModel: ObservableObject {
     }
   }
 
-  /// Seconds sent to the service in this calendar month, over all captures.
-  var monthSentSeconds: Double { ledger.monthSeconds }
-
   /// The menu and overlay label for pause. `nil` when there is nothing to pause or resume.
   var pauseLabel: String? {
     switch snapshot.phase {
@@ -238,7 +236,10 @@ final class AppModel: ObservableObject {
     overlay = OverlayPanelController(model: self)
     overlay?.show()
     if !preview {
-      loadKeys()
+      restoreAccount()
+      activeObserver = NotificationCenter.default.addObserver(
+        forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+      ) { [weak self] _ in MainActor.assumeIsolated { self?.refreshAccount() } }
       if preferences.speechRoute == .apple { Task { await refreshAppleChoices() } }
       shortcut = CaptureShortcut { [weak self] in self?.toggleCapture() }
       if shortcut?.registered == false { message = "⌘⇧D is unavailable. Use the menu bar capture control." }
@@ -265,78 +266,130 @@ final class AppModel: ObservableObject {
     } catch { message = "Could not save app preferences." }
   }
 
-  /// The Keychain account of the chosen cloud route.
-  private var routeAccount: String? {
-    switch preferences.speechRoute {
-    case .gemini: return "gemini"
-    case .sarvam: return "sarvam"
-    case .openai: return "openai"
-    case .apple: return nil
+  /// Reads the stored token at launch and loads its account. No token means signed out.
+  func restoreAccount() {
+    guard !preview else { return }
+    do {
+      let token = try accounts.readToken()
+      account = token.isEmpty ? .signedOut() : .signedIn(token: token, details: .loading)
+    } catch {
+      account = .signedOut(problem: "Could not read the Doot sign-in from the Keychain. \(error.localizedDescription)")
     }
+    refreshAccount()
   }
 
-  /// Every cloud key loads: Sarvam and OpenAI captions can still use the Gemini key to learn names.
-  /// Each key loads on its own, so one Keychain error affects only that key.
-  func loadKeys() {
-    guard preferences.speechRoute.isCloud, !preview, !languagesLocked else { return }
-    var loaded: Set<String> = []
-    var problems: [String] = []
-    do { geminiKey = try Keychain.read("gemini"); loaded.insert("gemini") } catch { problems.append("Gemini key: \(error.localizedDescription)") }
-    do { sarvamKey = try Keychain.read("sarvam"); loaded.insert("sarvam") } catch { problems.append("Sarvam key: \(error.localizedDescription)") }
-    do { openaiKey = try Keychain.read("openai"); loaded.insert("openai") } catch { problems.append("OpenAI key: \(error.localizedDescription)") }
-    loadedKeys = loaded
-    keyStatus = problems.isEmpty ? "Keys loaded from Keychain." : problems.joined(separator: " ")
-  }
-
-  @discardableResult
-  func saveKeys() -> Bool {
-    guard preferences.speechRoute.isCloud, !preview, keysLoaded, !languagesLocked else { return false }
-    geminiKey = geminiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-    sarvamKey = sarvamKey.trimmingCharacters(in: .whitespacesAndNewlines)
-    openaiKey = openaiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-    var problems: [String] = []
-    var routeSaved = false
-    for (account, value) in [("gemini", geminiKey), ("sarvam", sarvamKey), ("openai", openaiKey)] where loadedKeys.contains(account) {
+  /// Loads the account for the stored token. A newer load cancels an older one. A loaded account
+  /// stays on screen while it loads again. A 401 deletes the token.
+  func refreshAccount() {
+    guard case .signedIn(let token, let details) = account else { return }
+    if case .failed = details { account = .signedIn(token: token, details: .loading) }
+    accountTask?.cancel()
+    let client = accounts.client
+    accountTask = Task { [weak self] in
       do {
-        try Keychain.save(value, account: account)
-        if account == routeAccount { routeSaved = true }
+        let loaded = try await client.account(token: token)
+        guard let self, !Task.isCancelled, self.account.token == token else { return }
+        self.account = .signedIn(token: token, details: .loaded(loaded))
+      } catch is CancellationError {
       } catch {
-        problems.append("\(SpeechRoute(rawValue: account)?.serviceName ?? account) key: \(error.localizedDescription)")
+        guard let self, !Task.isCancelled, self.account.token == token else { return }
+        if case AccountError.signedOut = error { self.forgetSignIn(); return }
+        self.account = .signedIn(token: token, details: .failed(error.localizedDescription))
       }
     }
-    keyStatus = problems.isEmpty ? "Keys saved to Keychain." : problems.joined(separator: " ")
-    return routeSaved
+  }
+
+  /// signedOut → signingIn → signedIn. A closed window or a "no" at Google returns to signedOut
+  /// without a message. The token goes to the Keychain before the account loads.
+  func signIn() {
+    guard !preview, case .signedOut = account else { return }
+    let verifier: String
+    do { verifier = try PKCE.makeVerifier() } catch {
+      account = .signedOut(problem: error.localizedDescription)
+      return
+    }
+    account = .signingIn
+    let services = accounts
+    Task { [weak self] in
+      do {
+        let callback = try await services.webSignIn(services.client.signInURL(challenge: PKCE.challenge(for: verifier)))
+        switch SignInResult(callback: callback) {
+        case .refused: self?.account = .signedOut()
+        case .failed: throw AccountError.failed("Sign-in did not finish. Try again.")
+        case .code(let code):
+          let token = try await services.client.exchange(code: code, verifier: verifier)
+          do { try services.saveToken(token) } catch {
+            throw AccountError.failed("Could not save the sign-in in the Keychain. \(error.localizedDescription)")
+          }
+          self?.account = .signedIn(token: token, details: .loading)
+          self?.refreshAccount()
+        }
+      } catch let error as ASWebAuthenticationSessionError where error.code == .canceledLogin {
+        self?.account = .signedOut()
+      } catch is CancellationError {
+        self?.account = .signedOut()
+      } catch {
+        self?.account = .signedOut(problem: error.localizedDescription)
+      }
+    }
+  }
+
+  /// Tells the server, then signs out here even when that call fails.
+  func signOut() {
+    guard let token = account.token else { return }
+    let client = accounts.client
+    Task {
+      do { try await client.signOut(token: token) } catch {
+        NSLog("Doot: the sign-out call failed; signed out on this Mac only. %@", error.localizedDescription)
+      }
+    }
+    forgetSignIn()
+  }
+
+  /// Deletes the stored token and shows the signed-out state.
+  private func forgetSignIn() {
+    accountTask?.cancel()
+    var problem: String?
+    do { try accounts.saveToken("") } catch {
+      problem = "Could not delete the Doot sign-in from the Keychain. \(error.localizedDescription)"
+    }
+    account = .signedOut(problem: problem)
+  }
+
+  func buyPlan(_ plan: Account.Plan) {
+    openBillingPage { try await $0.checkout(token: $1, plan: plan.id) }
+  }
+
+  func managePlan() {
+    openBillingPage { try await $0.portal(token: $1) }
+  }
+
+  /// Asks the server for a billing link and opens it in the browser. The account loads again
+  /// when the user comes back to the app.
+  private func openBillingPage(_ request: @escaping (AccountClient, String) async throws -> URL) {
+    guard let token = account.token else { return }
+    let services = accounts
+    Task { [weak self] in
+      do {
+        services.openLink(try await request(services.client, token))
+      } catch is CancellationError {
+      } catch AccountError.signedOut {
+        self?.forgetSignIn()
+      } catch {
+        self?.message = "Could not open the plan page. \(error.localizedDescription)"
+      }
+    }
   }
 
   func toggleCapture() {
     guard !preview, !quitting, snapshot.phase != .stopping else { return }
     if snapshot.phase == .demo { stopDemo(); return }
     if snapshot.phase.isActive { stop(); return }
-    if let service = preferences.speechRoute.serviceName {
-      guard keysLoaded, !speechKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-        message = "Save a \(service) API key in Setup before starting."
-        showSettings()
-        return
-      }
-      guard saveKeys() else { message = keyStatus; showSettings(); return }
+    if preferences.speechRoute.isCloud, account.token == nil {
+      refuse(AccountError.signedOut.localizedDescription)
+      return
     }
     start()
-  }
-
-  /// The key of the chosen cloud route. Apple needs none.
-  private var speechKey: String {
-    switch preferences.speechRoute {
-    case .gemini: return geminiKey
-    case .sarvam: return sarvamKey
-    case .openai: return openaiKey
-    case .apple: return ""
-    }
-  }
-
-  /// The Gemini key that context learning uses, or `nil` when learning is off for this session.
-  private func learningKey(_ options: CaptionPreferences) -> String? {
-    let key = geminiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-    return options.learnNames && options.speechRoute.isCloud && !key.isEmpty ? key : nil
   }
 
   /// Uses the existing capture worker and preserves the serial callback order on the main queue.
@@ -345,9 +398,9 @@ final class AppModel: ObservableObject {
     // A second session would orphan the first worker and its capture. The sample captions run alone.
     guard !snapshot.phase.isRunning else { return }
     if let importURL {
-      guard MediaFileReader.isLocalFile(importURL) else { refuseImport(MediaFileError.localFilesOnly.localizedDescription); return }
+      guard MediaFileReader.isLocalFile(importURL) else { refuse(MediaFileError.localFilesOnly.localizedDescription); return }
       guard preferences.saveHistory else {
-        refuseImport("Turn on Save new caption sessions in History before importing a file.", recovery: .history)
+        refuse("Turn on Save new caption sessions in History before importing a file.", recovery: .history)
         return
       }
     }
@@ -360,7 +413,6 @@ final class AppModel: ObservableObject {
     eventLog = []
     captionLag = CaptionLagSummary()
     sessionSentSeconds = 0
-    lastSentSeconds = 0
     limit = SessionLimit()
     let options = preferences
     let speakerModel = speakerModelForSession
@@ -368,7 +420,9 @@ final class AppModel: ObservableObject {
     sessionSource = options.audioSource
     let source = options.audioSource
     limitMinutes = options.speechRoute == .apple ? 0 : options.sessionLimitMinutes
-    // The Advanced model names are Gemini models, so Sarvam and OpenAI keep their defaults.
+    sessionNote = options.speechRoute.isCloud ? account.loaded?.limitNote : nil
+    // Cloud routes go through the Doot server with the session token. Apple sends nothing.
+    let token = options.speechRoute.isCloud ? account.token ?? "" : ""
     let service: SpeechService = switch options.speechRoute {
     case .sarvam: .sarvam
     case .openai: .openAi
@@ -376,11 +430,12 @@ final class AppModel: ObservableObject {
     }
     let settings = EngineSettings(
       srcLang: options.sourceLanguage, dstLang: options.translates ? options.targetLanguage : nil,
-      apiKey: speechKey, service: service,
+      apiKey: token, service: service,
       historyDir: options.saveHistory && !preview ? historyDirectory.path : nil,
-      contextHint: options.contextHint, model: options.speechRoute == .gemini ? options.activeModel : nil,
-      silenceGate: options.silenceGate, contextKey: learningKey(options), speakerLabels: speakerModel != nil,
-      glossary: options.glossaryTerms, nameSearch: options.nameSearch, relayUrl: nil)
+      contextHint: options.contextHint, model: nil,
+      silenceGate: options.silenceGate, contextKey: options.learnNames && !token.isEmpty ? token : nil,
+      speakerLabels: speakerModel != nil, glossary: options.glossaryTerms, nameSearch: false,
+      relayUrl: options.speechRoute.isCloud ? accounts.client.base.absoluteString : nil)
     // A blocked UI drops old display updates instead of queuing work without a bound.
     let events = AsyncStream<DootCore.CaptionEvent>.makeStream(bufferingPolicy: .bufferingNewest(128))
     let logs = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1_000))
@@ -432,6 +487,17 @@ final class AppModel: ObservableObject {
         self.pollUsage()
       }
     }
+    accountPollTask?.cancel()
+    if options.speechRoute.isCloud {
+      refreshAccount()
+      accountPollTask = Task { [weak self] in
+        while !Task.isCancelled {
+          try? await Task.sleep(for: self?.accountPollInterval ?? .seconds(60))
+          guard let self, self.sessionID == id, !Task.isCancelled else { return }
+          self.refreshAccount()
+        }
+      }
+    }
     let runner = runner
     let appleRunner = appleRunner
     let importRunner = importRunner
@@ -453,13 +519,13 @@ final class AppModel: ObservableObject {
             guard let self, self.sessionID == id,
               self.snapshot.phase == .starting || self.snapshot.phase == .preparingImport else { return }
             self.snapshot.phase = importURL == nil ? .capturing : .importing
-            self.snapshot.notice = nil
+            self.snapshot.notice = self.sessionNote
           }
         }
         let progress: @Sendable (String) -> Void = { text in
           DispatchQueue.main.async {
             guard let self, self.sessionID == id, self.snapshot.phase != .stopping else { return }
-            self.snapshot.notice = text.hasPrefix("Listening") ? nil : text
+            self.snapshot.notice = text.hasPrefix("Listening") ? self.sessionNote : text
           }
         }
         if let importURL {
@@ -523,6 +589,8 @@ final class AppModel: ObservableObject {
         self.pollUsage()
         self.journal = nil
         self.historyRevision += 1
+        self.accountPollTask?.cancel()
+        if self.sessionRoute.isCloud { self.refreshAccount() }
         if importURL != nil {
           if listener.isCancelled || (completedImport == nil && completedFailure == nil) {
             self.snapshot.notice = "Import cancelled. Any captions made so far stay in History."
@@ -561,15 +629,11 @@ final class AppModel: ObservableObject {
     }
   }
 
-  /// Reads the sent audio, adds the new part to this month, and enforces the session limit.
+  /// Reads the sent audio and enforces the session limit.
   private func pollUsage() {
     guard let journal else { return }
     guard sessionRoute.isCloud else { sessionSentSeconds = 0; return }
     let sent = journal.sentSeconds
-    if sent > lastSentSeconds {
-      ledger.add(sent - lastSentSeconds)
-      lastSentSeconds = sent
-    }
     if sent != sessionSentSeconds { sessionSentSeconds = sent }
     if (snapshot.phase == .capturing || snapshot.phase == .importing), limit.reached(sent: sent, minutes: limitMinutes) {
       pause(reason: "Session limit reached (\(limitMinutes) min). Resume to continue.")
@@ -579,7 +643,7 @@ final class AppModel: ObservableObject {
   /// The picker and drop target enter through the same local-file and activity checks.
   func beginMediaImport(_ url: URL) {
     guard !quitting else { return }
-    guard MediaFileReader.isLocalFile(url) else { refuseImport(MediaFileError.localFilesOnly.localizedDescription); return }
+    guard MediaFileReader.isLocalFile(url) else { refuse(MediaFileError.localFilesOnly.localizedDescription); return }
     guard canBeginImport() else { return }
     if !overlayVisible { toggleOverlay() }
     start(importURL: url)
@@ -592,12 +656,11 @@ final class AppModel: ObservableObject {
       return false
     }
     guard preferences.saveHistory else {
-      refuseImport("Turn on Save new caption sessions in History before importing a file.", recovery: .history)
+      refuse("Turn on Save new caption sessions in History before importing a file.", recovery: .history)
       return false
     }
-    if let service = preferences.speechRoute.serviceName, importRunner == nil,
-      !keysLoaded || speechKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-      refuseImport("Save a \(service) API key in Setup before importing a file.")
+    if preferences.speechRoute.isCloud, importRunner == nil, account.token == nil {
+      refuse(AccountError.signedOut.localizedDescription)
       return false
     }
     return true
@@ -608,7 +671,7 @@ final class AppModel: ObservableObject {
   func beginURLImport(_ text: String) {
     guard !quitting else { return }
     guard let url = MediaDownload.parse(text) else {
-      refuseImport(MediaDownloadError.invalidURL.localizedDescription)
+      refuse(MediaDownloadError.invalidURL.localizedDescription)
       return
     }
     guard canBeginImport() else { return }
@@ -650,7 +713,7 @@ final class AppModel: ObservableObject {
     guard sessionID == id, snapshot.phase == .downloading else { return }
     snapshot = SessionSnapshot()
     downloadTask = nil
-    refuseImport(error.localizedDescription)
+    refuse(error.localizedDescription)
   }
 
   private func discard(_ file: URL) {
@@ -684,7 +747,7 @@ final class AppModel: ObservableObject {
   func importDroppedFiles(_ urls: [URL]) -> Bool {
     guard !clickThrough else { return false }
     guard urls.count == 1, let url = urls.first else {
-      refuseImport("Drop one local audio or video file or one HTTPS link at a time.")
+      refuse("Drop one local audio or video file or one HTTPS link at a time.")
       return false
     }
     // A link dragged from a browser arrives as a web URL, not a file URL.
@@ -696,7 +759,8 @@ final class AppModel: ObservableObject {
     return MediaFileReader.isLocalFile(url) && snapshot.phase.isImport
   }
 
-  private func refuseImport(_ text: String, recovery: FailureRecovery? = nil) {
+  /// Shows why nothing started, with the overlay's failure row and its button. A running session stays.
+  private func refuse(_ text: String, recovery: FailureRecovery? = nil) {
     message = text
     guard !snapshot.phase.isRunning else { return }
     snapshot.phase = .failed
@@ -707,9 +771,8 @@ final class AppModel: ObservableObject {
   private func confirmCloudImport(duration: Double, id: UUID) -> Bool {
     guard sessionID == id, snapshot.phase == .preparingImport, !quitting else { return false }
     let alert = NSAlert()
-    let service = sessionRoute.serviceName ?? "the service"
     alert.messageText = "Import with \(sessionRoute.label)?"
-    alert.informativeText = "This takes about \(UsageFormat.duration(duration)), as long as the file. \(service) receives and bills this audio."
+    alert.informativeText = "This takes about \(UsageFormat.duration(duration)), as long as the file. This audio counts toward the minutes of your Doot plan."
     alert.addButton(withTitle: "Import")
     alert.addButton(withTitle: "Cancel")
     importAlert = alert
@@ -792,17 +855,26 @@ final class AppModel: ObservableObject {
     snapshot.lines = store.lines
     switch event {
     case .error(let message): snapshot.failure = CaptionFailure(message: message)
-    case .account(let problem): snapshot.failure = CaptionFailure(message: EventJournal.accountMessage(problem))
+    case .account(let problem):
+      snapshot.failure = CaptionFailure(message: EventJournal.accountMessage(problem))
+      switch problem {
+      case .signInNeeded: forgetSignIn()
+      case .noPlan, .minutesUsedUp: refreshAccount()
+      case .replaced: break
+      }
     case .context(let title, let names): snapshot.listeningTo = SessionSnapshot.listeningTo(title: title, names: names)
     case .status(let text):
       if snapshot.phase != .stopping {
         let connected = text == connectedStatus()
-        snapshot.notice = connected ? nil : text
+        snapshot.notice = connected ? sessionNote : text
         if connected { snapshot.failure = nil }
       }
     case .translation(let segment, let committed, _, let status, _) where accepted && status == .final:
       // A translated line shows the service works again, so an old notice is out of date.
-      if snapshot.phase != .stopping, journal?.isCue(segment: segment) != true { snapshot.notice = nil }
+      if snapshot.phase != .stopping, journal?.isCue(segment: segment) != true {
+        snapshot.notice = nil
+        sessionNote = nil
+      }
       overlay?.announce(committed)
     default: break
     }
@@ -902,6 +974,7 @@ final class AppModel: ObservableObject {
 
   func showSettings(page: SettingsPage) {
     settingsPage = page
+    refreshAccount()
     if settingsWindow == nil {
       let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 860, height: 620),
         styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)

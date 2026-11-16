@@ -68,7 +68,7 @@ final class EventJournalTests: XCTestCase {
   func testAnAccountProblemEndsAFileImportWithAPlainMessage() {
     let journal = EventJournal { _ in }
     journal.onEvent(event: .account(problem: .minutesUsedUp))
-    XCTAssertEqual(journal.engineFailure, "Your Doot minutes for this period are used up.")
+    XCTAssertEqual(journal.engineFailure, "The minutes of this period are used up.")
   }
 
   func testConnectedStatusMarksTheJournalConnected() {
