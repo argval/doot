@@ -9,6 +9,7 @@ use crate::audio::{SAMPLE_RATE, rms};
 use crate::config::{EngineConfig, Secret};
 use crate::context::Learned;
 use crate::provider::{ProviderConnection, ProviderError, ProviderEvent, SpeechProvider, Timed};
+use crate::relay;
 use crate::text::{append_committed, drop_source_leaks, merge_streaming, normalize, split_sentence, text_after_committed};
 use data_encoding::BASE64;
 use futures_util::{SinkExt, StreamExt};
@@ -20,6 +21,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until, timeout};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::{self, Message};
 
@@ -72,8 +75,11 @@ pub fn transcribe_live_supports(language: &str) -> bool {
 }
 
 pub struct GeminiLive {
+    /// The Gemini key, or the Doot session token in relay mode.
     api_key: Secret,
     endpoint: String,
+    /// Relay mode: the token goes in a bearer header, and relay refusals are read.
+    relay: bool,
     source: String,
     /// `None` = Transcribe Live.
     target: Option<String>,
@@ -108,7 +114,8 @@ impl GeminiLive {
         let default = if config.dst_lang.is_some() { TRANSLATE_MODEL } else { TRANSCRIBE_MODEL };
         Self {
             api_key: config.api_key.clone(),
-            endpoint: ENDPOINT.into(),
+            endpoint: config.relay.as_deref().map_or_else(|| ENDPOINT.into(), |base| relay::url(base, "/v1/live/gemini")),
+            relay: config.relay.is_some(),
             source: config.src_lang.clone(),
             target: config.dst_lang.clone(),
             model: config.model.clone().unwrap_or_else(|| default.into()),
@@ -177,10 +184,18 @@ impl GeminiLive {
         if key.is_empty() { text.to_string() } else { text.to_string().replace(key, "***") }
     }
 
-    /// Opens the socket, sends `setup`, and waits for `setupComplete`.
+    /// Opens the socket, sends `setup`, and waits for `setupComplete`. The key goes in the URL;
+    /// in relay mode the token goes in a bearer header instead.
     async fn open(&self, handle: Option<&str>) -> Result<ProviderConnection, ProviderError> {
-        let key: String = self.api_key.expose().bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { char::from(b).to_string() } else { format!("%{b:02X}") }).collect();
-        let (mut ws, _) = tokio_tungstenite::connect_async(format!("{}?key={key}", self.endpoint)).await.map_err(|e| self.handshake_error(e))?;
+        let request = if self.relay {
+            let mut request = self.endpoint.as_str().into_client_request().map_err(|e| ProviderError::Rejected(e.to_string()))?;
+            request.headers_mut().insert(AUTHORIZATION, relay::bearer(&self.api_key)?);
+            request
+        } else {
+            let key: String = self.api_key.expose().bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { char::from(b).to_string() } else { format!("%{b:02X}") }).collect();
+            format!("{}?key={key}", self.endpoint).into_client_request().map_err(|e| self.handshake_error(e))?
+        };
+        let (mut ws, _) = tokio_tungstenite::connect_async(request).await.map_err(|e| self.handshake_error(e))?;
         let transient = |e: tungstenite::Error| ProviderError::Connect(self.redact(e));
         ws.send(Message::Text(self.setup(handle).to_string().into())).await.map_err(transient)?;
         loop {
@@ -203,12 +218,16 @@ impl GeminiLive {
         let (event_tx, events) = mpsc::channel(32);
         let turn = Turn { sent: self.sent.clone(), ..Turn::new(&self.source, self.target.as_deref()) };
         let replay = take(&mut *lock(&self.replay));
-        tokio::spawn(run_session(ws, audio_rx, event_tx, turn, self.resume.clone(), (replay, self.replay.clone())));
+        tokio::spawn(run_session(ws, audio_rx, event_tx, turn, self.resume.clone(), (replay, self.replay.clone()), self.relay));
         Ok(ProviderConnection { audio, events })
     }
 
-    /// Sorts a failed handshake into permanent or transient by its status code.
+    /// Sorts a failed handshake into permanent or transient by its status code (in relay mode,
+    /// by the relay's refusal code).
     fn handshake_error(&self, e: tungstenite::Error) -> ProviderError {
+        if self.relay && let Some(refusal) = relay::refused(&e) {
+            return refusal;
+        }
         let tungstenite::Error::Http(response) = &e else { return ProviderError::Connect(self.redact(e)) };
         let code = response.status().as_u16();
         let hint = match code {
@@ -221,7 +240,11 @@ impl GeminiLive {
 
     /// The service answers a bad key, model, or setup with close code 1007 or
     /// 1008 and a reason. Other codes (1011 server error, overload) can pass.
+    /// In relay mode a relay close code comes first.
     fn close_error(&self, frame: Option<CloseFrame>) -> ProviderError {
+        if let Some(refusal) = relay::closed(self.relay, frame.as_ref()) {
+            return refusal;
+        }
         let Some(frame) = frame else { return ProviderError::Connect("closed during setup".into()) };
         let code = u16::from(frame.code);
         let message = self.redact(format!("{code} {}", frame.reason));
@@ -293,6 +316,8 @@ enum End {
     /// Ask the engine for a fresh connection at once.
     Renew,
     Lost(Option<String>),
+    /// A relay close code that a new connection cannot fix.
+    Failed(ProviderError),
 }
 
 /// What one server message asks the session to do.
@@ -326,7 +351,8 @@ pub(crate) type Stream = futures_util::stream::SplitStream<Ws>;
 /// a new connection, or the socket fails. Always finishes the open caption first.
 /// `replay.0` is audio the previous session left unanswered; it goes out first.
 /// After a stall, this session leaves its own unanswered audio in `replay.1`.
-async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sender<ProviderEvent>, mut turn: Turn, resume: Arc<Mutex<Option<String>>>, replay: (Vec<Timed>, Arc<Mutex<Vec<Timed>>>)) {
+/// With `relay`, relay close codes end the session with `Failed`.
+async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sender<ProviderEvent>, mut turn: Turn, resume: Arc<Mutex<Option<String>>>, replay: (Vec<Timed>, Arc<Mutex<Vec<Timed>>>), relay: bool) {
     let (mut sink, mut stream) = ws.split();
     let (replayed, leftover) = replay;
     let mut renew_at: Option<Instant> = None;
@@ -372,7 +398,10 @@ async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sen
                     }
                 }
                 message = stream.next() => match message {
-                    Some(Ok(Message::Close(frame))) => break End::Lost(frame.map(|f| format!("{} {}", u16::from(f.code), f.reason))),
+                    Some(Ok(Message::Close(frame))) => match relay::closed(relay, frame.as_ref()) {
+                        Some(problem) => break End::Failed(problem),
+                        None => break End::Lost(frame.map(|f| format!("{} {}", u16::from(f.code), f.reason))),
+                    },
                     Some(Ok(message)) => match json_of(&message).map(|m| on_server(&m, &mut turn, &resume)) {
                         Some(Server::Events(out)) => out,
                         Some(Server::Failed(message)) => break End::Lost(Some(message)),
@@ -407,6 +436,7 @@ async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sen
         }
         End::Renew => _ = events.send(ProviderEvent::Reconnect).await,
         End::Lost(reason) => _ = events.send(ProviderEvent::Closed(reason)).await,
+        End::Failed(problem) => _ = events.send(ProviderEvent::Failed(problem)).await,
     }
 }
 

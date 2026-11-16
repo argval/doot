@@ -135,7 +135,7 @@ impl Captions {
             }
             ProviderEvent::Warning(message) => out.push(CaptionEvent::Status { message }),
             // The engine handles the end of a connection.
-            ProviderEvent::Reconnect | ProviderEvent::Closed(_) => {}
+            ProviderEvent::Reconnect | ProviderEvent::Closed(_) | ProviderEvent::Failed(_) => {}
         }
         out
     }

@@ -33,11 +33,11 @@ enum SettingsPage: String, CaseIterable, Identifiable {
     /// Matches page names and the controls that appear on each page.
     func matches(_ query: String) -> Bool {
         let terms: String = switch self {
-        case .setup: "Preview sample captions demo try Gemini Apple on-device experimental speech download languages API key Keychain language auto detect translate translation target what's playing hint show match names spelling glossary terms list known names Google Search check names grounding cost audio permission privacy billing advanced model names Live Translate Transcribe Live audio source system audio one app only Chrome Safari microphone mic room in person"
+        case .setup: "Preview sample captions demo try Gemini Apple on-device experimental speech download languages account sign in sign out Google plan minutes buy manage payment billing language auto detect translate translation target what's playing hint show match names spelling glossary terms list known names audio permission privacy advanced audio source system audio one app only Chrome Safari microphone mic room in person"
         case .general: "overlay show hide click-through position size reset"
         case .captions: "appearance preview transparency opacity font text size original speech late behind lag delay note sound cues applause laughter music experimental speaker colours colors voices download model remove"
         case .history: "saved sessions transcript captions save keep retention days delete old search rename copy export txt srt vtt webvtt json import file audio video subtitles cancel"
-        case .connection: "Core Audio capture status failure notice delay latency lag p50 p95 median events log usage sent minutes month cost estimate price pause after limit session silence gate billing"
+        case .connection: "Core Audio capture status failure notice delay latency lag p50 p95 median events log usage sent minutes pause after limit session silence gate"
         case .about: "Doot version SwiftUI AppKit Rust"
         }
         return query.split(whereSeparator: { $0.isWhitespace }).allSatisfy {
@@ -163,7 +163,7 @@ struct DootSettingsView: View {
                 Section {
                     LabeledContent("Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1")
                     Text("SwiftUI and AppKit, with Core Audio capture and a Rust caption engine.")
-                    Text("The Gemini key is stored in this app's Keychain account.")
+                    Text("Your Doot sign-in is stored in the login Keychain.")
                         .foregroundStyle(.secondary)
                 }
             }
@@ -271,10 +271,9 @@ struct DootSettingsView: View {
                     .disabled(model.snapshot.phase == .stopping || model.quitting)
             }
             Section {
-                LabeledContent("Sent this session", value: usageText(model.onDevice ? 0 : model.sessionSentSeconds))
-                LabeledContent("Sent this month", value: usageText(model.monthSentSeconds))
+                LabeledContent("Sent this session", value: UsageFormat.duration(model.onDevice ? 0 : model.sessionSentSeconds))
                 if model.onDevice {
-                    Text("On-device: no audio is sent or billed. The monthly total does not grow. The session limit and silence gate apply only to cloud services.")
+                    Text("On-device: no audio is sent, and no minutes are used. The session limit and silence gate apply only to cloud captions.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Group {
@@ -285,13 +284,7 @@ struct DootSettingsView: View {
                 Text("Pauses the capture when this much audio has been sent. Resume allows the same time again. Applies to the next capture.")
                     .font(.caption).foregroundStyle(.secondary)
                 Toggle("Stop sending audio during silence", isOn: preference(\.silenceGate))
-                Text("The cloud service bills the audio that is sent. Captions resume when sound returns. Applies to the next capture.")
-                    .font(.caption).foregroundStyle(.secondary)
-                LabeledContent("Cost per minute") {
-                    TextField("Cost per minute", value: preference(\.costPerMinute), format: .number, prompt: Text("Not set"))
-                        .labelsHidden().multilineTextAlignment(.trailing).frame(width: 100)
-                }
-                Text("Optional. Enter the price from your Google bill, in your own currency. Doot does not know the price. The cost shown is an estimate: minutes sent times this number.")
+                Text("Audio that is sent counts toward the minutes of your plan. Captions resume when sound returns. Applies to the next capture.")
                     .font(.caption).foregroundStyle(.secondary)
                 }
                 .disabled(model.onDevice)
@@ -327,13 +320,6 @@ struct DootSettingsView: View {
         .formStyle(.grouped)
     }
 
-    /// Sent time, plus an estimated cost when the user entered a price.
-    private func usageText(_ seconds: Double) -> String {
-        let time = UsageFormat.duration(seconds)
-        guard let cost = UsageFormat.estimate(seconds: seconds, costPerMinute: model.preferences.costPerMinute) else { return time }
-        return "\(time) · estimated cost \(cost)"
-    }
-
     /// Routes edits through the model so preferences can be normalized and saved.
     private func preference<Value>(_ keyPath: WritableKeyPath<CaptionPreferences, Value>) -> Binding<Value> {
         Binding(get: { model.preferences[keyPath: keyPath] }, set: { value in
@@ -342,7 +328,7 @@ struct DootSettingsView: View {
     }
 }
 
-/// Edits the keys and next-session settings without contacting a service.
+/// Edits the account and next-session settings. Only the Account buttons contact the Doot server.
 @MainActor
 struct SetupView: View {
     @ObservedObject var model: AppModel
@@ -355,42 +341,12 @@ struct SetupView: View {
 
     var body: some View {
         Form {
-            if model.preferences.speechRoute.isCloud {
             Section {
-                if model.preferences.speechRoute == .sarvam {
-                    SecureField("Sarvam API key", text: $model.sarvamKey)
-                        .textContentType(.password).privacySensitive()
-                        .disabled(!model.loadedKeys.contains("sarvam"))
-                }
-                if model.preferences.speechRoute == .openai {
-                    SecureField("OpenAI API key", text: $model.openaiKey)
-                        .textContentType(.password).privacySensitive()
-                        .disabled(!model.loadedKeys.contains("openai"))
-                }
-                SecureField(model.preferences.speechRoute == .gemini ? "Gemini API key" : "Gemini API key (optional, for names)",
-                            text: $model.geminiKey)
-                    .textContentType(.password).privacySensitive()
-                    .disabled(!model.loadedKeys.contains("gemini"))
-                HStack {
-                    Button("Save Keys to Keychain") { _ = model.saveKeys() }
-                        .disabled(!model.keysLoaded)
-                    if !model.keysLoaded {
-                        Button("Retry Loading Key", action: model.loadKeys)
-                    }
-                }
-                if !model.keyStatus.isEmpty {
-                    Text(model.keyStatus).font(.callout).textSelection(.enabled)
-                }
-                if !model.keysLoaded {
-                    Label("Load the saved key before editing or saving it.", systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(DootStyle.warning)
-                }
+                AccountSettings(model: model)
             } header: {
-                Text(model.preferences.speechRoute.label)
+                Text("Account")
             } footer: {
-                Text(keyFooter)
-            }
-            .disabled(model.languagesLocked)
+                if let footer = accountFooter { Text(footer) }
             }
 
             Section("Your captions") {
@@ -431,11 +387,6 @@ struct SetupView: View {
                     .accessibilityHint("One name or term per line, or separate them with commas.")
                 Toggle("Learn names from captions", isOn: preference(\.learnNames))
                     .accessibilityHint("Gemini reads recent captions to find the show and fix the spelling of names.")
-                Toggle("Use Google Search for name lists", isOn: preference(\.nameSearch))
-                    .disabled(!nameLearningOn)
-                    .accessibilityHint("Name lists come from Google Search instead of Gemini alone. This costs extra.")
-                Text("When Doot knows what is playing, Gemini lists the names likely to be said, such as both squads or the main cast, so they are right from the start. With this on, Gemini checks the list with Google Search, which finds recent changes. It costs extra on your Google account. If Google refuses the search, Doot goes on without it. Needs name learning.")
-                    .font(.caption).foregroundStyle(.secondary)
             } header: {
                 Text("Spelling help")
             } footer: {
@@ -461,11 +412,6 @@ struct SetupView: View {
                     }
                     if model.preferences.speechRoute == .apple {
                         if #available(macOS 26, *) { AppleLanguageSettings(model: model) }
-                    } else if model.preferences.speechRoute == .gemini {
-                    TextField("Live Translate model", text: preference(\.liveTranslateModel), prompt: Text("Default"))
-                    TextField("Transcribe Live model", text: preference(\.transcribeModel), prompt: Text("Default"))
-                    Text("Preview model names change. Leave these empty unless Google renames a model. Doot uses the Live Translate field when translation is on, and the Transcribe Live field when it is off. Applies to the next capture.")
-                        .font(.caption).foregroundStyle(.secondary)
                     }
                 }
             }
@@ -478,7 +424,7 @@ struct SetupView: View {
             } header: {
                 Text("Try the overlay")
             } footer: {
-                Text("Plays a short sample in the overlay. It needs no key and no audio access. It follows the translation setting.")
+                Text("Plays a short sample in the overlay. It needs no account and no audio access. It follows the translation setting.")
             }
 
             Section {
@@ -493,7 +439,7 @@ struct SetupView: View {
                     )
                     .foregroundStyle(setupIssues.isEmpty ? DootStyle.accent : DootStyle.warning)
                 }
-                Text("This checks local fields only. It does not verify the key, service access, or audio permission.")
+                Text("This checks local fields only. It does not check the account, the plan, or audio permission.")
                     .font(.caption).foregroundStyle(.secondary)
             } header: {
                 Text("Check configuration")
@@ -540,10 +486,9 @@ struct SetupView: View {
         .onChange(of: model.languagesLocked) { _, locked in
             if locked { sourceLanguageOpen = false; targetLanguageOpen = false }
         }
-        .onChange(of: model.preferences.speechRoute) { _, route in
+        .onChange(of: model.preferences.speechRoute) { _, _ in
             sourceLanguageOpen = false
             targetLanguageOpen = false
-            if route.isCloud, !model.keysLoaded { model.loadKeys() }
         }
         .task {
             playingApps = Result { try AppAudio.playingSources() }
@@ -568,53 +513,27 @@ struct SetupView: View {
         }
     }
 
-    /// Says which service receives the audio and which account pays for it.
-    private var keyFooter: String {
-        let sent = model.preferences.audioSource.sentAudio
-        switch model.preferences.speechRoute {
-        case .sarvam:
-            return "Sarvam receives \(sent) during capture. Usage is billed to your Sarvam account. Translation into English uses Saaras; other targets use Sarvam text translation."
-        case .openai:
-            return "OpenAI receives \(sent) during capture. Usage is billed to your OpenAI account. Doot uses OpenAI's default models."
-        case .gemini, .apple:
-            return "Gemini receives \(sent) during capture. Usage is billed to your Google account."
-        }
+    /// Says where cloud captions send the audio. Apple captions stay on this Mac.
+    private var accountFooter: String? {
+        guard let service = model.preferences.speechRoute.serviceName else { return nil }
+        return "During capture, Doot sends \(model.preferences.audioSource.sentAudio) to \(service) for captions. It counts toward the minutes of your plan."
     }
 
-    /// Name learning runs only when it is on and a Gemini key is set.
-    private var nameLearningOn: Bool {
-        model.preferences.learnNames && !model.geminiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    /// Says what the hint, the glossary, and name learning do on this route, and what they send where.
+    /// Says what the hint, the glossary, and name learning do on this route.
     private var spellingFooter: String {
         let service = model.preferences.speechRoute.serviceName ?? "the speech service"
         let sentTo = model.preferences.speechRoute == .openai
-            ? "OpenAI Realtime takes no spelling list, so on this route they help only through name learning with Gemini."
+            ? "OpenAI Realtime takes no spelling list, so on this route they help only through name learning."
             : "Doot sends them to \(service), and to Gemini when name learning is on."
         let hint = "A show, film, or match name helps the service spell names. Names and terms are spellings that Doot always uses: one per line, or separated by commas. \(sentTo) It keeps up to 50 terms of 2 to 48 characters."
         guard model.preferences.learnNames else { return hint + " Applies to the next capture." }
-        let noKey = !nameLearningOn
-        let learning = noKey
-            ? "Name learning needs a Gemini API key; without one it is off."
-            : model.preferences.speechRoute != .gemini
-                ? "Name learning sends recent caption text to Google (Gemini) and is billed to your Google account."
-                : "Name learning sends recent caption text to Gemini, which is billed to your Google account."
-        return "\(hint) \(learning) Applies to the next capture."
+        return "\(hint) Name learning sends recent caption text to Gemini. When Doot knows what is playing, Gemini also lists the names likely to be said. Applies to the next capture."
     }
 
     private var setupIssues: [String] {
         var issues: [String] = []
-        if let service = model.preferences.speechRoute.serviceName {
-            let key = switch model.preferences.speechRoute {
-            case .sarvam: model.sarvamKey
-            case .openai: model.openaiKey
-            case .gemini, .apple: model.geminiKey
-            }
-            if !model.keysLoaded { issues.append("Load the saved keys.") }
-            if key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                issues.append("Enter a \(service) API key.")
-            }
+        if model.preferences.speechRoute.isCloud {
+            if model.account.token == nil { issues.append("Sign in to Doot.") }
         } else {
             if !SpeechRoute.appleAvailable { issues.append("Apple captions need macOS 26 or later.") }
             if model.preferences.sourceLanguage == "auto" { issues.append("Choose a speech language. Apple cannot detect it automatically.") }

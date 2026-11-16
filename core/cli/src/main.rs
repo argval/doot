@@ -63,12 +63,26 @@ struct Shared {
     /// Names and terms spelled right, comma-separated: "Kylian Mbappé,Vinícius". Gemini and Sarvam only.
     #[arg(long, default_value = "")]
     glossary: String,
+    /// Doot relay base URL (https, or http for localhost). Sends through the relay with the
+    /// session token in DOOT_TOKEN instead of a provider key.
+    #[arg(long, value_parser = relay_url)]
+    relay: Option<String>,
+    /// The Doot session token for `--relay`.
+    #[arg(long, env = "DOOT_TOKEN", hide_env_values = true)]
+    doot_token: Option<String>,
+}
+
+/// Checks `--relay` with the same rule as the app (see `doot_core::relay::check_url`).
+fn relay_url(url: &str) -> Result<String, String> {
+    doot_core::relay::check_url(url).ok_or_else(|| "must be an https URL (http only for localhost) with no query, fragment, or credentials".into())
 }
 
 impl Shared {
     /// The key for a provider (`None` when missing or empty) and the name of its variable.
+    /// With `--relay` every provider uses the Doot session token.
     fn key(&self, provider: Provider) -> (Option<&str>, &'static str) {
         let (key, name) = match provider {
+            _ if self.relay.is_some() => (&self.doot_token, "DOOT_TOKEN"),
             Provider::Gemini => (&self.api_key, "GEMINI_API_KEY"),
             Provider::Openai => (&self.openai_key, "OPENAI_API_KEY"),
             Provider::Sarvam => (&self.sarvam_key, "SARVAM_API_KEY"),
@@ -215,6 +229,10 @@ impl CaptionListener for Printer {
                 s.errors += 1;
                 format!("[{t:7.3}s] ERROR         {message}")
             }
+            CaptionEvent::Account { problem } => {
+                s.errors += 1;
+                format!("[{t:7.3}s] ACCOUNT       {problem}")
+            }
         };
         if self.verbose {
             println!("{line}");
@@ -315,6 +333,7 @@ fn run_clip(shared: &Shared, provider: Provider, input: &ClipInput, verbose: boo
     config.history_dir = input.history_dir.clone();
     config.context_hint = doot_core::config::normalize_hint(&shared.hint);
     config.glossary = doot_core::config::clean_glossary(&shared.glossary.split(',').collect::<Vec<_>>());
+    config.relay = shared.relay.clone();
 
     let printer = Arc::new(Printer { start: Instant::now(), translating, verbose, state: Mutex::new(State::default()) });
     let state = || printer.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -444,7 +463,11 @@ fn find_clips(dir: &Path) -> Result<Vec<Clip>, String> {
 fn pick_providers(requested: &[Provider], shared: &Shared) -> Result<Vec<Provider>, String> {
     if requested.is_empty() {
         let found: Vec<Provider> = Provider::value_variants().iter().copied().filter(|p| shared.key(*p).0.is_some()).collect();
-        return if found.is_empty() { Err("no provider key found (set GEMINI_API_KEY, OPENAI_API_KEY or SARVAM_API_KEY)".into()) } else { Ok(found) };
+        return match found.is_empty() {
+            true if shared.relay.is_some() => Err("missing DOOT_TOKEN".into()),
+            true => Err("no provider key found (set GEMINI_API_KEY, OPENAI_API_KEY or SARVAM_API_KEY)".into()),
+            false => Ok(found),
+        };
     }
     let mut picked: Vec<Provider> = Vec::new();
     for provider in requested {
@@ -770,10 +793,25 @@ mod tests {
 
     #[test]
     fn providers_come_from_the_keys_and_a_named_one_without_a_key_is_an_error() {
-        let shared = |gemini: Option<&str>| Shared { src: "auto".into(), dst: "none".into(), api_key: gemini.map(Into::into), openai_key: Some(String::new()), sarvam_key: None, model: None, chunk_ms: 50, hint: String::new(), glossary: String::new() };
+        let shared = |gemini: Option<&str>| Shared { src: "auto".into(), dst: "none".into(), api_key: gemini.map(Into::into), openai_key: Some(String::new()), sarvam_key: None, model: None, chunk_ms: 50, hint: String::new(), glossary: String::new(), relay: None, doot_token: None };
         let names = |p: Vec<Provider>| p.iter().map(|p| p.name()).collect::<Vec<_>>();
         assert_eq!(names(pick_providers(&[], &shared(Some("k"))).unwrap()), ["gemini"], "an empty key is no key");
         assert!(pick_providers(&[], &shared(None)).is_err());
         assert_eq!(pick_providers(&[Provider::Openai], &shared(Some("k"))).unwrap_err(), "missing OPENAI_API_KEY");
+    }
+
+    #[test]
+    fn relay_uses_the_doot_token_for_every_provider() {
+        let parse = |args: &[&str]| Cli::try_parse_from(["doot-cli", "transcribe", "--wav", "a.wav"].iter().chain(args));
+        let Command::Transcribe(args) = parse(&["--relay", "https://api.example.com/", "--provider", "sarvam"]).unwrap().command else { panic!("transcribe") };
+        assert_eq!(args.shared.relay.as_deref(), Some("https://api.example.com"), "a trailing slash is trimmed");
+        for bad in ["http://api.example.com", "https://api.example.com/?token=x", "api.example.com"] {
+            assert!(parse(&["--relay", bad]).is_err(), "{bad}");
+        }
+        let relayed = |token: Option<&str>| Shared { src: "hi".into(), dst: "none".into(), api_key: Some("gemini-key".into()), openai_key: None, sarvam_key: None, model: None, chunk_ms: 50, hint: String::new(), glossary: String::new(), relay: args.shared.relay.clone(), doot_token: token.map(Into::into) };
+        assert_eq!(relayed(Some("tok")).key(Provider::Openai), (Some("tok"), "DOOT_TOKEN"), "the token replaces the provider key");
+        assert_eq!(relayed(None).key(Provider::Gemini), (None, "DOOT_TOKEN"));
+        assert_eq!(pick_providers(&[], &relayed(None)).unwrap_err(), "missing DOOT_TOKEN");
+        assert_eq!(pick_providers(&[Provider::Sarvam], &relayed(Some(""))).unwrap_err(), "missing DOOT_TOKEN", "an empty token is no token");
     }
 }

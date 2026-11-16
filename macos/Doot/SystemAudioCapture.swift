@@ -309,7 +309,7 @@ enum LiveSession {
       try journal.checkCancellation()
       while try capture.read(into: &scratch) != nil {}
       guard Date() < connectionDeadline else {
-        throw SessionError.failed("The caption service did not connect within 15 seconds. Check the key and network.")
+        throw SessionError.failed("The caption service did not connect within 15 seconds. Check the network.")
       }
       Thread.sleep(forTimeInterval: 0.01)
     }

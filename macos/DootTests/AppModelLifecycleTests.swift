@@ -33,7 +33,7 @@ final class AppModelLifecycleTests: XCTestCase {
     XCTAssertNil(model.snapshot.failure)
   }
 
-  func testAppleStartNeedsNoKeyAndNeverCountsUsageOrPausesForTheLimit() async throws {
+  func testAppleStartNeedsNoAccountAndNeverCountsUsageOrPausesForTheLimit() async throws {
     let defaults = try throwawayDefaults(), engine = FakeEngine()
     engine.sent = 3_600
     let model = AppModel(appleRunner: { _, journal, ready, _ in
@@ -43,16 +43,12 @@ final class AppModelLifecycleTests: XCTestCase {
     }, defaults: defaults)
     model.usagePollInterval = .milliseconds(10)
     model.updatePreferences { $0.speechRoute = .apple; $0.sessionLimitMinutes = 15 }
-    model.loadKeys()
-    XCTAssertFalse(model.keysLoaded, "Apple must not read the Keychain.")
-    XCTAssertTrue(model.geminiKey.isEmpty)
-    XCTAssertFalse(model.saveKeys(), "Apple must not save a key.")
+    XCTAssertEqual(model.account, .signedOut())
     model.toggleCapture()
     try await until("Apple capturing") { model.snapshot.phase == .capturing }
     try await Task.sleep(for: .milliseconds(40))
     XCTAssertTrue(model.onDevice)
     XCTAssertEqual(model.sessionSentSeconds, 0)
-    XCTAssertEqual(model.monthSentSeconds, 0)
     XCTAssertEqual(model.snapshot.phase, .capturing)
     model.pause()
     XCTAssertTrue(engine.paused)
@@ -60,7 +56,7 @@ final class AppModelLifecycleTests: XCTestCase {
     XCTAssertFalse(engine.paused)
     model.stop()
     try await until("idle") { model.snapshot.phase == .idle }
-    XCTAssertEqual(model.monthSentSeconds, 0)
+    XCTAssertEqual(model.sessionSentSeconds, 0)
   }
 
   func testMissingAppleAssetsOffersSettingsWithoutStartingCapture() async throws {
@@ -73,7 +69,6 @@ final class AppModelLifecycleTests: XCTestCase {
     try await until("missing asset failure") { model.snapshot.phase == .failed }
     XCTAssertTrue(model.snapshot.failure?.message.contains("Download the Apple speech language") == true)
     XCTAssertNil(model.snapshot.failure?.recovery, "The existing nil recovery opens Settings.")
-    XCTAssertFalse(model.keysLoaded)
   }
 
   func testCueDoesNotClearAnUntranslatedLineOrProviderNotice() async throws {
@@ -322,7 +317,6 @@ final class AppModelLifecycleTests: XCTestCase {
     XCTAssertEqual(model.snapshot.phase, .capturing, "Resume grants a full new interval.")
     engine.sent = 30 * 60
     try await until("second limit pause") { model.snapshot.phase == .paused }
-    XCTAssertEqual(model.monthSentSeconds, 30 * 60, "Each sent second is counted once for the month.")
     model.stop()
     try await until("idle") { model.snapshot.phase == .idle }
   }
@@ -339,7 +333,7 @@ final class AppModelLifecycleTests: XCTestCase {
     engine.sent = 500 * 60 + 7
     model.stop()
     try await until("idle") { model.snapshot.phase == .idle }
-    XCTAssertEqual(model.monthSentSeconds, 500 * 60 + 7, "The final read happens after the engine stops.")
+    XCTAssertEqual(model.sessionSentSeconds, 500 * 60 + 7, "The final read happens after the engine stops.")
   }
 
   func testEngineRejectionIsShownAsPlainTextAndOffersSettings() async throws {
@@ -351,89 +345,58 @@ final class AppModelLifecycleTests: XCTestCase {
     XCTAssertEqual(model.snapshot.failure, CaptionFailure(message: "model name is too long", recovery: nil))
   }
 
-  func testStartPassesTheModelForTheModeAndTheSilenceGate() async throws {
+  /// A model signed in with a fake server, so no Keychain or network is used.
+  private func signedInModel(_ seen: SettingsBox) throws -> AppModel {
+    let server = FakeAccountServer()
+    server.token = "doot_session"
+    let model = AppModel(runner: { settings, _, _, _ in seen.value = settings }, defaults: try throwawayDefaults(),
+      accounts: server.services())
+    model.restoreAccount()
+    return model
+  }
+
+  func testCloudStartSendsTheTokenToTheDootServerWithFixedModels() async throws {
     let seen = SettingsBox()
-    let model = AppModel(runner: { settings, _, _, _ in seen.value = settings }, defaults: try throwawayDefaults())
+    let model = try signedInModel(seen)
     model.updatePreferences {
       $0.translateEnabled = true
       $0.sourceLanguage = "es"
       $0.targetLanguage = "en"
-      $0.liveTranslateModel = "live-translate-x"
-      $0.transcribeModel = "transcribe-y"
-    }
-    model.start()
-    try await until("settings") { seen.value != nil }
-    XCTAssertEqual(seen.value?.model, "live-translate-x")
-    XCTAssertEqual(seen.value?.silenceGate, true, "The gate is on by default.")
-  }
-
-  func testSarvamStartUsesTheSarvamKeyAndTheGeminiKeyOnlyForNameLearning() async throws {
-    let seen = SettingsBox()
-    let model = AppModel(runner: { settings, _, _, _ in seen.value = settings }, defaults: try throwawayDefaults())
-    model.updatePreferences {
-      $0.speechRoute = .sarvam
-      $0.sourceLanguage = "hi"
-      $0.translateEnabled = true
-      $0.targetLanguage = "ta"
-      $0.liveTranslateModel = "gemini-only-model"
-    }
-    model.sarvamKey = "sarvam-key"
-    model.geminiKey = "gemini-key"
-    model.start()
-    try await until("settings") { seen.value != nil }
-    XCTAssertEqual(seen.value?.service, .sarvam)
-    XCTAssertEqual(seen.value?.apiKey, "sarvam-key")
-    XCTAssertEqual(seen.value?.contextKey, "gemini-key", "Name learning is on by default and uses Gemini.")
-    XCTAssertNil(seen.value?.model, "Gemini model names must not reach Sarvam.")
-    XCTAssertEqual(seen.value?.dstLang, "ta")
-  }
-
-  func testOpenAIStartUsesTheOpenAIKeyAndNoGeminiModel() async throws {
-    let seen = SettingsBox()
-    let model = AppModel(runner: { settings, _, _, _ in seen.value = settings }, defaults: try throwawayDefaults())
-    model.updatePreferences {
-      $0.speechRoute = .openai
-      $0.sourceLanguage = "es"
-      $0.translateEnabled = true
-      $0.targetLanguage = "en"
-      $0.liveTranslateModel = "gemini-only-model"
-    }
-    model.openaiKey = "openai-key"
-    model.geminiKey = "gemini-key"
-    model.start()
-    try await until("settings") { seen.value != nil }
-    XCTAssertEqual(seen.value?.service, .openAi)
-    XCTAssertEqual(seen.value?.apiKey, "openai-key")
-    XCTAssertEqual(seen.value?.contextKey, "gemini-key", "Name learning still uses the Gemini key.")
-    XCTAssertNil(seen.value?.model, "Gemini model names must not reach OpenAI.")
-    XCTAssertEqual(seen.value?.dstLang, "en")
-  }
-
-  func testGlossaryAndNameSearchReachTheEngineSettings() async throws {
-    let seen = SettingsBox()
-    let model = AppModel(runner: { settings, _, _, _ in seen.value = settings }, defaults: try throwawayDefaults())
-    model.updatePreferences {
       $0.glossaryText = "Kylian Mbappé\nVinícius Júnior, Jude Bellingham"
-      $0.nameSearch = true
     }
-    model.geminiKey = "gemini-key"
-    model.start()
+    model.toggleCapture()
     try await until("settings") { seen.value != nil }
+    XCTAssertEqual(seen.value?.relayUrl, "http://localhost:8787")
+    XCTAssertEqual(seen.value?.apiKey, "doot_session")
+    XCTAssertEqual(seen.value?.contextKey, "doot_session", "Name learning is on by default and uses the same token.")
+    XCTAssertNil(seen.value?.model, "The server allows fixed models only.")
+    XCTAssertEqual(seen.value?.nameSearch, false)
+    XCTAssertEqual(seen.value?.silenceGate, true, "The gate is on by default.")
     XCTAssertEqual(seen.value?.glossary, ["Kylian Mbappé", "Vinícius Júnior", " Jude Bellingham"])
-    XCTAssertEqual(seen.value?.nameSearch, true)
   }
 
-  func testNameLearningIsOffWhenTurnedOffOrWithoutAGeminiKey() async throws {
-    for (learn, key) in [(false, "gemini-key"), (true, "")] {
+  func testEveryCloudRouteUsesTheTokenAndNameLearningCanBeOff() async throws {
+    for (route, service, learn) in [(SpeechRoute.sarvam, SpeechService.sarvam, true), (.openai, .openAi, false)] {
       let seen = SettingsBox()
-      let model = AppModel(runner: { settings, _, _, _ in seen.value = settings }, defaults: try throwawayDefaults())
-      model.updatePreferences { $0.learnNames = learn }
-      model.geminiKey = key
-      model.start()
+      let model = try signedInModel(seen)
+      model.updatePreferences { $0.speechRoute = route; $0.learnNames = learn }
+      model.toggleCapture()
       try await until("settings") { seen.value != nil }
-      XCTAssertEqual(seen.value?.service, .gemini)
-      XCTAssertNil(seen.value?.contextKey, "learn \(learn), key \(key.isEmpty ? "empty" : "set")")
+      XCTAssertEqual(seen.value?.service, service)
+      XCTAssertEqual(seen.value?.apiKey, "doot_session")
+      XCTAssertEqual(seen.value?.contextKey, learn ? "doot_session" : nil)
     }
+  }
+
+  func testCloudStartWhileSignedOutDoesNotStartAndAsksForSignIn() async throws {
+    let calls = Counter()
+    let model = AppModel(runner: { _, _, _, _ in calls.increment() }, defaults: try throwawayDefaults(),
+      accounts: FakeAccountServer().services())
+    model.toggleCapture()
+    XCTAssertEqual(model.snapshot.phase, .failed)
+    XCTAssertEqual(model.snapshot.failure, CaptionFailure(message: "Sign in to Doot to use cloud captions.", recovery: nil))
+    try await Task.sleep(for: .milliseconds(30))
+    XCTAssertEqual(calls.value, 0)
   }
 
   func testStillStoppingNoticeNamesTheWait() async throws {

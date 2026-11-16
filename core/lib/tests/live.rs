@@ -121,6 +121,7 @@ fn run_provider(wav: &str, src: &str, dst: Option<&str>, silence_gate: bool, pro
             CaptionEvent::Speaker { .. } | CaptionEvent::Context { .. } => {}
             CaptionEvent::Status { message } => statuses.push(message),
             CaptionEvent::Error { message } => panic!("engine error: {message}"),
+            CaptionEvent::Account { problem } => panic!("account problem: {problem}"),
         }
     }
     assert!(!segments.is_empty(), "no captions arrived");

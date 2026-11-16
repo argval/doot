@@ -7,6 +7,31 @@ pub enum TranslationStatus {
     Final,
 }
 
+/// Why the Doot relay will not caption for this account (relay mode only). Retrying the same
+/// session cannot help: the host asks the user to act.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountProblem {
+    /// The session token is missing, unknown, or revoked.
+    SignInNeeded,
+    /// The account has no active plan.
+    NoPlan,
+    /// The plan's minutes for this period are spent.
+    MinutesUsedUp,
+    /// Another live session started on this account.
+    Replaced,
+}
+
+impl std::fmt::Display for AccountProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::SignInNeeded => "sign in to Doot again",
+            Self::NoPlan => "the Doot account has no active plan",
+            Self::MinutesUsedUp => "the Doot minutes for this period are used up",
+            Self::Replaced => "captions started in another session on this account",
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum CaptionEvent {
     /// Latest recognition preview, split as for `Translation`: `committed` + `tentative` is the
@@ -33,6 +58,8 @@ pub enum CaptionEvent {
     Context { title: String, names: u32 },
     Status { message: String },
     Error { message: String },
+    /// The relay refused the account. Captions stopped and do not reconnect.
+    Account { problem: AccountProblem },
 }
 
 /// Implemented by the host app. Called from a Rust thread: hop to the main
