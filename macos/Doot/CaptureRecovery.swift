@@ -62,7 +62,7 @@ struct CaptureSupervisor {
     restarts.removeAll { now.timeIntervalSince($0) > window }
     guard restarts.count < limits.maxRestarts else {
       return .fail(
-        "System audio capture restarted \(limits.maxRestarts) times in \(Int(limits.restartWindow)) seconds. Check the output device and Doot's audio access in Privacy & Security, then start again."
+        "Audio capture restarted \(limits.maxRestarts) times in \(Int(limits.restartWindow)) seconds. Check the audio device and Doot's audio access in Privacy & Security, then start again."
       )
     }
     restarts.append(now)
@@ -82,7 +82,7 @@ struct CaptureSupervisor {
   mutating func restartFailed(now: Date, error: String) -> Action {
     guard let since = recoveringSince, now.timeIntervalSince(since) < limits.deviceWait else {
       return .fail(
-        "System audio capture could not restart for \(Int(limits.deviceWait)) seconds. \(error) Connect an audio output device or check Doot's audio access, then start again."
+        "Audio capture could not restart for \(Int(limits.deviceWait)) seconds. \(error) Check the audio device and Doot's audio access, then start again."
       )
     }
     return .none

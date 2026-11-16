@@ -3,6 +3,7 @@
 
 use crate::audio::SAMPLE_RATE;
 use crate::config::{EngineConfig, Secret};
+use crate::context::Learned;
 use crate::gemini::{Sink, Ws, json_of};
 use crate::provider::{ProviderConnection, ProviderError, ProviderEvent, SpeechProvider, Timed};
 use data_encoding::BASE64;
@@ -21,6 +22,10 @@ use tokio_tungstenite::tungstenite::{self, Message};
 
 const ENDPOINT: &str = "wss://api.sarvam.ai/speech-to-text-realtime/ws";
 const TRANSLATE_URL: &str = "https://api.sarvam.ai/translate";
+/// Sarvam's `keyterms` limits: 50 terms of at most 64 characters, `saaras:v4` only. The list is
+/// read when the connection opens and cannot change during it.
+pub(crate) const MAX_KEYTERMS: usize = 50;
+pub(crate) const MAX_KEYTERM_CHARS: usize = 64;
 /// Match the gateway's keepalive before Sarvam's inactivity timeout.
 const PING_INTERVAL: Duration = Duration::from_secs(20);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(8);
@@ -78,6 +83,8 @@ pub struct SarvamRealtime {
     route: Route,
     model: String,
     prompt: watch::Sender<String>,
+    /// The word list for the next connection: the glossary at first, then learned names too.
+    terms: Arc<Mutex<Vec<String>>>,
     sent: Arc<AtomicU64>,
     client: reqwest::Client,
     /// A permanent error (bad key, model, or setting) from a running session. Later
@@ -93,11 +100,8 @@ impl SarvamRealtime {
             Some(target) if short(target) == "en" => Route::English,
             Some(target) => Route::Cascade(target.into()),
         };
-        let prompt = if config.context_hint.trim().is_empty() {
-            String::new()
-        } else {
-            format!("The listener is watching or listening to: {}. Prefer these spellings.", config.context_hint)
-        };
+        let prompt = Learned::default().speech_bias(&config.context_hint, &config.glossary);
+        let terms = Learned::default().keyterms(&config.glossary, MAX_KEYTERMS, MAX_KEYTERM_CHARS);
         Self {
             api_key: config.api_key.clone(),
             endpoint: ENDPOINT.into(),
@@ -106,6 +110,7 @@ impl SarvamRealtime {
             route,
             model: config.model.clone().unwrap_or_else(|| "saaras:v4".into()),
             prompt: watch::channel(prompt).0,
+            terms: Arc::new(Mutex::new(terms)),
             sent: Arc::default(),
             client: crate::http::client(),
             rejected: Arc::default(),
@@ -137,6 +142,10 @@ impl SarvamRealtime {
         ]);
         if !prompt.is_empty() {
             url.query_pairs_mut().append_pair("prompt", prompt);
+        }
+        let terms = self.terms.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if !terms.is_empty() && self.model.starts_with("saaras:v4") {
+            url.query_pairs_mut().append_pair("keyterms", &serde_json::to_string(&terms).unwrap_or_default());
         }
         Ok(url)
     }
@@ -217,6 +226,10 @@ impl SpeechProvider for SarvamRealtime {
     /// The running session sends it as `config.update`; Sarvam uses it from the next utterance.
     fn set_prompt(&self, prompt: String) {
         self.prompt.send_replace(prompt);
+    }
+
+    fn set_terms(&self, terms: Vec<String>) {
+        *self.terms.lock().unwrap_or_else(|e| e.into_inner()) = terms;
     }
 }
 
@@ -617,6 +630,20 @@ mod tests {
         Arc::new(SarvamRealtime::new(&config).with_endpoints(endpoint, translate_url))
     }
 
+    #[test]
+    fn keyterms_go_in_the_url_from_the_glossary_then_the_newest_list() {
+        let keyterms = |sarvam: &SarvamRealtime| sarvam.url("").unwrap().query_pairs().find(|(k, _)| k == "keyterms").map(|(_, v)| v.into_owned());
+        let mut config = EngineConfig::new("hi", None, Secret::new("k"));
+        assert_eq!(keyterms(&SarvamRealtime::new(&config)), None, "no glossary, no keyterms");
+        config.glossary = vec!["Virat Kohli".into(), "Wankhede".into()];
+        let sarvam = SarvamRealtime::new(&config);
+        assert_eq!(keyterms(&sarvam).as_deref(), Some(r#"["Virat Kohli","Wankhede"]"#));
+        sarvam.set_terms(vec!["Rohit Sharma".into()]);
+        assert_eq!(keyterms(&sarvam).as_deref(), Some(r#"["Rohit Sharma"]"#), "the next connection gets the new list");
+        config.model = Some("saarika:v2.5".into());
+        assert_eq!(keyterms(&SarvamRealtime::new(&config)), None, "only saaras:v4 takes keyterms");
+    }
+
     async fn connect(provider: Arc<SarvamRealtime>, sockets: &mut mpsc::Receiver<ServerWs>) -> (ProviderConnection, ServerWs) {
         let connecting = tokio::spawn(async move { provider.connect().await });
         let mut server = sockets.recv().await.unwrap();
@@ -912,6 +939,14 @@ mod tests {
         assert_final(event(&mut session.events).await, "धन्यवाद।", "");
         assert_eq!(session.events.recv().await, None);
         assert_eq!(sarvam.sent_samples().load(Ordering::Relaxed), (3 + SILENCE_SAMPLES + 800) as u64);
+    }
+
+    #[test]
+    fn the_first_prompt_has_the_glossary_without_a_hint_or_learning() {
+        let config = EngineConfig { glossary: vec!["Virat Kohli".into()], ..EngineConfig::new("hi", None, Secret::new("k")) };
+        let sarvam = SarvamRealtime::new(&config);
+        let url = sarvam.url(&sarvam.prompt.borrow()).unwrap();
+        assert_eq!(url.query_pairs().find(|(key, _)| key == "prompt").unwrap().1, "Known names and terms: Virat Kohli. Prefer these spellings.");
     }
 
     #[tokio::test]

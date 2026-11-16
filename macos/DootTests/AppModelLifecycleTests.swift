@@ -122,6 +122,39 @@ final class AppModelLifecycleTests: XCTestCase {
     XCTAssertEqual(model.snapshot.failure, CaptionFailure(message: "Tap denied.", recovery: .audioPermissions))
   }
 
+  func testMicrophoneSourceOffersTheMicrophonePaneForSilenceAndDenial() async throws {
+    let seen = JournalBox(), starts = Counter()
+    let model = AppModel(runner: { _, journal, _, _ in
+      starts.increment()
+      guard starts.value == 1 else { throw SessionError.audioAccess("Mic denied.") }
+      seen.journal = journal
+      try Self.waitForCancel(journal)
+    }, defaults: try throwawayDefaults())
+    model.updatePreferences { $0.audioSource = .microphone }
+    model.start()
+    XCTAssertEqual(model.sessionSource, .microphone)
+    try await until("journal") { seen.journal != nil }
+    try XCTUnwrap(seen.journal).reportNoSignal(true)
+    try await until("warning") { model.snapshot.audioWarning != nil }
+    XCTAssertEqual(model.snapshot.audioWarning?.recovery, .microphonePermission)
+    XCTAssertTrue(model.snapshot.audioWarning?.message.contains("microphone") == true)
+    model.stop()
+    try await until("idle") { model.snapshot.phase == .idle }
+    model.start()
+    try await until("failure") { model.snapshot.phase == .failed }
+    XCTAssertEqual(model.snapshot.failure, CaptionFailure(message: "Mic denied.", recovery: .microphonePermission))
+  }
+
+  func testAppSourceThatIsNotPlayingFailsWithRetry() async throws {
+    let model = AppModel(runner: { _, _, _, _ in throw AppAudio.NotPlaying(name: "Safari") }, defaults: try throwawayDefaults())
+    model.updatePreferences { $0.audioSource = .app(bundleID: "com.apple.Safari", name: "Safari") }
+    model.start()
+    XCTAssertEqual(model.sessionSource, .app(bundleID: "com.apple.Safari", name: "Safari"))
+    try await until("failure") { model.snapshot.phase == .failed }
+    XCTAssertEqual(model.snapshot.failure,
+      CaptionFailure(message: "No audio from Safari yet. Play something in Safari, then start again.", recovery: .retry))
+  }
+
   func testOtherFailureOffersRetryAndRestartClearsIt() async throws {
     let model = AppModel { _, _, _, _ in throw SessionError.failed("No output device.") }
     model.start()
@@ -174,7 +207,7 @@ final class AppModelLifecycleTests: XCTestCase {
       if starts.value == 1 {
         let now = AudioConvertHostTimeToNanos(AudioGetCurrentHostTime())
         journal.recordCapturedAudio([0.5], nanoseconds: now - 500_000_000, sampleRate: 48_000)
-        journal.onEvent(event: .sourcePartial(segment: 1, text: "hello"))
+        journal.onEvent(event: .sourcePartial(segment: 1, committed: "", tentative: "hello"))
       }
       try Self.waitForCancel(journal)
     }
@@ -186,6 +219,31 @@ final class AppModelLifecycleTests: XCTestCase {
     XCTAssertEqual(model.captionLag.count, 0)
     model.stop()
     try await until("second idle") { model.snapshot.phase == .idle }
+  }
+
+  func testLateNoteShowsWhenCaptionsRunLateAndClearsOnPause() async throws {
+    let engine = FakeEngine()
+    let model = AppModel(runner: { _, journal, onReady, _ in
+      journal.attach(engine.control)
+      try onReady()
+      // Onsets 9, 7, and 5 s ago, each after 2 s of quiet: lags of about 9, 7, and 5 s.
+      let now = AudioConvertHostTimeToNanos(AudioGetCurrentHostTime())
+      for (segment, ago) in [(UInt64(1), UInt64(9)), (2, 7), (3, 5)] {
+        journal.recordCapturedAudio([0.5], nanoseconds: now - ago * 1_000_000_000, sampleRate: 48_000)
+        journal.onEvent(event: .sourcePartial(segment: segment, committed: "", tentative: "late"))
+      }
+      try Self.waitForCancel(journal)
+    }, defaults: try throwawayDefaults())
+    XCTAssertNil(model.snapshot.lateSeconds)
+    model.start()
+    try await until("late note") { model.snapshot.lateSeconds != nil }
+    XCTAssertEqual(model.snapshot.lateSeconds, 7, "The median of the newest samples, in whole seconds.")
+    try await until("capturing") { model.snapshot.phase == .capturing }
+    model.pause()
+    XCTAssertNil(model.snapshot.lateSeconds, "Pause clears the note.")
+    model.stop()
+    try await until("idle") { model.snapshot.phase == .idle }
+    XCTAssertNil(model.snapshot.lateSeconds)
   }
 
   /// A model whose fake worker lends `engine` to the journal and reports ready, like the real one.
@@ -328,6 +386,20 @@ final class AppModelLifecycleTests: XCTestCase {
     XCTAssertEqual(seen.value?.contextKey, "gemini-key", "Name learning is on by default and uses Gemini.")
     XCTAssertNil(seen.value?.model, "Gemini model names must not reach Sarvam.")
     XCTAssertEqual(seen.value?.dstLang, "ta")
+  }
+
+  func testGlossaryAndNameSearchReachTheEngineSettings() async throws {
+    let seen = SettingsBox()
+    let model = AppModel(runner: { settings, _, _, _ in seen.value = settings }, defaults: try throwawayDefaults())
+    model.updatePreferences {
+      $0.glossaryText = "Kylian Mbappé\nVinícius Júnior, Jude Bellingham"
+      $0.nameSearch = true
+    }
+    model.geminiKey = "gemini-key"
+    model.start()
+    try await until("settings") { seen.value != nil }
+    XCTAssertEqual(seen.value?.glossary, ["Kylian Mbappé", "Vinícius Júnior", " Jude Bellingham"])
+    XCTAssertEqual(seen.value?.nameSearch, true)
   }
 
   func testNameLearningIsOffWhenTurnedOffOrWithoutAGeminiKey() async throws {

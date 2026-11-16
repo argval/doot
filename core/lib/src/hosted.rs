@@ -163,7 +163,7 @@ mod tests {
         hosted.partial("Hi there", "");
         hosted.finish("Hi there.", "", 0, 1);
         hosted.add_cue("[music]", 0);
-        assert_eq!(*collected.0.lock().unwrap(), [CaptionEvent::SourcePartial { segment: 1, text: "Hi".into() }]);
+        assert_eq!(*collected.0.lock().unwrap(), [CaptionEvent::SourcePartial { segment: 1, committed: String::new(), tentative: "Hi".into() }]);
     }
 
     /// Calls back into the engine from `on_event`: a partial, then `stop`.
@@ -196,7 +196,10 @@ mod tests {
         *listener.engine.lock().unwrap() = Arc::downgrade(&hosted);
         hosted.partial("Hi", "");
         hosted.finish("Hi there.", "", 0, 1);
-        let expected = [CaptionEvent::SourcePartial { segment: 1, text: "Hi".into() }, CaptionEvent::SourcePartial { segment: 1, text: "Hi there".into() }];
+        let expected = [
+            CaptionEvent::SourcePartial { segment: 1, committed: String::new(), tentative: "Hi".into() },
+            CaptionEvent::SourcePartial { segment: 1, committed: "Hi".into(), tentative: " there".into() },
+        ];
         assert_eq!(*listener.seen.lock().unwrap(), expected, "the nested call is delivered after the event that made it; then stop ends the session");
     }
 }

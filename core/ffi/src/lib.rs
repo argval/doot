@@ -21,12 +21,15 @@ pub enum TranslationStatus {
 
 #[uniffi::remote(Enum)]
 pub enum CaptionEvent {
-    SourcePartial { segment: u64, text: String },
+    /// `committed` + `tentative` is the shown source text. `committed` only grows until SourceFinal.
+    SourcePartial { segment: u64, committed: String, tentative: String },
     /// The text can be empty when the service returned a translation without a transcript.
     SourceFinal { segment: u64, text: String },
     Translation { segment: u64, committed: String, tentative: String, status: TranslationStatus, revision: u32 },
     /// Who spoke a finished segment, counted from 1. Sent after its final events, when known.
     Speaker { segment: u64, speaker: u8 },
+    /// The program name learning guessed (or the hint) and how many names it holds.
+    Context { title: String, names: u32 },
     Status { message: String },
     Error { message: String },
 }
@@ -142,6 +145,12 @@ pub struct EngineSettings {
     /// wait up to 4 s after their audio for a speaker before they are saved.
     #[uniffi(default = false)]
     pub speaker_labels: bool,
+    /// Names and terms the user knows are spelled right. Cleaned, not rejected: see `clean_glossary`.
+    #[uniffi(default)]
+    pub glossary: Vec<String>,
+    /// Name learning looks names up with Google Search. Needs `context_key`; Google bills each search.
+    #[uniffi(default = false)]
+    pub name_search: bool,
 }
 
 /// A key goes into a header or URL: visible ASCII only.
@@ -177,6 +186,8 @@ fn check_lang(field: &str, value: &str) -> Result<(), EngineError> {
 const MAX_HINT_CHARS: usize = 200;
 /// Longest model name accepted.
 const MAX_MODEL_CHARS: usize = 100;
+/// Most glossary text accepted before it is cleaned to 50 terms of 2 to 48 characters.
+const MAX_GLOSSARY_CHARS: usize = 10_000;
 
 /// History lives in a folder the app names with an absolute path.
 fn check_dir(dir: &str) -> Option<&Path> {
@@ -210,6 +221,12 @@ impl EngineSettings {
         if hint.chars().count() > MAX_HINT_CHARS || hint.chars().any(|c| c.is_control() && !c.is_whitespace()) {
             return Err(invalid(format!("context_hint must be at most {MAX_HINT_CHARS} characters of text")));
         }
+        // As with the hint: control characters and absurd sizes are rejected; other input is
+        // cleaned (terms out of 2 to 48 characters, repeats, and terms after the 50th are dropped).
+        let glossary_chars: usize = self.glossary.iter().map(|term| term.chars().count()).sum();
+        if glossary_chars > MAX_GLOSSARY_CHARS || self.glossary.iter().flat_map(|term| term.chars()).any(|c| c.is_control() && !c.is_whitespace()) {
+            return Err(invalid(format!("glossary must be at most {MAX_GLOSSARY_CHARS} characters of text")));
+        }
         let model = self.model.map(|m| m.trim().to_owned()).filter(|m| !m.is_empty());
         if let Some(m) = &model
             && (m.chars().count() > MAX_MODEL_CHARS || m.chars().any(char::is_control))
@@ -227,6 +244,8 @@ impl EngineSettings {
         };
         config.context_key = context_key.map(Secret::new);
         config.speaker_labels = self.speaker_labels;
+        config.glossary = doot_core::config::clean_glossary(&self.glossary);
+        config.name_search = self.name_search && config.context_key.is_some();
         Ok(config)
     }
 }
@@ -444,7 +463,7 @@ mod tests {
     use std::sync::Mutex;
 
     fn settings() -> EngineSettings {
-        EngineSettings { src_lang: " es ".into(), dst_lang: Some("en".into()), api_key: "gemini-secret-key".into(), service: SpeechService::Gemini, history_dir: Some("/tmp/doot-history".into()), context_hint: Some(" El\n Clásico ".into()), model: None, silence_gate: false, context_key: None, speaker_labels: true }
+        EngineSettings { src_lang: " es ".into(), dst_lang: Some("en".into()), api_key: "gemini-secret-key".into(), service: SpeechService::Gemini, history_dir: Some("/tmp/doot-history".into()), context_hint: Some(" El\n Clásico ".into()), model: None, silence_gate: false, context_key: None, speaker_labels: true, glossary: Vec::new(), name_search: false }
     }
 
     #[test]
@@ -472,8 +491,21 @@ mod tests {
     }
 
     #[test]
+    fn the_glossary_is_cleaned_and_search_needs_learning() {
+        let mut terms: Vec<String> = [" Kylian \t Mbappé ", "", "x", "KYLIAN MBAPPÉ", &"y".repeat(49), "Vinícius"].map(String::from).to_vec();
+        terms.extend((0..60).map(|i| format!("Term {i}")));
+        let config = EngineSettings { glossary: terms, name_search: true, ..settings() }.into_config().unwrap();
+        assert_eq!(&config.glossary[..3], ["Kylian Mbappé", "Vinícius", "Term 0"]);
+        assert_eq!((config.glossary.len(), config.glossary.last().unwrap().as_str()), (50, "Term 47"), "at most 50 terms");
+        assert!(!config.name_search, "no learning key: no search");
+        let search = EngineSettings { context_key: Some("gemini-key".into()), name_search: true, ..settings() }.into_config().unwrap();
+        assert!(search.name_search);
+        assert!(!settings().into_config().unwrap().name_search, "off by default");
+    }
+
+    #[test]
     fn bad_settings_are_rejected_without_leaking_the_key() {
-        let cases: [fn(&mut EngineSettings); 10] = [
+        let cases: [fn(&mut EngineSettings); 12] = [
             |s| s.api_key = "gemini-secret key".into(),
             |s| s.api_key = "gemini-secret-key\n".into(),
             |s| s.src_lang = "".into(),
@@ -484,6 +516,8 @@ mod tests {
             |s| s.model = Some("gemini-secret\u{7}".into()),
             |s| s.model = Some("gemini-secret".repeat(10)),
             |s| s.context_key = Some("gemini-secret key".into()),
+            |s| s.glossary = vec!["gemini-secret\u{7}".into()],
+            |s| s.glossary = vec!["gemini-secret".repeat(800)],
         ];
         for edit in cases {
             let mut s = settings();

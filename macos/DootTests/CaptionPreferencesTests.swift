@@ -19,6 +19,7 @@ final class CaptionPreferencesTests: XCTestCase {
     XCTAssertEqual(value.idleOpacity, 0.5)
     XCTAssertTrue(value.saveHistory, "A key that the old build never wrote keeps its default.")
     XCTAssertEqual(value.contextHint, "")
+    XCTAssertEqual(value.glossaryText, "", "The donor's \"glossary\" key is not read as the names glossary.")
   }
 
   func testPreferencesSavedBeforeThisChangeKeepTheirValuesAndGetNewDefaults() throws {
@@ -41,6 +42,30 @@ final class CaptionPreferencesTests: XCTestCase {
     XCTAssertFalse(value.soundCues)
     XCTAssertTrue(value.speakerColours, "Speaker colours are on for preferences saved before they existed.")
     XCTAssertTrue(value.learnNames, "Name learning is on for preferences saved before it existed.")
+    XCTAssertTrue(value.lateCaptionNote, "The late note is on for preferences saved before it existed.")
+    XCTAssertEqual(value.glossaryText, "")
+    XCTAssertFalse(value.nameSearch, "Google Search costs extra, so it stays off for older preferences.")
+  }
+
+  func testGlossaryAndNameSearchRoundTripAndSplitIntoTerms() throws {
+    var preferences = CaptionPreferences()
+    preferences.glossaryText = "Kylian Mbappé, Vinícius Júnior\nJude Bellingham,,"
+    preferences.nameSearch = true
+    let back = try JSONDecoder().decode(CaptionPreferences.self, from: try JSONEncoder().encode(preferences))
+    XCTAssertEqual(back.glossaryText, preferences.glossaryText)
+    XCTAssertTrue(back.nameSearch)
+    XCTAssertEqual(back.glossaryTerms, ["Kylian Mbappé", " Vinícius Júnior", "Jude Bellingham"], "The engine trims each term.")
+    preferences.glossaryText = String(repeating: "x", count: 5_000)
+    preferences.normalize()
+    XCTAssertEqual(preferences.glossaryText.count, CaptionPreferences.glossaryTextLimit)
+  }
+
+  func testLateCaptionNoteIsOnByDefaultAndRoundTripsWhenOff() throws {
+    var preferences = CaptionPreferences()
+    XCTAssertTrue(preferences.lateCaptionNote)
+    preferences.lateCaptionNote = false
+    let back = try JSONDecoder().decode(CaptionPreferences.self, from: try JSONEncoder().encode(preferences))
+    XCTAssertFalse(back.lateCaptionNote)
   }
 
   func testSpeakerColoursAreOnByDefaultAndRoundTripWhenOff() throws {
@@ -112,6 +137,49 @@ final class CaptionPreferencesTests: XCTestCase {
     let kept = try JSONDecoder().decode(CaptionPreferences.self, from: Data(future.utf8))
     XCTAssertEqual(kept.fontSize, 31, "An unknown retention value must not drop other settings.")
     XCTAssertEqual(kept.historyRetention, .forever)
+  }
+
+  func testAudioSourceDefaultsToSystemAudioAndRoundTrips() throws {
+    let old = try JSONDecoder().decode(CaptionPreferences.self, from: Data(#"{"fontSize":30,"speechRoute":"sarvam"}"#.utf8))
+    XCTAssertEqual(old.audioSource, .systemAudio, "Preferences saved before the setting existed capture all system audio.")
+    for source in [AudioSource.microphone, .app(bundleID: "com.google.Chrome", name: "Google Chrome")] {
+      var value = CaptionPreferences()
+      value.audioSource = source
+      let back = try JSONDecoder().decode(CaptionPreferences.self, from: JSONEncoder().encode(value))
+      XCTAssertEqual(back.audioSource, source)
+    }
+  }
+
+  func testUnknownAudioSourceFallsBackWithoutDroppingOtherSettings() throws {
+    for stored in [#"{"speaker":{}}"#, #""microphone""#, #"{"app":{"name":"Chrome"}}"#] {
+      let json = #"{"fontSize":31,"translateEnabled":true,"audioSource":"# + stored + "}"
+      let value = try JSONDecoder().decode(CaptionPreferences.self, from: Data(json.utf8))
+      XCTAssertEqual(value.audioSource, .systemAudio, stored)
+      XCTAssertEqual(value.fontSize, 31, stored)
+      XCTAssertTrue(value.translateEnabled, stored)
+    }
+  }
+
+  func testAppSourceWithoutABundleIDIsRepaired() {
+    var value = CaptionPreferences()
+    value.audioSource = .app(bundleID: "", name: "Ghost")
+    value.normalize()
+    XCTAssertEqual(value.audioSource, .systemAudio)
+    value.audioSource = .app(bundleID: "com.apple.Safari", name: "")
+    value.normalize()
+    XCTAssertEqual(value.audioSource, .app(bundleID: "com.apple.Safari", name: "com.apple.Safari"), "The picker needs a name.")
+  }
+
+  func testAppChoicesKeepTheSavedAppAndListEachAppOnce() {
+    let playing: [AudioSource] = [.app(bundleID: "com.spotify.client", name: "Spotify"),
+      .app(bundleID: "com.google.Chrome", name: "Google Chrome"), .microphone]
+    let saved = AudioSource.app(bundleID: "us.zoom.xos", name: "zoom.us")
+    XCTAssertEqual(AudioSource.appChoices(playing: playing, keeping: saved).map(\.label),
+      ["Google Chrome", "Spotify", "zoom.us"], "A saved app that is not playing still shows as selected.")
+    let renamed = AudioSource.app(bundleID: "com.google.Chrome", name: "Chrome")
+    XCTAssertEqual(AudioSource.appChoices(playing: playing, keeping: renamed).map(\.label), ["Chrome", "Spotify"],
+      "The saved value replaces the running one, so the picker selection matches its tag.")
+    XCTAssertEqual(AudioSource.appChoices(playing: [], keeping: .microphone), [])
   }
 
   func testRetentionMapsToDaysAndOnlyAShorterPeriodNeedsConfirmation() {

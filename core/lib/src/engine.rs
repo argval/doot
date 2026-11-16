@@ -16,7 +16,7 @@ use crate::provider::{ProviderConnection, ProviderError, ProviderEvent, SpeechPr
 use crate::sarvam::SarvamRealtime;
 use crate::queue::DropOldest;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch};
@@ -38,6 +38,8 @@ pub struct Engine {
     notes: mpsc::Sender<HostNote>,
     /// The runtime and the dispatcher task, which ends after the last event.
     runtime: Mutex<Option<(Runtime, JoinHandle<()>)>>,
+    /// When `stop` was called. The last name check must end before `stop` stops waiting.
+    stopping: Arc<OnceLock<Instant>>,
 }
 
 impl Engine {
@@ -72,18 +74,21 @@ impl Engine {
         let (closed_tx, closed_rx) = watch::channel(false);
         let sent = provider.sent_samples();
         let provider = Arc::new(provider);
+        let stopping = Arc::new(OnceLock::new());
         let learner = config.context_key.clone().map(|key| {
             let _runtime = runtime.enter();
             let shown_lang = config.dst_lang.as_deref().unwrap_or(&config.src_lang);
-            let (handle, learned) = context::spawn(GeminiText::new(key), &config.context_hint, shown_lang);
-            Learner { handle, learned, hint: config.context_hint.clone() }
+            let lookup = if config.name_search { context::Lookup::WithSearch } else { context::Lookup::WithoutSearch };
+            let (handle, learned) = context::spawn_with_deadline(GeminiText::new(key), &config.context_hint, &config.glossary, shown_lang, context::INFER_TIMEOUT, lookup);
+            let current = learned.borrow().clone();
+            Learner { handle, learned, current, hint: config.context_hint.clone(), glossary: config.glossary.clone(), stopping: stopping.clone() }
         });
 
         runtime.spawn(run_audio(ingest.clone(), audio.clone(), config.silence_gate, paused.clone(), closed_tx));
         runtime.spawn(run_provider(provider.clone(), audio, closed_rx, out_tx));
         let dispatcher = runtime.spawn(run_dispatcher(out_rx, note_rx, Captions::new(&config), listener, learner, provider));
 
-        Ok(Self { ingest, paused, sent, notes, runtime: Mutex::new(Some((runtime, dispatcher))) })
+        Ok(Self { ingest, paused, sent, notes, runtime: Mutex::new(Some((runtime, dispatcher))), stopping })
     }
 
     /// Mono f32 samples at the real device rate. Never blocks, safe from any thread.
@@ -144,13 +149,14 @@ impl Engine {
     }
 
     /// Stops the pipeline. The open caption gets its last words (up to
-    /// `FLUSH_CAP`), then is finished and saved. Blocks up to 4 s. Do not call
-    /// from inside an async runtime.
+    /// `FLUSH_CAP`), then is finished and saved. Time left in `STOP_WAIT` goes to one last name
+    /// check. Blocks up to 4 s. Do not call from inside an async runtime.
     pub fn stop(&self) {
+        let _ = self.stopping.set(Instant::now());
         self.ingest.close();
         let taken = self.runtime.lock().ok().and_then(|mut r| r.take());
         if let Some((runtime, dispatcher)) = taken {
-            let _ = runtime.block_on(async { timeout(FLUSH_CAP + Duration::from_millis(500), dispatcher).await });
+            let _ = runtime.block_on(async { timeout(STOP_WAIT, dispatcher).await });
             runtime.shutdown_timeout(Duration::from_millis(500));
         }
     }
@@ -172,17 +178,68 @@ enum Out {
 }
 
 /// Context learning (see `context`): names are fixed before captions are shown or saved,
-/// and each new answer becomes the provider's spelling prompt.
+/// and each new answer becomes the provider's spelling prompt and corrects the saved lines.
 struct Learner {
     handle: ContextHandle,
     learned: watch::Receiver<Learned>,
+    /// The answer that new captions are fixed with. It changes only in `update`, together with
+    /// the saved lines, so no line is fixed twice with the same name.
+    current: Learned,
     hint: String,
+    glossary: Vec<String>,
+    stopping: Arc<OnceLock<Instant>>,
 }
 
+/// Shown once when Google refuses a name search.
+const SEARCH_REFUSED: &str = "Google Search was refused (quota or plan), so name lists come from Gemini alone.";
+
+/// The longest wait for the last name check at the end of a session (about one normal call).
+const END_CHECK: Duration = Duration::from_millis(2_500);
+/// Time kept after the last name check for the History rewrite and the end of the dispatcher.
+const END_MARGIN: Duration = Duration::from_millis(250);
+/// How long `Engine::stop` waits for the dispatcher: the provider's flush and a margin.
+const STOP_WAIT: Duration = FLUSH_CAP.saturating_add(Duration::from_millis(500));
+
 impl Learner {
+    /// Takes the newest answer: sends the spelling prompt to the provider, and corrects the
+    /// lines that wait for a speaker and the lines saved in History with what changed. Tells
+    /// the host the program and name count when they change, and once when search is refused.
+    fn update<P: SpeechProvider>(&mut self, captions: &mut Captions, provider: &P) -> Vec<CaptionEvent> {
+        let newest = self.learned.borrow_and_update().clone();
+        provider.set_prompt(newest.speech_bias(&self.hint, &self.glossary));
+        provider.set_terms(newest.keyterms(&self.glossary, crate::sarvam::MAX_KEYTERMS, crate::sarvam::MAX_KEYTERM_CHARS));
+        let changes = newest.changes_since(&self.current);
+        let mut events = Vec::new();
+        let count = |learned: &Learned| learned.names.len() + learned.likely.len();
+        if newest.title != self.current.title || count(&newest) != count(&self.current) {
+            events.push(CaptionEvent::Context { title: newest.title.clone(), names: u32::try_from(count(&newest)).unwrap_or(u32::MAX) });
+        }
+        if newest.search_refused && !self.current.search_refused {
+            events.push(CaptionEvent::Status { message: SEARCH_REFUSED.into() });
+        }
+        self.current = newest;
+        if !changes.names.is_empty() {
+            events.extend(captions.correct(|text| changes.apply(text)));
+        }
+        events
+    }
+
+    /// At the end of a session: one last name check for lines that came after the last one,
+    /// then the saved lines are corrected. It ends `END_MARGIN` before `Engine::stop` stops
+    /// waiting, and after `END_CHECK` at most; a check that does not answer in time is skipped.
+    async fn finish<P: SpeechProvider>(&mut self, captions: &mut Captions, provider: &P) -> Vec<CaptionEvent> {
+        let now = Instant::now();
+        let left = self.stopping.get().map_or(STOP_WAIT, |at| (*at + STOP_WAIT).saturating_duration_since(now));
+        let budget = END_CHECK.min(left.saturating_sub(END_MARGIN));
+        if timeout(budget, self.handle.finish()).await.is_err() {
+            tracing::debug!("context learning: the last name check did not answer within {} ms", budget.as_millis());
+        }
+        if self.learned.has_changed().unwrap_or(false) { self.update(captions, provider) } else { Vec::new() }
+    }
+
     /// Fixes learned names in caption text and reports each finished line to the learner.
     fn fix(&self, event: ProviderEvent) -> ProviderEvent {
-        let learned = self.learned.borrow();
+        let learned = &self.current;
         match event {
             ProviderEvent::Partial { source, translation } => ProviderEvent::Partial { source: learned.apply(&source), translation: learned.apply(&translation) },
             ProviderEvent::Final { source, translation, start, end } => {
@@ -242,13 +299,10 @@ async fn run_dispatcher<P: SpeechProvider>(
             () = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
                 captions.settle(captions.ms(Instant::now()))
             }
-            Ok(()) = learned_changed(&mut learner) => {
-                if let Some(learner) = &mut learner {
-                    let prompt = learner.learned.borrow_and_update().speech_bias(&learner.hint);
-                    provider.set_prompt(prompt);
-                }
-                continue;
-            }
+            Ok(()) = learned_changed(&mut learner) => match &mut learner {
+                Some(learner) => learner.update(&mut captions, &*provider),
+                None => Vec::new(),
+            },
         };
         shown.into_iter().for_each(|event| listener.on_event(event));
     }
@@ -261,6 +315,10 @@ async fn run_dispatcher<P: SpeechProvider>(
     let open = captions.finish_open();
     let rest = captions.settle_all();
     open.into_iter().chain(late).chain(rest).for_each(|event| listener.on_event(event));
+    // Every line is saved now; the last name check can only correct them.
+    if let Some(learner) = &mut learner {
+        learner.finish(&mut captions, &*provider).await.into_iter().for_each(|event| listener.on_event(event));
+    }
 }
 
 /// What the host adds beside the audio, with the time it belongs to.
@@ -734,16 +792,35 @@ mod tests {
     struct Silent;
 
     impl context::TextModel for Silent {
-        async fn generate(&self, _system: &str, _prompt: &str) -> Result<String, context::TextError> {
+        async fn generate(&self, _system: &str, _prompt: &str, _search: bool) -> Result<String, context::TextError> {
             std::future::pending().await
         }
+    }
+
+    fn learner(handle: ContextHandle, learned: watch::Receiver<Learned>, hint: &str, glossary: &[&str]) -> Learner {
+        let glossary = glossary.iter().map(|term| (*term).to_owned()).collect();
+        Learner { handle, learned, current: Learned::default(), hint: hint.into(), glossary, stopping: Arc::default() }
+    }
+
+    fn mbappe() -> Learned {
+        Learned { names: vec![context::LearnedName { heard: "embappe".into(), canonical: "Mbappé".into(), spoken: Some("Mbappé".into()) }], ..Learned::default() }
+    }
+
+    fn temp_history(name: &str) -> (EngineConfig, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("doot-engine-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        (EngineConfig { history_dir: Some(dir.clone()), ..config() }, dir)
+    }
+
+    fn saved(dir: &std::path::Path) -> history::HistorySession {
+        history::load(dir, &history::list(dir, "").unwrap()[0].id).unwrap()
     }
 
     #[tokio::test]
     async fn learned_names_fix_captions_and_reach_the_provider_prompt() {
         let (learned_tx, learned) = watch::channel(Learned::default());
-        let (handle, _) = context::spawn(Silent, "", "en");
-        let learner = Learner { handle, learned, hint: "Copa del Rey".into() };
+        let (handle, _) = context::spawn(Silent, "", &[], "en");
+        let learner = learner(handle, learned, "Copa del Rey", &["Vinícius Júnior"]);
         let provider = Arc::new(Prompts::default());
         let (tx, rx) = mpsc::channel(8);
         let (_cue_tx, cue_rx) = mpsc::channel(1);
@@ -751,7 +828,7 @@ mod tests {
         let task = tokio::spawn(run_dispatcher(rx, cue_rx, Captions::new(&config()), collected.clone(), Some(learner), provider.clone()));
 
         let name = context::LearnedName { heard: "embappe".into(), canonical: "Mbappé".into(), spoken: Some("Mbappé".into()) };
-        learned_tx.send_replace(Learned { title: "Copa del Rey".into(), names: vec![name] });
+        learned_tx.send_replace(Learned { title: "Copa del Rey".into(), names: vec![name], ..Learned::default() });
         tokio::time::sleep(Duration::from_millis(20)).await;
         tx.send(Out::Provider(done("Goal by Embappe."))).await.unwrap();
         drop(tx);
@@ -760,7 +837,104 @@ mod tests {
         let events = collected.0.lock().unwrap().clone();
         assert!(events.iter().any(|e| matches!(e, CaptionEvent::Translation { committed, .. } if committed == "Goal by Mbappé.")), "{events:?}");
         let prompts = provider.0.lock().unwrap().clone();
-        assert_eq!(prompts, ["The listener is watching or listening to: Copa del Rey. Names heard so far: Mbappé. Prefer these spellings."]);
+        assert_eq!(prompts, ["The listener is watching or listening to: Copa del Rey. Known names and terms: Vinícius Júnior. Names heard so far: Mbappé. Prefer these spellings."]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn new_names_correct_saved_and_waiting_lines_but_keep_everything_else() {
+        let (mut config, dir) = temp_history("correct");
+        config.speaker_labels = true;
+        let (learned_tx, learned) = watch::channel(Learned::default());
+        let (handle, _) = context::spawn(Silent, "", &[], "en");
+        let (tx, rx) = mpsc::channel(8);
+        let (note_tx, note_rx) = mpsc::channel(8);
+        let collected = Arc::new(Collect(Mutex::new(Vec::new())));
+        let task = tokio::spawn(run_dispatcher(rx, note_rx, Captions::new(&config), collected.clone(), Some(learner(handle, learned, "", &[])), Arc::new(Prompts::default())));
+        let final_line = |source: &str, translation: &str, start: Instant| {
+            Out::Provider(ProviderEvent::Final { source: source.into(), translation: translation.into(), start, end: start + Duration::from_secs(1) })
+        };
+
+        let start = Instant::now();
+        tx.send(final_line("Gol de Embappe.", "Goal by Embappe.", start)).await.unwrap();
+        note_tx.send(HostNote::Speaker { speaker: 2, start, end: start + Duration::from_secs(1) }).await.ok().unwrap();
+        note_tx.send(HostNote::Covered(start + Duration::from_secs(1))).await.ok().unwrap();
+        sleep(Duration::from_millis(10)).await;
+        history::rename(&dir, &history::list(&dir, "").unwrap()[0].id, "Match").unwrap();
+        tx.send(final_line("Embappe otra vez.", "Embappe again.", Instant::now())).await.unwrap();
+        sleep(Duration::from_millis(10)).await;
+        let before = saved(&dir);
+        let shown = collected.0.lock().unwrap().len();
+
+        learned_tx.send_replace(mbappe());
+        sleep(Duration::from_millis(10)).await;
+        let events = collected.0.lock().unwrap()[shown..].to_vec();
+        assert_eq!(events, vec![CaptionEvent::Context { title: String::new(), names: 1 }], "the overlay is not told about a finished line, only the name count");
+        let after = saved(&dir);
+        assert_eq!(after.summary.title, "Match");
+        assert_eq!((after.segments[0].source.as_str(), after.segments[0].text.as_str()), ("Gol de Mbappé.", "Goal by Mbappé."));
+        let keep = |s: &history::HistorySegment| (s.start_ms, s.end_ms, s.speaker);
+        assert_eq!(after.segments.iter().map(keep).collect::<Vec<_>>(), before.segments.iter().map(keep).collect::<Vec<_>>());
+
+        drop(tx);
+        task.await.unwrap();
+        let end = saved(&dir);
+        assert_eq!((end.segments.len(), end.segments[1].source.as_str(), end.segments[1].text.as_str()), (2, "Mbappé otra vez.", "Mbappé again."), "the waiting line was corrected too");
+        assert_eq!(end.segments[0].speaker, Some(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_last_name_check_corrects_the_last_lines_after_they_are_saved() {
+        let (config, dir) = temp_history("last-check");
+        let fake = context::tests::Fake { delay: Duration::from_secs(1), ..context::tests::Fake::replying(vec![Ok(context::tests::MBAPPE.into())]) };
+        let (handle, learned) = context::spawn(fake.clone(), "", &[], "en");
+        let (tx, rx) = mpsc::channel(8);
+        let (_note_tx, note_rx) = mpsc::channel(1);
+        let collected = Arc::new(Collect(Mutex::new(Vec::new())));
+        let task = tokio::spawn(run_dispatcher(rx, note_rx, Captions::new(&config), collected.clone(), Some(learner(handle, learned, "", &[])), Arc::new(Prompts::default())));
+        tx.send(Out::Provider(done("Goal by Embappe."))).await.unwrap();
+        sleep(Duration::from_millis(10)).await;
+        assert_eq!(fake.calls(), 0, "one short line starts no normal call");
+        drop(tx);
+        task.await.unwrap();
+        assert_eq!(fake.calls(), 1);
+        assert_eq!(saved(&dir).segments[0].text, "Goal by Mbappé.");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_last_name_check_keeps_to_its_budget_and_needs_learning() {
+        for (stopped_ago, budget) in [(None, END_CHECK), (Some(Duration::from_secs(3)), STOP_WAIT - Duration::from_secs(3) - END_MARGIN)] {
+            let (config, dir) = temp_history("budget");
+            let fake = context::tests::Fake { delay: Duration::from_secs(10), ..context::tests::Fake::default() };
+            let (handle, learned) = context::spawn(fake.clone(), "", &[], "en");
+            let learner = learner(handle, learned, "", &[]);
+            let stopping = learner.stopping.clone();
+            let (tx, rx) = mpsc::channel(8);
+            let (_note_tx, note_rx) = mpsc::channel(1);
+            let task = tokio::spawn(run_dispatcher(rx, note_rx, Captions::new(&config), Arc::new(Collect(Mutex::new(Vec::new()))), Some(learner), Arc::new(Prompts::default())));
+            tx.send(Out::Provider(done("Goal by Embappe."))).await.unwrap();
+            sleep(Duration::from_millis(10)).await;
+            let start = Instant::now();
+            if let Some(ago) = stopped_ago {
+                stopping.set(start - ago).unwrap();
+            }
+            drop(tx);
+            task.await.unwrap();
+            assert_eq!(start.elapsed(), budget, "stopped {stopped_ago:?} ago");
+            assert_eq!(fake.calls(), 1);
+            assert_eq!(saved(&dir).segments[0].text, "Goal by Embappe.", "a slow check is skipped; the line is saved");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        let (tx, rx) = mpsc::channel(8);
+        let (_note_tx, note_rx) = mpsc::channel(1);
+        let task = tokio::spawn(run_dispatcher(rx, note_rx, Captions::new(&config()), Arc::new(Collect(Mutex::new(Vec::new()))), None, Arc::new(Prompts::default())));
+        tx.send(Out::Provider(done("Goal by Embappe."))).await.unwrap();
+        let start = Instant::now();
+        drop(tx);
+        task.await.unwrap();
+        assert_eq!(start.elapsed(), Duration::ZERO, "learning off: no check");
     }
 
     #[test]
@@ -829,7 +1003,7 @@ mod tests {
             *collected.0.lock().unwrap(),
             vec![
                 CaptionEvent::Status { message: CONNECTED.into() },
-                CaptionEvent::SourcePartial { segment: 1, text: "Hola".into() },
+                CaptionEvent::SourcePartial { segment: 1, committed: String::new(), tentative: "Hola".into() },
                 t(1, "Hello", Tentative, 1),
                 CaptionEvent::SourceFinal { segment: 2, text: String::new() },
                 t(2, "[applause]", Final, 1),

@@ -4,7 +4,12 @@ import DootCore
 import Foundation
 
 /// Owns the tap on the session worker. The IOProc and its buffer stay entirely in C.
+/// With `app` set, the tap holds only that app's audio processes (see `AppAudio`).
 final class SystemAudioCapture: CaptureSource {
+  private let app: (bundleID: String, name: String)?
+  /// The process objects in the tap, and the full process list when the tap was built.
+  private var tapped: [AudioObjectID] = []
+  private var processList: [AudioObjectID] = []
   private var tap: AudioObjectID = 0
   private var device: AudioObjectID = 0
   private var ioProc: AudioDeviceIOProcID?
@@ -16,7 +21,10 @@ final class SystemAudioCapture: CaptureSource {
   var callbackCount: UInt64 { buffer.map(doot_capture_buffer_callback_count) ?? 0 }
   var isRunning: Bool { buffer != nil }
 
-  /// Creates a private, unmuted mono tap of every process except Doot.
+  init(app: (bundleID: String, name: String)? = nil) { self.app = app }
+
+  /// Creates a private, unmuted mono tap of every process except Doot, or of the chosen app only.
+  /// Throws `AppAudio.NotPlaying` when the chosen app has no audio process.
   func start() throws {
     // A failed stop() keeps HAL objects. Starting over them would leak their IDs.
     guard buffer == nil, tap == 0, device == 0, ioProc == nil else {
@@ -24,26 +32,13 @@ final class SystemAudioCapture: CaptureSource {
     }
     do {
       outputDevice = try Self.defaultOutputDevice()
-      var pid = getpid()
-      var process: AudioObjectID = 0
-      var address = Self.address(kAudioHardwarePropertyTranslatePIDToProcessObject)
-      var size = UInt32(MemoryLayout<AudioObjectID>.size)
-      try Self.check(
-        AudioObjectGetPropertyData(
-          AudioObjectID(kAudioObjectSystemObject), &address,
-          UInt32(MemoryLayout<pid_t>.size), &pid, &size, &process),
-        "Find Doot's audio process")
-      guard process != kAudioObjectUnknown else {
-        throw SessionError.failed("Cannot find Doot's audio process to exclude its own audio.")
-      }
-      let description = CATapDescription(monoGlobalTapButExcludeProcesses: [process])
-      description.name = "Doot system audio"
+      let description = try app.map(appTap) ?? globalTap()
       description.isPrivate = true
       description.muteBehavior = .unmuted
       try Self.check(AudioHardwareCreateProcessTap(description, &tap), "Create system audio tap", access: true)
       var format = AudioStreamBasicDescription()
-      address = Self.address(kAudioTapPropertyFormat)
-      size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+      var address = Self.address(kAudioTapPropertyFormat)
+      var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
       try Self.check(
         AudioObjectGetPropertyData(tap, &address, 0, nil, &size, &format), "Read tap format")
       try Self.validate(format)
@@ -76,6 +71,36 @@ final class SystemAudioCapture: CaptureSource {
       stop()
       throw error
     }
+  }
+
+  /// Every process except Doot's own.
+  private func globalTap() throws -> CATapDescription {
+    var pid = getpid()
+    var process: AudioObjectID = 0
+    var address = Self.address(kAudioHardwarePropertyTranslatePIDToProcessObject)
+    var size = UInt32(MemoryLayout<AudioObjectID>.size)
+    try Self.check(
+      AudioObjectGetPropertyData(
+        AudioObjectID(kAudioObjectSystemObject), &address,
+        UInt32(MemoryLayout<pid_t>.size), &pid, &size, &process),
+      "Find Doot's audio process")
+    guard process != kAudioObjectUnknown else {
+      throw SessionError.failed("Cannot find Doot's audio process to exclude its own audio.")
+    }
+    let description = CATapDescription(monoGlobalTapButExcludeProcesses: [process])
+    description.name = "Doot system audio"
+    return description
+  }
+
+  /// A mixdown of the app's current audio processes. Doot's own process is never in it.
+  private func appTap(_ app: (bundleID: String, name: String)) throws -> CATapDescription {
+    processList = try AppAudio.processObjects()
+    tapped = AppAudio.objects(for: app.bundleID, processes: AppAudio.describe(processList),
+      apps: AppAudio.runningApps(), excluding: getpid())
+    guard !tapped.isEmpty else { throw AppAudio.NotPlaying(name: app.name) }
+    let description = CATapDescription(monoMixdownOfProcesses: tapped)
+    description.name = "Doot \(app.name) audio"
+    return description
   }
 
   /// Stops callbacks before releasing the callback's storage, then destroys the HAL objects.
@@ -135,9 +160,20 @@ final class SystemAudioCapture: CaptureSource {
 
   /// Checks the tap's current format so device changes never feed audio at an obsolete rate.
   /// A callback with an unsupported format counts as a change, because a restart renegotiates it.
+  /// In app mode a changed set of the app's processes is a change too. Only a changed process
+  /// list (one Core Audio read) leads to the slower per-process reads.
   func routeChanged() throws -> Bool {
     if try Self.defaultOutputDevice() != outputDevice { return true }
     if let buffer, doot_capture_buffer_invalid_format(buffer) { return true }
+    if let app {
+      let list = try AppAudio.processObjects()
+      if list != processList {
+        processList = list
+        let matched = AppAudio.objects(for: app.bundleID, processes: AppAudio.describe(list),
+          apps: AppAudio.runningApps(), excluding: getpid())
+        if matched != tapped { return true }
+      }
+    }
     var format = AudioStreamBasicDescription()
     var address = Self.address(kAudioTapPropertyFormat)
     var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
@@ -161,20 +197,24 @@ final class SystemAudioCapture: CaptureSource {
   }
 
   private static func defaultOutputDevice() throws -> AudioObjectID {
-    var output: AudioObjectID = 0
-    var address = address(kAudioHardwarePropertyDefaultOutputDevice)
+    try defaultDevice(kAudioHardwarePropertyDefaultOutputDevice, operation: "Find audio output device",
+      missing: "No audio output device is available. Connect one and start again.")
+  }
+
+  /// Reads the default output or input device. `missing` is the error text when there is none.
+  static func defaultDevice(_ selector: AudioObjectPropertySelector, operation: String, missing: String) throws -> AudioObjectID {
+    var device: AudioObjectID = 0
+    var address = address(selector)
     var size = UInt32(MemoryLayout<AudioObjectID>.size)
     try check(
       AudioObjectGetPropertyData(
-        AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &output),
-      "Find audio output device")
-    guard output != kAudioObjectUnknown else {
-      throw SessionError.failed("No audio output device is available. Connect one and start again.")
-    }
-    return output
+        AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device),
+      operation)
+    guard device != kAudioObjectUnknown else { throw SessionError.failed(missing) }
+    return device
   }
 
-  private static func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
+  static func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
     AudioObjectPropertyAddress(
       mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
       mElement: kAudioObjectPropertyElementMain)
@@ -182,7 +222,7 @@ final class SystemAudioCapture: CaptureSource {
 
   /// `access` marks calls that fail when macOS denies System Audio Recording access. The text
   /// stays hedged because Core Audio does not name the cause.
-  private static func check(_ status: OSStatus, _ operation: String, access: Bool = false) throws {
+  static func check(_ status: OSStatus, _ operation: String, access: Bool = false) throws {
     guard status == noErr else {
       let text = "\(operation) failed (Core Audio \(status))."
       guard access else { throw SessionError.failed(text) }
@@ -214,10 +254,10 @@ enum LiveSession {
   static func run(
     settings: EngineSettings, journal: EventJournal,
     onReady: @Sendable () throws -> Void = {},
-    soundCues: Bool = false, speakerModel: URL? = nil,
+    soundCues: Bool = false, speakerModel: URL? = nil, source: AudioSource = .systemAudio,
     progress: @escaping @Sendable (String) -> Void
   ) throws {
-    try run(journal: journal, onReady: onReady, makeCue: soundCues ? CaptureDelivery.soundDetector : nil,
+    try run(journal: journal, capture: source.makeCapture(), source: source, onReady: onReady, makeCue: soundCues ? CaptureDelivery.soundDetector : nil,
       makeSpeakers: CaptureDelivery.speakerDetector(model: speakerModel), progress: progress) { _ in
       progress("Connecting to \(settings.serviceName)…")
       return try GeminiConsumer(settings: settings, journal: journal)
@@ -226,25 +266,26 @@ enum LiveSession {
 
   static func run(
     hosted settings: HostedSettings, journal: EventJournal,
-    onReady: @Sendable () throws -> Void, soundCues: Bool,
+    onReady: @Sendable () throws -> Void, soundCues: Bool, source: AudioSource = .systemAudio,
     progress: @escaping @Sendable (String) -> Void
   ) throws {
     guard #available(macOS 26, *) else { throw SessionError.settings("Apple captions need macOS 26 or later.") }
     let makeConsumer = try AppleRoute.prepare(settings, journal: journal, progress: progress)
-    try run(journal: journal, onReady: onReady, makeCue: soundCues ? CaptureDelivery.soundDetector : nil,
+    try run(journal: journal, capture: source.makeCapture(), source: source, onReady: onReady, makeCue: soundCues ? CaptureDelivery.soundDetector : nil,
       progress: progress, makeConsumer: makeConsumer)
   }
 
   /// Both routes share capture, stale-audio drops, restart supervision, and silence warnings.
+  /// `source` only words the progress and warning text; `capture` reads the audio.
   static func run(
-    journal: EventJournal, capture: any CaptureSource = SystemAudioCapture(),
+    journal: EventJournal, capture: any CaptureSource = SystemAudioCapture(), source: AudioSource = .systemAudio,
     onReady: @Sendable () throws -> Void = {}, makeCue: CaptureDelivery.CueFactory? = nil,
     makeSpeakers: CaptureDelivery.SpeakerFactory? = nil,
     progress: @escaping @Sendable (String) -> Void,
     makeConsumer: (UInt32) throws -> any CaptureConsumer
   ) throws {
     try journal.checkCancellation()
-    progress("Requesting system audio access…")
+    progress(source.requestingText)
     var activeConsumer: CaptureDelivery?
     var dropped: UInt64 = 0
     defer {
@@ -275,7 +316,7 @@ enum LiveSession {
     // Audio recorded before the provider was ready must not add startup latency.
     while try capture.read(into: &scratch) != nil {}
     try onReady()
-    progress("Listening to system audio. Play a video or other speech.")
+    progress(source.startText)
     var pending = [Float]()
     var pendingStart: UInt64 = 0
     var lastRouteCheck = Date()
@@ -302,8 +343,8 @@ enum LiveSession {
       case .fail(let message): throw SessionError.failed(message)
       case .restart(let reason):
         switch reason {
-        case .routeChanged: journal.captureStatus("Audio output changed. Restarting capture…")
-        case .stalled: journal.captureStatus("System audio stopped arriving. Restarting capture…")
+        case .routeChanged: journal.captureStatus(source.routeChangedText)
+        case .stalled: journal.captureStatus(source.stalledText)
         case .retry: break
         }
         dropped += capture.droppedFrames
@@ -314,14 +355,17 @@ enum LiveSession {
           try capture.start()
           supervisor.restarted(now: Date(), callbacks: capture.callbackCount)
           journal.captureStatus("Capture restarted at \(capture.sampleRate) Hz.")
-          progress("Listening to system audio.")
+          progress(source.listeningText)
+        } catch let error as AppAudio.NotPlaying {
+          // The app's audio processes are gone. Waiting for them is not supported.
+          throw error
         } catch {
           if case .fail(let message) = supervisor.restartFailed(
             now: Date(), error: error.localizedDescription)
           {
             throw SessionError.failed(message)
           }
-          progress("Waiting for an audio output device. Captions resume when one is available.")
+          progress(source.waitingText)
         }
       }
       while let block = try capture.read(into: &scratch) {
@@ -346,9 +390,9 @@ enum LiveSession {
           let hadAudible = activity.receivedAudible
           if activity.observe(chunk[...]) && warnedNoSignal {
             journal.reportNoSignal(false)
-            progress("Listening to system audio.")
+            progress(source.listeningText)
           }
-          if !hadAudible && activity.receivedAudible && warnedQuiet { progress("Listening to system audio.") }
+          if !hadAudible && activity.receivedAudible && warnedQuiet { progress(source.listeningText) }
           try consumer.push(chunk, sampleRate: capture.sampleRate)
           pending.removeFirst(chunkSize)
           pendingStart += UInt64(Double(chunkSize) / Double(capture.sampleRate) * 1_000_000_000)
@@ -359,14 +403,75 @@ enum LiveSession {
           // Exact zeros: nothing is playing, or macOS is withholding the audio.
           warnedNoSignal = true
           journal.reportNoSignal(true)
-          progress("Only silence has arrived. Nothing may be playing, or macOS may be withholding audio. If speech is playing, check Doot under Privacy & Security → Screen & System Audio Recording.")
+          progress(source.silenceText)
         } else if activity.receivedSignal, !warnedQuiet {
           // Non-zero samples prove access works; the audio is just too quiet to caption.
           warnedQuiet = true
-          progress("Audio is arriving but it is very quiet. Play speech to see captions.")
+          progress(source.quietText)
         }
       }
       Thread.sleep(forTimeInterval: 0.005)
     }
+  }
+}
+
+/// Capture and the progress text for each audio source, so messages name what Doot listens to.
+extension AudioSource {
+  func makeCapture() -> any CaptureSource {
+    switch self {
+    case .systemAudio: return SystemAudioCapture()
+    case .app(let bundleID, let name): return SystemAudioCapture(app: (bundleID, name))
+    case .microphone: return MicrophoneCapture()
+    }
+  }
+
+  var requestingText: String { self == .microphone ? "Requesting microphone access…" : "Requesting system audio access…" }
+  var listeningText: String { "Listening to \(heard)." }
+
+  var startText: String {
+    switch self {
+    case .systemAudio: return "Listening to system audio. Play a video or other speech."
+    case .app(_, let name): return "Listening to \(name). Play a video or other speech in \(name)."
+    case .microphone: return "Listening to the microphone. Speak near this Mac."
+    }
+  }
+
+  var routeChangedText: String {
+    switch self {
+    case .systemAudio: return "Audio output changed. Restarting capture…"
+    case .app(_, let name): return "\(name) audio changed. Restarting capture…"
+    case .microphone: return "Audio input changed. Restarting capture…"
+    }
+  }
+
+  var stalledText: String {
+    switch self {
+    case .systemAudio: return "System audio stopped arriving. Restarting capture…"
+    case .app(_, let name): return "Audio from \(name) stopped arriving. Restarting capture…"
+    case .microphone: return "Microphone audio stopped arriving. Restarting capture…"
+    }
+  }
+
+  var waitingText: String {
+    self == .microphone
+      ? "Waiting for a microphone. Captions resume when one is available."
+      : "Waiting for an audio output device. Captions resume when one is available."
+  }
+
+  var silenceText: String {
+    switch self {
+    case .systemAudio:
+      return "Only silence has arrived. Nothing may be playing, or macOS may be withholding audio. If speech is playing, check Doot under Privacy & Security → Screen & System Audio Recording."
+    case .app(_, let name):
+      return "Only silence has arrived from \(name). It may not be playing, or macOS may be withholding audio. If speech is playing, check Doot under Privacy & Security → Screen & System Audio Recording."
+    case .microphone:
+      return "Only silence has arrived from the microphone. It may be muted. Check the input in System Settings → Sound, and Doot under Privacy & Security → Microphone."
+    }
+  }
+
+  var quietText: String {
+    self == .microphone
+      ? "The microphone is very quiet. Speak closer to this Mac."
+      : "Audio is arriving but it is very quiet. Play speech to see captions."
   }
 }

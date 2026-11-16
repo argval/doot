@@ -31,6 +31,22 @@ struct CaptionLagSummary: Equatable, Sendable {
   var p50Milliseconds: Double?
   var p95Milliseconds: Double?
   var count = 0
+  /// Median of the newest `recentSamples` samples; `nil` with fewer than `minimumSamples`.
+  var recentMedianMilliseconds: Double?
+
+  static let recentSamples = 5
+  /// The overlay's late note shows at a recent median of this much or more…
+  static let lateShowMilliseconds = 3_000.0
+  /// …and hides below this, so a median near 3 s does not make it flicker.
+  static let lateHideMilliseconds = 2_500.0
+
+  /// Whole seconds for the overlay's "Captions about N s behind" note, or `nil` to hide it.
+  /// `showing` says whether the note shows now: it keeps showing down to `lateHideMilliseconds`.
+  func lateSeconds(showing: Bool) -> Int? {
+    guard let median = recentMedianMilliseconds,
+      median >= (showing ? Self.lateHideMilliseconds : Self.lateShowMilliseconds) else { return nil }
+    return Int((median / 1_000).rounded())
+  }
 
   var text: String {
     guard count >= Self.minimumSamples, let p50 = p50Milliseconds, let p95 = p95Milliseconds else {
@@ -56,7 +72,11 @@ struct CaptionLagWindow: Equatable, Sendable {
   private var newestSegment: UInt64?
 
   var summary: CaptionLagSummary {
-    CaptionLagSummary(p50Milliseconds: percentile(0.5), p95Milliseconds: percentile(0.95), count: samples.count)
+    let recent = Array(samples.suffix(CaptionLagSummary.recentSamples))
+    return CaptionLagSummary(
+      p50Milliseconds: Self.percentile(0.5, of: samples), p95Milliseconds: Self.percentile(0.95, of: samples),
+      count: samples.count,
+      recentMedianMilliseconds: recent.count >= CaptionLagSummary.minimumSamples ? Self.percentile(0.5, of: recent) : nil)
   }
 
   /// Notes the first and last audible time of one captured chunk. A newer onset replaces an unused one.
@@ -90,7 +110,7 @@ struct CaptionLagWindow: Equatable, Sendable {
   }
 
   /// Nearest-rank percentile: the value at rank `ceil(fraction * count)`.
-  private func percentile(_ fraction: Double) -> Double? {
+  private static func percentile(_ fraction: Double, of samples: [Double]) -> Double? {
     guard !samples.isEmpty else { return nil }
     let sorted = samples.sorted()
     let rank = Int((fraction * Double(sorted.count)).rounded(.up))
@@ -166,12 +186,13 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
     lastEvent = Date()
     let description: String
     switch event {
-    case .sourcePartial(let segment, let text):
+    case .sourcePartial(let segment, let head, let tail):
       update(segment) { state in
         if state.sourceFinal { addProblem("Partial after source final for #\(segment)") }
         state.opened = true
       }
-      description = "SourcePartial #\(segment)  \(text)\(lagNote(segment, hasText: !text.isEmpty))"
+      let note = lagNote(segment, hasText: !head.isEmpty || !tail.isEmpty)
+      description = "SourcePartial #\(segment)  \(head)\(tail.isEmpty ? "" : " ⟨\(tail)⟩")\(note)"
     case .sourceFinal(let segment, let text):
       update(segment) { state in
         if state.sourceFinal { addProblem("Duplicate source final for #\(segment)") }
@@ -202,6 +223,8 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
         "Translation #\(segment) r\(revision) \(status)  \(head)\(tail.isEmpty ? "" : " ⟨\(tail)⟩")\(note)"
     case .speaker(let segment, let speaker):
       description = "Speaker #\(segment)  \(speaker)"
+    case .context(let title, let names):
+      description = "Context  \(title)  (\(names) names)"
     case .status(let message):
       connected = connected || message == connectedStatus()
       description = "Status  \(message)"

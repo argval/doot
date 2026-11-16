@@ -28,6 +28,19 @@ final class DemoCaptionsTests: XCTestCase {
     }
   }
 
+  func testSourceShowsAStablePartAndALighterTail() {
+    var store = CaptionStore()
+    var sawSplit = false
+    for step in DemoCaptions.script(translating: false) {
+      store.accept(step.event)
+      guard case .sourcePartial(1, let committed, let tentative) = step.event else { continue }
+      sawSplit = sawSplit || (!committed.isEmpty && !tentative.isEmpty)
+      XCTAssertEqual(store.lines[0].text, committed + tentative)
+    }
+    XCTAssertTrue(sawSplit, "The sample shows a stable part with a tentative tail.")
+    XCTAssertEqual(store.lines[0].sourceTentative, "", "The final leaves no tentative tail.")
+  }
+
   func testTranslationGrowsAsTentativeTextBeforeItsFinal() {
     var store = CaptionStore()
     var lengths: [Int] = []

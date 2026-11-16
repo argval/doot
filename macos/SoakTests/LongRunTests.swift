@@ -92,7 +92,7 @@ private final class SoakMonitor: @unchecked Sendable {
     defer { lock.unlock() }
     let now = ProcessInfo.processInfo.systemUptime
     switch event {
-    case .sourcePartial(_, let text) where !text.isEmpty:
+    case .sourcePartial(_, let committed, let tentative) where !committed.isEmpty || !tentative.isEmpty:
       partials += 1
       partialGap = max(partialGap, now - lastPartial)
       lastPartial = now
