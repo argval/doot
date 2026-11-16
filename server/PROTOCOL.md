@@ -55,9 +55,27 @@ Limits:
 
 | Call | Result |
 |---|---|
-| `GET /v1/account` | `{ email, plan, status, periodEnd, allowanceSeconds, usedSeconds, access }`. `access` is `ok`, `no_plan`, or `minutes_used_up`. |
+| `GET /v1/account` | `{ email, plan, status, periodEnd, allowanceSeconds, usedSeconds, access, plans }`. `access` is `ok`, `no_plan`, or `minutes_used_up`. `plans` is the list of plans this account can buy now: `[{ id, name, minutes, price }]`. |
 | `POST /v1/auth/signout` | 204. The token stops working. |
 | `GET /healthz` | `ok`, without a token. |
+
+`status` is `active`, `canceled_until_period_end` (paid until `periodEnd`, then it ends), `past_due` (a payment failed; no access until the user repairs it), `revoked`, or `null` (no plan).
+
+`plans` is empty for an account that already pays for a plan: that account changes its plan in the portal. `price` is a text to show, or `null` (the checkout page shows the price).
+
+## Billing endpoints (HTTP POST)
+
+Payments run on Polar's pages in the browser. The app only opens a URL.
+
+| Call | Result |
+|---|---|
+| `POST /v1/billing/checkout` with `{"plan":"<id>"}` | `{"url":"https://…"}`: the checkout page for a plan from `plans`. 400 `bad_request` for a plan that is not for sale, or when the account already pays for a plan. |
+| `POST /v1/billing/portal` | `{"url":"https://…"}`: the page where the user changes or cancels the plan and the payment method. 400 `bad_request` when the account never bought a plan. |
+| `POST /v1/billing/webhook` | For Polar only. Signed by Polar; takes no session token. |
+
+Both URLs work for a short time, so the app asks for a new one at each click. When payments are down or not set up, the answer is 502 `upstream_unavailable`.
+
+A purchase reaches the account some seconds after the payment. The app loads `/v1/account` again when the user comes back to it.
 
 ## Refusals before the upgrade, and for HTTP calls
 
@@ -71,7 +89,7 @@ The answer has an HTTP status, the header `X-Doot-Error: <code>`, and the body `
 | 403 | `model_not_allowed` | The relay does not allow this model. |
 | 400 | `bad_request` | A setting or a body that the relay does not allow. |
 | 429 | `rate_limited` | Text endpoints only. `Retry-After` gives the seconds to wait. |
-| 502 | `upstream_unavailable` | The provider did not accept the relay's connection. Try again later. |
+| 502 | `upstream_unavailable` | The provider (or the payment service) did not accept the relay's call. Try again later. |
 
 ## Closes after the upgrade
 
@@ -91,4 +109,4 @@ Every other close comes from the provider. The relay forwards its code and reaso
 - The relay counts the audio in each client message: bytes ÷ 2 ÷ sample rate.
 - Usage is saved every 15 seconds and when the session ends, in whole milliseconds. The last save rounds up.
 - The message that crosses the limit is forwarded and counted. Then the relay closes with 4402.
-- The relay checks the plan when a session starts. A period that ends during a session does not end that session; the next session is refused.
+- The relay checks the plan when a session starts. A period that ends during a session does not end that session; the next session is refused. The same is true for a plan that changes or ends during a session.

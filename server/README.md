@@ -4,7 +4,7 @@ The server for Doot accounts. It holds the Gemini, Sarvam, and OpenAI keys, so t
 
 [PROTOCOL.md](PROTOCOL.md) is the contract between the app and this server.
 
-**Status (2026-11-16):** phase 1 of the credits plan. The relay, the metering, the plan rules, sign in with Google, and the admin commands are built and tested against fake providers and a fake Google. **Not built yet:** payments and deployment. **Not checked:** a run against the real Gemini, Sarvam, or OpenAI services, and a sign-in with the real Google. The app does not use this server yet.
+**Status (2026-11-16):** phases 1 and 4 of the credits plan. The relay, the metering, the plan rules, sign in with Google, payments with Polar, and the admin commands are built and tested against fake providers, a fake Google, and a fake Polar. **Not built yet:** deployment. **Not checked:** a run against the real Gemini, Sarvam, or OpenAI services, a sign-in with the real Google, and a purchase in the Polar sandbox.
 
 ## Run it
 
@@ -23,7 +23,7 @@ The server speaks plain HTTP. In production, put it behind a host that adds HTTP
 
 ## Accounts
 
-A user signs in with Google (see the next section). There is no payment yet, so the operator gives each account its plan with the admin commands, on the machine that holds the database. The admin can also make a token without a sign-in:
+A user signs in with Google and buys a plan with Polar (see the next sections). The operator can also give an account a free plan with the admin commands, on the machine that holds the database, and make a token without a sign-in:
 
 ```sh
 bun run admin plan you@example.com beta --days 30 --minutes 300   # make the account and give it a plan
@@ -51,6 +51,32 @@ The steps of a sign-in are in [PROTOCOL.md](PROTOCOL.md). To turn it on, make an
 
 A sign-in makes the account if it is new. A new account has no plan.
 
+## Payments with Polar
+
+[Polar](https://polar.sh) sells the plans and is the merchant of record: it takes the payment and handles the tax. This server does three things: it asks Polar for a checkout page, it asks Polar for a portal page, and it keeps each account current from Polar's webhooks. The count of minutes stays on this server. Polar is not told about usage.
+
+Set it up in the Polar **sandbox** first (no real money):
+
+1. In the [sandbox dashboard](https://sandbox.polar.sh), make an organization and one product for each plan to sell (Plus, Pro) with a monthly recurring price. Copy each product ID.
+2. Make an organization access token with the scopes `checkouts:write`, `customer_sessions:write`, and `subscriptions:read`.
+3. Add a webhook endpoint with the URL `<PUBLIC_URL>/v1/billing/webhook`, the format "Raw", and all `subscription.*` events. Copy its secret. Polar must reach this URL, so a local server needs a tunnel.
+4. Put the token, the secret, the product IDs, and `POLAR_SANDBOX=1` in `.env`.
+5. Buy a plan with a [test card](https://docs.stripe.com/testing#cards) and check the account with `bun run admin show <email>`.
+
+For real payments, do the same steps in the production dashboard and remove `POLAR_SANDBOX`.
+
+How a subscription at Polar becomes the account's state:
+
+| Polar status | Account status | Access |
+|---|---|---|
+| `active` or `trialing` | `active` | yes |
+| `active` with "cancel at period end" | `canceled_until_period_end` | yes, until the period ends |
+| `past_due` | `past_due` | no |
+| `canceled`, `unpaid`, `incomplete_expired`, `paused` | `revoked` | no |
+| `incomplete` (the first payment is not done) | no change | |
+
+The minutes of a plan are in `src/plans.ts`. The price is in Polar.
+
 ## Checks
 
 ```sh
@@ -67,6 +93,7 @@ The tests start a fake provider on a local port. They make no call to a real ser
 | `src/db.ts` | The SQLite tables: users, sessions (token hashes), subscriptions, usage. |
 | `src/relay.ts` | What a client may send to each provider, and how much audio a message holds. No network code. |
 | `src/signin.ts` | Sign in with Google: the three steps, the waiting sign-ins, and the check of Google's answer. |
+| `src/billing.ts` | Payments with Polar: the checkout, the portal, the webhook, and the state rules above. |
 | `src/server.ts` | The HTTP and WebSocket server: accounts, the live relay, the text relay, the limits. |
 | `src/main.ts` | Reads the environment and starts the server. |
 | `src/admin.ts` | The admin commands. |
@@ -74,11 +101,14 @@ The tests start a fake provider on a local port. They make no call to a real ser
 ## Known limits
 
 - **One process.** The live sessions, the call limits, and the sign-ins that wait are in memory. SQLite is one file. This is enough for hundreds of users. More than one server needs a shared store.
-- **No database migrations.** The tables are created if they are missing. The first change to a table after launch needs a migration step.
+- **No database migrations.** The tables are created if they are missing. The first change to a table after launch needs a migration step. A `doot.sqlite` from before payments has no `billing_id` column: delete it (there are no real users yet).
 - **A crash loses up to 15 seconds of usage** for each open session, because usage is saved at that interval.
 - **A session token does not expire.** Sign-out ends it. There is no "sign out everywhere" yet.
 - **The sign-in start has no call limit for each address.** At most 10,000 sign-ins can wait at one time; more are refused until the old ones are 10 minutes old. Phase 5 adds a limit at the host.
 - **Model names are fixed in `src/relay.ts`.** When a provider renames a model, change the list and the app together.
 - **Google Search for name lists is refused.** Google bills each search, and no plan covers it yet.
-- **`past_due` gives no access.** Payments (phase 4) will decide if a failed payment gets some days of grace.
-- **A period that ends during a live session does not end the session.** The next session is refused.
+- **`past_due` gives no access.** There are no days of grace after a failed payment. Polar tries the payment again by itself.
+- **A period that ends during a live session does not end the session.** The next session is refused. The same is true for a plan that is refunded or upgraded during a session.
+- **A change of plan in the middle of a period** keeps the minutes already used in that period, unless Polar starts a new period.
+- **The webhook check is not proven against a real Polar delivery.** It follows the Standard Webhooks rules and accepts both key forms that Polar's documentation describes. The sandbox purchase in step 5 proves it.
+- **A webhook is handled one at a time**, and each one reads the subscription from Polar. This is slow for a burst of many webhooks, and correct.

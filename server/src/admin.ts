@@ -1,5 +1,5 @@
 // Account commands for the operator. They change the database directly, so run them on the
-// machine that holds it. There is no sign-in or payment yet: this is how test accounts get a plan.
+// machine that holds it. A plan from these commands is free: Polar does not know about it.
 import { parseArgs } from "node:util";
 import { openDb } from "./db.ts";
 import { PLANS, access, isPlanId } from "./plans.ts";
@@ -44,7 +44,7 @@ switch (command) {
     const days = positive("days", values.days, 30);
     const minutes = positive("minutes", values.minutes, PLANS[plan].minutes);
     const user = db.ensureUser(email, now);
-    db.setSubscription(user.id, { plan, status: "active", allowanceMs: minutes * 60_000, periodStart: now, periodEnd: now + days * 86_400_000 });
+    db.setSubscription(user.id, { plan, status: "active", allowanceMs: minutes * 60_000, periodStart: now, periodEnd: now + days * 86_400_000, billingId: null });
     console.log(`${user.email}: plan ${plan}, ${minutes} minutes, ${days} days from now. Usage before now does not count.`);
     break;
   }

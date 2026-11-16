@@ -1,4 +1,5 @@
 import type { ServerWebSocket } from "bun";
+import { createBilling, type Billed, type Polar } from "./billing.ts";
 import type { Db, User } from "./db.ts";
 import { access, type Access } from "./plans.ts";
 import { Refusal, UPSTREAMS, checkGeminiText, checkSarvamTranslate, isRoute, openLive, parseFrame, type LiveRules, type Route, type Upstreams } from "./relay.ts";
@@ -12,6 +13,8 @@ export type ServerOptions = {
   upstreams?: Upstreams;
   /** Sign in with Google. Without it, the sign-in calls answer 503 and only the admin makes tokens. */
   google?: Google;
+  /** Payments with Polar. Without it, no plan is for sale and the admin gives the plans. */
+  polar?: Polar;
   port?: number;
   hostname?: string;
   now?: () => number;
@@ -117,6 +120,7 @@ export function createServer(options: ServerOptions) {
   const lives = new Map<string, Live>();
   const textLimits = { gemini: limiter(10, 20, now), sarvam: limiter(30, 120, now) };
   const signIn = options.google ? createSignIn(options.google, db, now) : null;
+  const billing = options.polar ? createBilling(options.polar, db, now) : null;
 
   /**
    * One relayed live session. It is `open` until `end`, which saves the usage and closes both sockets.
@@ -238,6 +242,7 @@ export function createServer(options: ServerOptions) {
       allowanceSeconds: Math.floor((subscription?.allowanceMs ?? 0) / 1000),
       usedSeconds: Math.floor(usedMs / 1000),
       access: access(subscription, usedMs, now()).kind,
+      plans: billing?.plans(user) ?? [],
     });
   }
 
@@ -338,6 +343,20 @@ export function createServer(options: ServerOptions) {
     return session ? Response.json(session, { headers: { "Cache-Control": "no-store" } }) : refuse(400, "bad_request", "The sign-in code is not valid. Sign in again.");
   }
 
+  /** The checkout and the portal for a signed-in user, and Polar's webhook (signed by Polar, no session token). */
+  async function bill(request: Request, path: string): Promise<Response | null> {
+    const step = /^\/v1\/billing\/(checkout|portal|webhook)$/.exec(path)?.[1];
+    if (!step || request.method !== "POST") return null;
+    if (step === "webhook") return billing ? new Response(null, { status: await billing.webhook(request.headers, await request.text()) }) : new Response("Not Found", { status: 404 });
+    const body: unknown = step === "checkout" ? await request.json().catch(() => null) : null;
+    const user = authed(request);
+    if (!user) return REFUSALS.unauthorized();
+    if (!billing) return refuse(502, "upstream_unavailable", "Payments are not available. Try again.");
+    const plan = typeof body === "object" && body !== null ? (body as Record<string, unknown>).plan : undefined;
+    const result: Billed = step === "checkout" ? await billing.checkout(user, plan) : await billing.portal(user);
+    return "url" in result ? Response.json(result) : refuse(result.error === "bad_request" ? 400 : 502, result.error, result.message);
+  }
+
   const server = Bun.serve<Live>({
     port: options.port ?? 8787,
     hostname: options.hostname ?? "127.0.0.1",
@@ -359,6 +378,8 @@ export function createServer(options: ServerOptions) {
       }
       const signedIn = await auth(request, url);
       if (signedIn) return signedIn;
+      const billed = await bill(request, path);
+      if (billed) return billed;
       if (path === "/v1/auth/signout" && request.method === "POST") {
         const token = bearer(request);
         if (token) db.revokeSession(token);

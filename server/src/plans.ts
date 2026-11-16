@@ -1,8 +1,8 @@
 /** Minutes of cloud audio per billing period. Placeholder numbers until the real cost per minute is measured. */
 export const PLANS = {
-  beta: { minutes: 300 },
-  plus: { minutes: 300 },
-  pro: { minutes: 1200 },
+  beta: { name: "Beta", minutes: 300 },
+  plus: { name: "Plus", minutes: 300 },
+  pro: { name: "Pro", minutes: 1200 },
 } as const;
 
 export type PlanId = keyof typeof PLANS;
@@ -26,6 +26,8 @@ export type Subscription = {
   allowanceMs: number;
   periodStart: number;
   periodEnd: number;
+  /** The Polar subscription that pays for this plan. `null` for a plan that the admin gave. */
+  billingId: string | null;
 };
 
 /** What an account may do now. The two refusals are also the relay's error codes. */

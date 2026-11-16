@@ -75,7 +75,7 @@ function start(options: { saveEveryMs?: number; upstreams?: Partial<Upstreams> }
 
 /** Gives the test user a plan with this much audio, for a period around the test clock. */
 function plan(allowanceMs: number, status: "active" | "revoked" = "active") {
-  db.setSubscription(userId, { plan: "beta", status, allowanceMs, periodStart: NOW - 1_000, periodEnd: NOW + 1_000_000 });
+  db.setSubscription(userId, { plan: "beta", status, allowanceMs, periodStart: NOW - 1_000, periodEnd: NOW + 1_000_000, billingId: null });
 }
 
 beforeEach(() => {

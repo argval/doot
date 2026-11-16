@@ -1,3 +1,4 @@
+import type { Polar } from "./billing.ts";
 import { openDb } from "./db.ts";
 import { createServer } from "./server.ts";
 import type { Google } from "./signin.ts";
@@ -9,10 +10,20 @@ if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error(`PORT 
 
 const db = openDb(Bun.env.DOOT_DB || "doot.sqlite");
 const google = googleFromEnv();
-const server = createServer({ db, keys, google, port, hostname: Bun.env.HOST || "127.0.0.1" });
+const polar = polarFromEnv();
+const server = createServer({ db, keys, google, polar, port, hostname: Bun.env.HOST || "127.0.0.1" });
 
 const ready = Object.entries(keys).filter(([, key]) => key).map(([route]) => route);
-console.log(`Doot server at ${server.url}. Speech services with a key: ${ready.join(", ") || "none"}. Sign in with Google: ${google ? "on" : "off"}.`);
+console.log(`Doot server at ${server.url}. Speech services with a key: ${ready.join(", ") || "none"}. Sign in with Google: ${google ? "on" : "off"}. Payments: ${polar ? `${Object.keys(polar.products).join(", ")} at ${polar.api}` : "off"}.`);
+
+/** The Polar settings: the token, the webhook secret, and one product or more; or none of them. */
+function polarFromEnv(): Polar | undefined {
+  const { POLAR_ACCESS_TOKEN: accessToken, POLAR_WEBHOOK_SECRET: webhookSecret, POLAR_PRODUCT_PLUS: plus, POLAR_PRODUCT_PRO: pro } = Bun.env;
+  const products = { ...(plus ? { plus } : {}), ...(pro ? { pro } : {}) };
+  if (!accessToken && !webhookSecret && !plus && !pro) return undefined;
+  if (!accessToken || !webhookSecret || (!plus && !pro)) throw new Error("Set POLAR_ACCESS_TOKEN, POLAR_WEBHOOK_SECRET, and POLAR_PRODUCT_PLUS or POLAR_PRODUCT_PRO together, or none of them.");
+  return { accessToken, webhookSecret, products, api: Bun.env.POLAR_SANDBOX === "1" ? "https://sandbox-api.polar.sh" : "https://api.polar.sh" };
+}
 
 /** The Google sign-in settings: all three values, or none. `PUBLIC_URL` must be `https`, or `http` on localhost. */
 function googleFromEnv(): Google | undefined {

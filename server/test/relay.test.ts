@@ -145,7 +145,7 @@ test("text calls: name learning without tools and with a small reply; Sarvam wit
 });
 
 test("access: only a paid, current period with minutes left", () => {
-  const plan: Subscription = { plan: "plus", status: "active", allowanceMs: 60_000, periodStart: 1_000, periodEnd: 2_000 };
+  const plan: Subscription = { plan: "plus", status: "active", allowanceMs: 60_000, periodStart: 1_000, periodEnd: 2_000, billingId: null };
   expect(access(plan, 0, 1_500)).toEqual({ kind: "ok", remainingMs: 60_000 });
   expect(access({ ...plan, status: "canceled_until_period_end" }, 59_999, 1_500)).toEqual({ kind: "ok", remainingMs: 1 });
   expect(access(plan, 60_000, 1_500).kind).toBe("minutes_used_up");

@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS subscriptions (
   status TEXT NOT NULL CHECK (status IN (${STATUSES.map((status) => `'${status}'`).join(", ")})),
   allowance_ms INTEGER NOT NULL CHECK (allowance_ms >= 0),
   period_start INTEGER NOT NULL,
-  period_end INTEGER NOT NULL CHECK (period_end > period_start)
+  period_end INTEGER NOT NULL CHECK (period_end > period_start),
+  billing_id TEXT
 );
 CREATE TABLE IF NOT EXISTS usage (
   id INTEGER PRIMARY KEY,
@@ -35,7 +36,7 @@ CREATE INDEX IF NOT EXISTS usage_user_time ON usage (user_id, created_at);
 
 export type User = { id: string; email: string };
 
-type SubscriptionRow = { plan: string; status: SubscriptionStatus; allowance_ms: number; period_start: number; period_end: number };
+type SubscriptionRow = { plan: string; status: SubscriptionStatus; allowance_ms: number; period_start: number; period_end: number; billing_id: string | null };
 
 /** A session token is stored only as its SHA-256, so a copy of the database cannot sign in. */
 function hashToken(token: string): string {
@@ -73,6 +74,10 @@ export function openDb(path: string) {
       return userByEmail.get(normalizeEmail(email));
     },
 
+    userById(id: string): User | null {
+      return db.query<User, [string]>("SELECT id, email FROM users WHERE id = ?").get(id);
+    },
+
     /** Makes a new session token for the user. The clear token exists only in the return value. */
     createSession(userId: string, now: number): string {
       const token = `doot_${Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url")}`;
@@ -93,17 +98,17 @@ export function openDb(path: string) {
     /** Replaces the user's subscription. Each user has at most one. */
     setSubscription(userId: string, subscription: Subscription): void {
       db.query(
-        `INSERT INTO subscriptions (user_id, plan, status, allowance_ms, period_start, period_end) VALUES (?, ?, ?, ?, ?, ?)
+        `INSERT INTO subscriptions (user_id, plan, status, allowance_ms, period_start, period_end, billing_id) VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (user_id) DO UPDATE SET plan = excluded.plan, status = excluded.status, allowance_ms = excluded.allowance_ms,
-           period_start = excluded.period_start, period_end = excluded.period_end`,
-      ).run(userId, subscription.plan, subscription.status, subscription.allowanceMs, subscription.periodStart, subscription.periodEnd);
+           period_start = excluded.period_start, period_end = excluded.period_end, billing_id = excluded.billing_id`,
+      ).run(userId, subscription.plan, subscription.status, subscription.allowanceMs, subscription.periodStart, subscription.periodEnd, subscription.billingId);
     },
 
     /** The user's subscription, or `null`. A row with a plan this build does not know counts as none. */
     subscription(userId: string): Subscription | null {
-      const row = db.query<SubscriptionRow, [string]>("SELECT plan, status, allowance_ms, period_start, period_end FROM subscriptions WHERE user_id = ?").get(userId);
+      const row = db.query<SubscriptionRow, [string]>("SELECT plan, status, allowance_ms, period_start, period_end, billing_id FROM subscriptions WHERE user_id = ?").get(userId);
       if (!row || !isPlanId(row.plan)) return null;
-      return { plan: row.plan, status: row.status, allowanceMs: row.allowance_ms, periodStart: row.period_start, periodEnd: row.period_end };
+      return { plan: row.plan, status: row.status, allowanceMs: row.allowance_ms, periodStart: row.period_start, periodEnd: row.period_end, billingId: row.billing_id };
     },
 
     /** Records audio sent in one live session. Whole milliseconds, more than zero. */
