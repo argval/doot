@@ -17,7 +17,9 @@ The server does the Google part, so the app never holds a Google credential. The
 3. Google sends the browser to `GET /v1/auth/google/callback`. The server gets the user's verified email from Google. Then it answers 302 to `doot://auth?code=<one-time code>`, or to `doot://auth?error=access_denied` (the user said no) or `doot://auth?error=failed` (all other problems).
 4. The app calls `POST /v1/auth/exchange` with `{"code":"…","verifier":"…"}`. The answer is `{"token":"doot_…","email":"…"}`. A code that is wrong, used, or older than 2 minutes, or a verifier that does not match, gets 400 `bad_request`. A code works one time, also when the verifier was wrong.
 
-A sign-in must reach step 3 in 10 minutes. An account is the verified email. A server without the Google settings answers 503 to these calls.
+A sign-in must reach step 3 in 10 minutes. A server without the Google settings answers 503 to these calls.
+
+An account belongs to one Google account. The first sign-in makes the account with the verified email. A later sign-in with another Google account and the same email gets `error=failed`, except for an account that has no Google account yet and an email that Google owns (Gmail, or a Workspace domain).
 
 ## Live endpoints (WebSocket)
 

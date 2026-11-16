@@ -9,7 +9,7 @@ const VERIFIER = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 const CHALLENGE = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 
 type Claims = Record<string, unknown>;
-const GOOD: Claims = { aud: CLIENT, iss: "https://accounts.google.com", exp: NOW / 1000 + 3600, email: "Ana@Example.com", email_verified: true };
+const GOOD: Claims = { aud: CLIENT, iss: "https://accounts.google.com", exp: NOW / 1000 + 3600, sub: "google-ana", email: "Ana@Example.com", email_verified: true };
 
 /** An unsigned token with these claims. The server reads the claims and does not check the signature. */
 const idToken = (claims: Claims) => `x.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.x`;
@@ -99,7 +99,7 @@ test("a one-time code works one time, and only with the verifier of the app that
 });
 
 test("the callback refuses a token that does not prove a verified email for this client", async () => {
-  const refused: Claims[] = [{ ...GOOD, aud: "another-client" }, { ...GOOD, iss: "https://evil.example" }, { ...GOOD, exp: NOW / 1000 - 1 }, { ...GOOD, email_verified: false }, { ...GOOD, email_verified: "true" }, { ...GOOD, email: undefined }];
+  const refused: Claims[] = [{ ...GOOD, aud: "another-client" }, { ...GOOD, iss: "https://evil.example" }, { ...GOOD, exp: NOW / 1000 - 1 }, { ...GOOD, email_verified: false }, { ...GOOD, email_verified: "true" }, { ...GOOD, email: undefined }, { ...GOOD, sub: "" }];
   for (const claims of refused) {
     google.reply = () => Response.json({ id_token: idToken(claims) });
     expect(await callback(await start())).toBe("doot://auth?error=failed");
@@ -111,6 +111,28 @@ test("the callback refuses a token that does not prove a verified email for this
   expect(db.userByEmail("ana@example.com")).toBeNull();
 });
 
+test("an account belongs to its Google account; an email from another Google account links only when Google owns the email", async () => {
+  const signIn = async (claims: Claims) => {
+    google.reply = () => Response.json({ id_token: idToken(claims) });
+    return callback(await start());
+  };
+  expect(await signIn(GOOD)).toStartWith("doot://auth?code=");
+  // A later owner of ana@example.com (not a Gmail or Workspace address) cannot get Ana's account.
+  expect(await signIn({ ...GOOD, sub: "google-new-owner" })).toBe("doot://auth?error=failed");
+  // Ana keeps her account when her email changes.
+  const code = new URL(await signIn({ ...GOOD, email: "ana@new.example" })).searchParams.get("code");
+  expect(((await (await exchange(code)).json()) as { email: string }).email).toBe("ana@example.com");
+
+  // An account that the admin made links to the first Google account only for a Gmail or Workspace address.
+  db.ensureUser("bo@example.org", NOW);
+  db.ensureUser("cy@gmail.com", NOW);
+  db.ensureUser("di@school.example", NOW);
+  expect(await signIn({ ...GOOD, sub: "google-bo", email: "bo@example.org" })).toBe("doot://auth?error=failed");
+  expect(await signIn({ ...GOOD, sub: "google-cy", email: "cy@gmail.com" })).toStartWith("doot://auth?code=");
+  expect(await signIn({ ...GOOD, sub: "google-di", email: "di@school.example", hd: "school.example" })).toStartWith("doot://auth?code=");
+  expect(await signIn({ ...GOOD, sub: "google-cy-2", email: "cy@gmail.com" })).toBe("doot://auth?error=failed");
+});
+
 test("the callback needs a state from start, one time, and reports a user who said no", async () => {
   expect(await callback("unknown-state")).toBe("doot://auth?error=failed");
   expect(await callback(await start(), "error=access_denied")).toBe("doot://auth?error=access_denied");
@@ -120,6 +142,17 @@ test("the callback needs a state from start, one time, and reports a user who sa
   expect(await callback(state)).toStartWith("doot://auth?code=");
   expect(await callback(state)).toBe("doot://auth?error=failed");
   expect(google.bodies).toHaveLength(1); // Google is asked only for a known state with a code
+});
+
+test("the calls to Google that wait count toward the limit of waiting sign-ins", async () => {
+  await server.stop();
+  server = createServer({ db, keys: {}, port: 0, now: () => clock, google: { clientId: CLIENT, clientSecret: "S", publicUrl: "https://doot.example", authUrl: "https://google.example/auth", tokenUrl: `http://localhost:${google.server.port}/token`, maxWaiting: 2 } });
+  google.reply = () => new Response(new ReadableStream({ start: () => {} })); // Google never finishes its answer
+  const states = [await start(), await start()];
+  for (const state of states) void fetch(`${server.url}/v1/auth/google/callback?state=${state}&code=c`, { redirect: "manual" }).catch(() => {});
+  while (google.bodies.length < 2) await Bun.sleep(5);
+  expect(await callback(await start())).toBe("doot://auth?error=failed"); // two calls wait, so Google is not asked
+  expect(google.bodies).toHaveLength(2);
 });
 
 test("a sign-in that waits too long stops working", async () => {

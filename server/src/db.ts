@@ -7,7 +7,8 @@ const SCHEMA = `
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,
   email TEXT NOT NULL UNIQUE,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  google_sub TEXT UNIQUE
 );
 CREATE TABLE IF NOT EXISTS sessions (
   token_hash TEXT PRIMARY KEY,
@@ -71,6 +72,26 @@ export function openDb(path: string) {
 
     userByEmail(email: string): User | null {
       return userByEmail.get(normalizeEmail(email));
+    },
+
+    /**
+     * The account for a Google sign-in. A known Google account (`sub`) gets its account. Else an
+     * account with this email is linked to it, but only when Google owns the email (`authoritative`)
+     * and the account has no other Google account. `null` when the sign-in must be refused.
+     */
+    userForGoogle(sub: string, email: string, authoritative: boolean, now: number): User | null {
+      const known = db.query<User, [string]>("SELECT id, email FROM users WHERE google_sub = ?").get(sub);
+      if (known) return known;
+      const normal = normalizeEmail(email);
+      const row = db.query<User & { google_sub: string | null }, [string]>("SELECT id, email, google_sub FROM users WHERE email = ?").get(normal);
+      if (!row) {
+        const id = crypto.randomUUID();
+        db.query("INSERT INTO users (id, email, created_at, google_sub) VALUES (?, ?, ?, ?)").run(id, normal, now, sub);
+        return { id, email: normal };
+      }
+      if (row.google_sub !== null || !authoritative) return null;
+      db.query("UPDATE users SET google_sub = ? WHERE id = ?").run(sub, row.id);
+      return { id: row.id, email: row.email };
     },
 
     /** Makes a new session token for the user. The clear token exists only in the return value. */
