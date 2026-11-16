@@ -49,7 +49,7 @@ The steps of a sign-in are in [PROTOCOL.md](PROTOCOL.md). To turn it on, make an
 3. Add the authorized redirect URI `<PUBLIC_URL>/v1/auth/google/callback`. For a local run this is `http://localhost:8787/v1/auth/google/callback`.
 4. Put the client ID, the client secret, and `PUBLIC_URL` in `.env`.
 
-A sign-in makes the account if it is new. A new account has no plan.
+A sign-in makes the account if it is new. A new account has no plan. The account then belongs to that Google account, also when its email changes at Google. An account that the admin made gets its Google account at the first sign-in, but only for a Gmail or Workspace address: for other addresses Google cannot prove that the mailbox still has the same owner.
 
 ## Payments with Polar
 
@@ -104,7 +104,8 @@ The tests start a fake provider on a local port. They make no call to a real ser
 - **No database migrations.** The tables are created if they are missing. The first change to a table after launch needs a migration step. A `doot.sqlite` from before payments has no `billing_id` column: delete it (there are no real users yet).
 - **A crash loses up to 15 seconds of usage** for each open session, because usage is saved at that interval.
 - **A session token does not expire.** Sign-out ends it. There is no "sign out everywhere" yet.
-- **The sign-in start has no call limit for each address.** At most 10,000 sign-ins can wait at one time; more are refused until the old ones are 10 minutes old. Phase 5 adds a limit at the host.
+- **The sign-in start has no call limit for each address.** At most 10,000 sign-ins can wait in each step at one time; more are refused until the old ones end. Phase 5 adds a limit at the host.
+- **A `doot.sqlite` made before the Google account column** (`users.google_sub`) must be deleted. There are no real users yet.
 - **Model names are fixed in `src/relay.ts`.** When a provider renames a model, change the list and the app together.
 - **Google Search for name lists is refused.** Google bills each search, and no plan covers it yet.
 - **`past_due` gives no access.** There are no days of grace after a failed payment. Polar tries the payment again by itself.

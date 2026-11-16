@@ -10,6 +10,8 @@ export type Google = {
   publicUrl: string;
   authUrl?: string;
   tokenUrl?: string;
+  /** The most sign-ins that can wait at one time, in each step. Default 10,000. */
+  maxWaiting?: number;
 };
 
 /** Where the browser ends. The app's sign-in window catches this URL. */
@@ -19,7 +21,6 @@ const ISSUERS = ["https://accounts.google.com", "accounts.google.com"];
 const START_TTL_MS = 10 * 60_000;
 const CODE_TTL_MS = 2 * 60_000;
 const GOOGLE_TIMEOUT_MS = 10_000;
-const MAX_HELD = 10_000;
 
 const random = () => Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
 const sha256 = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("base64url");
@@ -28,13 +29,13 @@ const sha256 = (text: string) => new Bun.CryptoHasher("sha256").update(text).dig
  * Values that can be taken one time, before they are `ttlMs` old.
  * `put` returns the random key, or `null` when too many values wait.
  */
-function once<T>(ttlMs: number, now: () => number) {
-  // ponytail: in memory, and each `put` scans all entries. One process and at most MAX_HELD entries; use a store when there is more than one server.
+function once<T>(ttlMs: number, max: number, now: () => number) {
+  // ponytail: in memory, and each `put` scans all entries. One process and at most `max` entries; use a store when there is more than one server.
   const held = new Map<string, { value: T; at: number }>();
   return {
     put(value: T): string | null {
       for (const [key, entry] of held) if (now() - entry.at >= ttlMs) held.delete(key);
-      if (held.size >= MAX_HELD) return null;
+      if (held.size >= max) return null;
       const key = random();
       held.set(key, { value, at: now() });
       return key;
@@ -48,10 +49,12 @@ function once<T>(ttlMs: number, now: () => number) {
 }
 
 /**
- * The verified email in a Google ID token, or `null`. The token comes straight from Google
- * over TLS, so its signature is not checked. The claims are checked.
+ * The Google account (`sub`) and verified email in a Google ID token, or `null`. The token comes
+ * straight from Google over TLS, so its signature is not checked. The claims are checked. Google
+ * owns the email (`authoritative`) only for Gmail and Workspace (`hd`) accounts; for other
+ * addresses, "verified" can be from a time when another person had the mailbox.
  */
-function verifiedEmail(idToken: unknown, clientId: string, now: number): string | null {
+function googleIdentity(idToken: unknown, clientId: string, now: number): { sub: string; email: string; authoritative: boolean } | null {
   if (typeof idToken !== "string") return null;
   let claims: unknown;
   try {
@@ -60,9 +63,10 @@ function verifiedEmail(idToken: unknown, clientId: string, now: number): string 
     return null;
   }
   if (typeof claims !== "object" || claims === null) return null;
-  const { aud, iss, exp, email, email_verified } = claims as Record<string, unknown>;
+  const { aud, iss, exp, sub, email, email_verified, hd } = claims as Record<string, unknown>;
   const valid = aud === clientId && typeof iss === "string" && ISSUERS.includes(iss) && typeof exp === "number" && exp * 1000 > now && email_verified === true;
-  return valid && typeof email === "string" && email.includes("@") ? email : null;
+  if (!valid || typeof sub !== "string" || !sub || typeof email !== "string" || !email.includes("@")) return null;
+  return { sub, email, authoritative: email.toLowerCase().endsWith("@gmail.com") || (typeof hd === "string" && hd.length > 0) };
 }
 
 /**
@@ -72,9 +76,12 @@ function verifiedEmail(idToken: unknown, clientId: string, now: number): string 
 export function createSignIn(google: Google, db: Db, now: () => number) {
   const redirectUri = `${google.publicUrl}/v1/auth/google/callback`;
   /** The challenge of each sign-in that waits for Google, by `state`. */
-  const started = once<string>(START_TTL_MS, now);
+  const max = google.maxWaiting ?? 10_000;
+  const started = once<string>(START_TTL_MS, max, now);
   /** The user and the challenge of each sign-in that waits for the app, by one-time code. */
-  const codes = once<{ challenge: string; user: User }>(CODE_TTL_MS, now);
+  const codes = once<{ challenge: string; user: User }>(CODE_TTL_MS, max, now);
+  /** Calls to Google that have not answered yet. Their `state` is already taken, so `started` does not count them. */
+  let asking = 0;
 
   return {
     /** The Google page to open, or `null` when the challenge is not a SHA-256 in base64url or too many sign-ins wait. */
@@ -92,8 +99,9 @@ export function createSignIn(google: Google, db: Db, now: () => number) {
       if (!challenge) return FAILED;
       if (params.get("error") === "access_denied") return `${APP}?error=access_denied`;
       const code = params.get("code");
-      if (!code) return FAILED;
+      if (!code || asking >= max) return FAILED;
       let idToken: unknown;
+      asking += 1;
       try {
         const body = new URLSearchParams({ code, client_id: google.clientId, client_secret: google.clientSecret, redirect_uri: redirectUri, grant_type: "authorization_code" });
         const reply = await fetch(google.tokenUrl ?? "https://oauth2.googleapis.com/token", { method: "POST", body, signal: AbortSignal.timeout(GOOGLE_TIMEOUT_MS) });
@@ -102,14 +110,20 @@ export function createSignIn(google: Google, db: Db, now: () => number) {
       } catch (error) {
         console.warn(`sign-in: Google did not accept the code: ${error instanceof Error ? error.message : "unknown error"}`);
         return FAILED;
+      } finally {
+        asking -= 1;
       }
-      const email = verifiedEmail(idToken, google.clientId, now());
-      if (!email) {
+      const identity = googleIdentity(idToken, google.clientId, now());
+      if (!identity) {
         console.warn("sign-in: the ID token has no verified email for this client");
         return FAILED;
       }
-      // ponytail: an account is its verified email. Store Google's `sub` if users must keep an account when their email changes.
-      const key = codes.put({ challenge, user: db.ensureUser(email, now()) });
+      const user = db.userForGoogle(identity.sub, identity.email, identity.authoritative, now());
+      if (!user) {
+        console.warn("sign-in: the email belongs to an account of another Google account");
+        return FAILED;
+      }
+      const key = codes.put({ challenge, user });
       return key ? `${APP}?code=${key}` : FAILED;
     },
 
