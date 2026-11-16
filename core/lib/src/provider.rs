@@ -1,6 +1,7 @@
 //! Provider contract. A provider is one streaming voice model: audio goes in,
 //! caption text comes out. The engine only talks to this, so models are swappable.
 
+use crate::event::AccountProblem;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -26,6 +27,9 @@ pub enum ProviderEvent {
     Reconnect,
     /// The connection failed. The engine reconnects with backoff. Nothing follows.
     Closed(Option<String>),
+    /// The session ended with a problem a new connection cannot fix (`Rejected` or
+    /// `Account`, such as a relay close code). The engine stops. Nothing follows.
+    Failed(ProviderError),
 }
 
 /// An open session: send audio in, read events out. Dropping `audio` ends the
@@ -35,7 +39,7 @@ pub struct ProviderConnection {
     pub events: mpsc::Receiver<ProviderEvent>,
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum ProviderError {
     /// Transient (network, timeout, rate limit, server error): the engine retries with backoff.
     #[error("connection failed: {0}")]
@@ -43,6 +47,9 @@ pub enum ProviderError {
     /// Permanent (bad key, bad model, bad settings): a retry with the same settings cannot help.
     #[error("the speech service rejected the connection: {0}")]
     Rejected(String),
+    /// Relay mode: the relay refused the account. Permanent, like `Rejected`.
+    #[error("{0}")]
+    Account(AccountProblem),
 }
 
 pub trait SpeechProvider: Send + Sync + 'static {

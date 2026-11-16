@@ -59,6 +59,9 @@ pub struct EngineConfig {
     pub glossary: Vec<String>,
     /// Name learning may look names up with Google Search (billed per search by Google).
     pub name_search: bool,
+    /// Base URL of the Doot relay (see `relay::check_url`). With it, `api_key` and `context_key`
+    /// hold the Doot session token, and every call goes through the relay. `None` = direct to the provider.
+    pub relay: Option<String>,
 }
 
 impl EngineConfig {
@@ -80,6 +83,7 @@ impl EngineConfig {
             speaker_labels: false,
             glossary: Vec::new(),
             name_search: false,
+            relay: None,
         }
     }
 }

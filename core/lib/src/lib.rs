@@ -15,9 +15,10 @@ pub mod hosted;
 pub mod openai;
 pub mod provider;
 pub mod queue;
+pub mod relay;
 pub mod sarvam;
 pub mod text;
 
 pub use config::{EngineConfig, Secret};
 pub use engine::{CONNECTED, Engine, EngineError};
-pub use event::{CaptionEvent, CaptionListener, TranslationStatus};
+pub use event::{AccountProblem, CaptionEvent, CaptionListener, TranslationStatus};

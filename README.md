@@ -40,6 +40,16 @@ The CLI sends the WAV in real time (not faster) and prints every event with a ti
 
 The erasure line and the bench table also show **stable erased** words: words that were shown as stable (see [Stable text and the late note](#stable-text-and-the-late-note)) and were then replaced, for example by the final line.
 
+### Relay mode (in progress)
+
+In relay mode the core does not call Gemini, Sarvam, or OpenAI directly. It calls the Doot relay, which holds the provider keys and counts the minutes of each plan. The core config field `relay` (FFI: `relay_url`) is the relay base URL. When it is set, `api_key` and `context_key` hold the Doot session token. The token goes in an `Authorization: Bearer` header, never in a URL. When the relay refuses the account (no sign-in, no plan, minutes used up, or another session started), captions stop with a `CaptionEvent::Account` event and do not reconnect. The Mac app does not use relay mode yet: it always passes no relay URL.
+
+```sh
+DOOT_TOKEN=... ./core/target/debug/doot-cli transcribe --wav testdata/es.wav --src es --dst en --relay https://relay.example.com
+```
+
+`--relay` works with `transcribe` and `bench`. The URL must use `https` (or `http` for `localhost` and `127.0.0.1` only). With `--relay`, every service uses the token in `DOOT_TOKEN` instead of its provider key. The relay forwards each call to the real service, so these runs also cost money.
+
 ## Test
 
 ```sh

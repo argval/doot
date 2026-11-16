@@ -76,14 +76,22 @@ pub trait TextModel: Send + Sync + 'static {
 /// Gemini `generateContent`, set up as doot does: no thinking, temperature 0, JSON reply.
 /// A call with `search` adds the Google Search tool.
 pub struct GeminiText {
+    /// The Gemini key, or the Doot session token in relay mode.
     api_key: Secret,
     endpoint: String,
     client: reqwest::Client,
+    /// Relay mode: the token goes in a bearer header.
+    relay: bool,
 }
 
 impl GeminiText {
     pub fn new(api_key: Secret) -> Self {
-        Self { api_key, endpoint: DEFAULT_ENDPOINT.to_owned(), client: crate::http::client() }
+        Self { api_key, endpoint: DEFAULT_ENDPOINT.to_owned(), client: crate::http::client(), relay: false }
+    }
+
+    /// Calls go to the Doot relay at `base` with the session token.
+    pub fn via_relay(token: Secret, base: &str) -> Self {
+        Self { endpoint: crate::relay::url(base, "/v1/text/gemini"), relay: true, ..Self::new(token) }
     }
 
     /// Replaces the endpoint (tests use a local server).
@@ -121,10 +129,9 @@ impl TextModel for GeminiText {
             }
         }
         // The key goes in a header, not the URL, so URL logs never hold it.
-        let response = self
-            .client
-            .post(&self.endpoint)
-            .header("x-goog-api-key", self.api_key.expose())
+        let request = self.client.post(&self.endpoint);
+        let request = if self.relay { request.bearer_auth(self.api_key.expose()) } else { request.header("x-goog-api-key", self.api_key.expose()) };
+        let response = request
             .json(&body)
             .send()
             .await
@@ -1374,7 +1381,7 @@ pub(crate) mod tests {
     // ---------- GeminiText ----------
 
     /// One canned HTTP/1.1 reply on a loopback socket. Returns the URL and the request it got.
-    fn serve_once(status_line: &'static str, headers: &'static str, body: String) -> (String, std::sync::mpsc::Receiver<(String, String)>) {
+    pub(crate) fn serve_once(status_line: &'static str, headers: &'static str, body: String) -> (String, std::sync::mpsc::Receiver<(String, String)>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1beta/models/m:generateContent", listener.local_addr().unwrap());
@@ -1443,6 +1450,18 @@ pub(crate) mod tests {
         assert_eq!(body["tools"], json!([{"googleSearch": {}}]));
         assert_eq!(body["generationConfig"], json!({"temperature": 0, "maxOutputTokens": 512, "thinkingConfig": {"thinkingBudget": 0}}));
         assert_eq!(body["contents"], json!([{"parts": [{"text": "p"}]}]));
+    }
+
+    #[tokio::test]
+    async fn gemini_text_via_the_relay_sends_the_token_as_a_bearer_header() {
+        let reply = json!({"candidates": [{"content": {"parts": [{"text": "{}"}]}}]}).to_string();
+        let (url, request) = serve_once("200 OK", "", reply);
+        let base = url.split("/v1beta").next().unwrap();
+        assert_eq!(GeminiText::via_relay(Secret::new("doot-token-123"), base).generate("s", "p", false).await.unwrap(), "{}");
+        let (head, _) = request.recv().unwrap();
+        assert!(head.starts_with("POST /v1/text/gemini HTTP/1.1"), "{head}");
+        assert!(head.to_lowercase().contains("authorization: bearer doot-token-123"), "{head}");
+        assert!(!head.to_lowercase().contains("x-goog-api-key") && !head.lines().next().unwrap().contains("doot-token"), "{head}");
     }
 
     #[tokio::test]

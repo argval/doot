@@ -6,6 +6,7 @@ use crate::config::{EngineConfig, Secret};
 use crate::context::Learned;
 use crate::gemini::{Sink, Ws, json_of};
 use crate::provider::{ProviderConnection, ProviderError, ProviderEvent, SpeechProvider, Timed};
+use crate::relay;
 use data_encoding::BASE64;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -17,7 +18,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, interval_at, sleep_until, timeout};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::http::{HeaderValue, header::AUTHORIZATION};
 use tokio_tungstenite::tungstenite::{self, Message};
 
 const ENDPOINT: &str = "wss://api.sarvam.ai/speech-to-text-realtime/ws";
@@ -76,9 +77,12 @@ enum Route {
 /// A reusable provider. Prompt changes reach both current and future sessions.
 #[derive(Clone)]
 pub struct SarvamRealtime {
+    /// The Sarvam key, or the Doot session token in relay mode.
     api_key: Secret,
     endpoint: String,
     translate_url: String,
+    /// Relay mode: the token goes in a bearer header, and relay refusals are read.
+    relay: bool,
     source: String,
     route: Route,
     model: String,
@@ -104,8 +108,9 @@ impl SarvamRealtime {
         let terms = Learned::default().keyterms(&config.glossary, MAX_KEYTERMS, MAX_KEYTERM_CHARS);
         Self {
             api_key: config.api_key.clone(),
-            endpoint: ENDPOINT.into(),
-            translate_url: TRANSLATE_URL.into(),
+            endpoint: config.relay.as_deref().map_or_else(|| ENDPOINT.into(), |base| relay::url(base, "/v1/live/sarvam")),
+            translate_url: config.relay.as_deref().map_or_else(|| TRANSLATE_URL.into(), |base| relay::url(base, "/v1/text/sarvam/translate")),
+            relay: config.relay.is_some(),
             source: config.src_lang.clone(),
             route,
             model: config.model.clone().unwrap_or_else(|| "saaras:v4".into()),
@@ -165,14 +170,21 @@ impl SarvamRealtime {
         let mut prompt = self.prompt.subscribe();
         let initial_prompt = prompt.borrow_and_update().clone();
         let mut request = self.url(&initial_prompt)?.as_str().into_client_request().map_err(|e| ProviderError::Rejected(redact(&self.api_key, e)))?;
-        let mut auth = HeaderValue::from_str(self.api_key.expose()).map_err(|_| ProviderError::Rejected("the Sarvam key contains characters a header cannot hold".into()))?;
-        auth.set_sensitive(true);
-        request.headers_mut().insert("api-subscription-key", auth);
+        if self.relay {
+            request.headers_mut().insert(AUTHORIZATION, relay::bearer(&self.api_key)?);
+        } else {
+            let mut auth = HeaderValue::from_str(self.api_key.expose()).map_err(|_| ProviderError::Rejected("the Sarvam key contains characters a header cannot hold".into()))?;
+            auth.set_sensitive(true);
+            request.headers_mut().insert("api-subscription-key", auth);
+        }
         let setup = async {
-            let (mut ws, _) = tokio_tungstenite::connect_async(request).await.map_err(|e| handshake_error(&self.api_key, e))?;
+            let (mut ws, _) = tokio_tungstenite::connect_async(request).await.map_err(|e| self.handshake_error(e))?;
             loop {
                 match ws.next().await {
                     Some(Ok(Message::Close(frame))) => {
+                        if let Some(refusal) = relay::closed(self.relay, frame.as_ref()) {
+                            return Err(refusal);
+                        }
                         let (code, reason) = frame.map_or((0, "closed during setup".into()), |f| (u16::from(f.code), f.reason.to_string()));
                         let reason = redact(&self.api_key, format!("{code} {reason}"));
                         return Err(if code == 4000 || (code == 1003 && auth_error(&reason)) { ProviderError::Rejected(reason) } else { ProviderError::Connect(reason) });
@@ -207,11 +219,23 @@ impl SarvamRealtime {
             next_idx: 0,
             finalized: None,
             pending: VecDeque::new(),
-            translator: Translator { client: self.client.clone(), url: self.translate_url.clone(), key: self.api_key.clone() },
+            translator: self.translator(),
             rejected: self.rejected.clone(),
         };
         tokio::spawn(run_session(ws, audio_rx, event_tx, prompt, session));
         Ok(ProviderConnection { audio, events })
+    }
+
+    fn translator(&self) -> Translator {
+        Translator { client: self.client.clone(), url: self.translate_url.clone(), key: self.api_key.clone(), relay: self.relay }
+    }
+
+    /// In relay mode the relay's refusal code decides; otherwise the Sarvam status does.
+    fn handshake_error(&self, error: tungstenite::Error) -> ProviderError {
+        match relay::refused(&error) {
+            Some(refusal) if self.relay => refusal,
+            _ => handshake_error(&self.api_key, error),
+        }
     }
 }
 
@@ -264,6 +288,9 @@ struct Translator {
     client: reqwest::Client,
     url: String,
     key: Secret,
+    /// Relay mode: `key` is the session token and goes in a bearer header, and relay close
+    /// codes end the session with `Failed`.
+    relay: bool,
 }
 
 impl Translator {
@@ -302,7 +329,9 @@ impl Translator {
         if primary {
             body["output_script"] = json!("fully-native");
         }
-        let response = self.client.post(&self.url).header("api-subscription-key", self.key.expose()).json(&body).send().await.map_err(|e| redact(&self.key, e))?;
+        let request = self.client.post(&self.url);
+        let request = if self.relay { request.bearer_auth(self.key.expose()) } else { request.header("api-subscription-key", self.key.expose()) };
+        let response = request.json(&body).send().await.map_err(|e| redact(&self.key, e))?;
         let status = response.status().as_u16();
         if primary && matches!(status, 400 | 422) {
             return Ok(None);
@@ -506,6 +535,7 @@ enum Lifecycle {
 }
 
 /// Audio, server events, prompt changes and completed translations share one loop.
+/// `closed` holds the event that ends the session: `Closed`, or `Failed` for a relay close code.
 async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sender<ProviderEvent>, mut prompt: watch::Receiver<String>, mut session: Session) {
     let (mut sink, mut stream) = ws.split();
     let mut ping = interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
@@ -540,12 +570,14 @@ async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sen
             },
             message = stream.next(), if !ended => match message {
                 Some(Ok(Message::Close(frame))) => {
-                    if deadline.is_none() {
+                    if let Some(problem) = relay::closed(session.translator.relay, frame.as_ref()) {
+                        closed = Some(ProviderEvent::Failed(problem));
+                    } else if deadline.is_none() {
                         let reason = frame.map(|f| (u16::from(f.code), redact(&session.translator.key, format!("{} {}", u16::from(f.code), f.reason))));
                         if let Some((code, text)) = &reason && (*code == 4000 || (*code == 1003 && auth_error(text))) {
                             session.reject(text);
                         }
-                        closed = Some(reason.map(|(_, text)| text));
+                        closed = Some(ProviderEvent::Closed(reason.map(|(_, text)| text)));
                     }
                     session.finish_open();
                     lifecycle = Lifecycle::Draining(deadline.unwrap_or_else(|| Instant::now() + FLUSH_CAP));
@@ -555,14 +587,14 @@ async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sen
                     if let Some(message) = json_of(&message) {
                         match message["event"].as_str() {
                             Some("session.end") => {
-                                if deadline.is_none() { closed = Some(None); }
+                                if deadline.is_none() { closed = Some(ProviderEvent::Closed(None)); }
                                 session.finish_open();
                                 lifecycle = Lifecycle::Draining(deadline.unwrap_or_else(|| Instant::now() + FLUSH_CAP));
                             }
                             Some("error") => {
                                 let reason = redact(&session.translator.key, error_text(&message));
                                 if rejected_error(&message) { session.reject(&reason); }
-                                if message["is_fatal"] == true { closed = Some(Some(reason)); break }
+                                if message["is_fatal"] == true { closed = Some(ProviderEvent::Closed(Some(reason))); break }
                                 session.pending.push_back(Pending::Event(ProviderEvent::Warning(reason)));
                             }
                             _ => session.on_message(&message),
@@ -572,7 +604,7 @@ async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sen
                 }
                 Some(Err(e)) => Err(e.to_string()),
                 None => {
-                    if deadline.is_none() { closed = Some(None); }
+                    if deadline.is_none() { closed = Some(ProviderEvent::Closed(None)); }
                     session.finish_open();
                     lifecycle = Lifecycle::Draining(deadline.unwrap_or_else(|| Instant::now() + FLUSH_CAP));
                     Ok(())
@@ -593,7 +625,7 @@ async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sen
             _ = events.closed() => return,
         };
         if let Err(reason) = result {
-            closed = Some(Some(redact(&session.translator.key, reason)));
+            closed = Some(ProviderEvent::Closed(Some(redact(&session.translator.key, reason))));
             break;
         }
     }
@@ -609,8 +641,8 @@ async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sen
             }
         }
     }
-    if let Some(reason) = closed {
-        let _ = events.send(ProviderEvent::Closed(reason)).await;
+    if let Some(end) = closed {
+        let _ = events.send(end).await;
     }
     let _ = timeout(Duration::from_millis(200), sink.close()).await;
 }
@@ -859,6 +891,19 @@ mod tests {
         say(&mut server, json!({"event": "error", "is_fatal": true, "status_code": 400, "message": "bad setting for secret-key"})).await;
         assert!(matches!(event(&mut session.events).await, ProviderEvent::Closed(Some(_))));
         assert!(matches!(sarvam.connect().await, Err(ProviderError::Rejected(reason)) if reason == "bad setting for ***"));
+    }
+
+    #[tokio::test]
+    async fn translation_via_the_relay_sends_the_token_as_a_bearer_header() {
+        let (url, request) = crate::context::tests::serve_once("200 OK", "", json!({"translated_text": "வணக்கம்"}).to_string());
+        let mut config = EngineConfig::new("hi", Some("ta".into()), Secret::new("doot-token-123"));
+        config.relay = Some(url.split("/v1beta").next().unwrap().to_owned());
+        let translator = SarvamRealtime::new(&config).translator();
+        assert_eq!(translator.request("नमस्ते", "hi", "ta", "mayura:v1").await.unwrap().as_deref(), Some("வணக்கம்"));
+        let (head, _) = request.recv().unwrap();
+        assert!(head.starts_with("POST /v1/text/sarvam/translate HTTP/1.1"), "{head}");
+        assert!(head.to_lowercase().contains("authorization: bearer doot-token-123"), "{head}");
+        assert!(!head.to_lowercase().contains("api-subscription-key") && !head.lines().next().unwrap().contains("doot-token"), "{head}");
     }
 
     #[tokio::test]

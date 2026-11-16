@@ -84,7 +84,11 @@ impl Engine {
             let _runtime = runtime.enter();
             let shown_lang = config.dst_lang.as_deref().unwrap_or(&config.src_lang);
             let lookup = if config.name_search { context::Lookup::WithSearch } else { context::Lookup::WithoutSearch };
-            let (handle, learned) = context::spawn_with_deadline(GeminiText::new(key), &config.context_hint, &config.glossary, shown_lang, context::INFER_TIMEOUT, lookup);
+            let model = match &config.relay {
+                Some(base) => GeminiText::via_relay(key, base),
+                None => GeminiText::new(key),
+            };
+            let (handle, learned) = context::spawn_with_deadline(model, &config.context_hint, &config.glossary, shown_lang, context::INFER_TIMEOUT, lookup);
             let current = learned.borrow().clone();
             Learner { handle, learned, current, hint: config.context_hint.clone(), glossary: config.glossary.clone(), stopping: stopping.clone() }
         });
@@ -341,6 +345,8 @@ enum SessionEnd {
     /// The provider asked for a new connection. Not an error.
     Renew,
     Lost(Option<String>),
+    /// A problem a new connection cannot fix (`ProviderEvent::Failed`).
+    Failed(ProviderError),
 }
 
 /// The status message that tells the host a provider session is open.
@@ -356,8 +362,9 @@ const HEALTHY_SESSION: Duration = Duration::from_secs(10);
 const STOP_DRAIN: Duration = FLUSH_CAP.saturating_add(Duration::from_millis(250));
 
 /// Connects, streams, and reconnects with exponential backoff (1 s .. 30 s) on
-/// transient failures. A permanent rejection (bad key, bad model) emits one
-/// Error and ends the task. Returns when the host closes `audio`.
+/// transient failures. A permanent rejection (bad key, bad model) or an account problem,
+/// at connect or during a session, emits one event and ends the task (see `give_up`).
+/// Returns when the host closes `audio`.
 /// While `closed` (paused or gated), a lost session is not reported and is
 /// replaced only when audio flows again.
 async fn run_provider<P: SpeechProvider>(provider: Arc<P>, audio: Arc<DropOldest<Timed>>, mut closed: watch::Receiver<bool>, out: mpsc::Sender<Out>) {
@@ -377,12 +384,7 @@ async fn run_provider<P: SpeechProvider>(provider: Arc<P>, audio: Arc<DropOldest
             _ = audio.closed() => return,
         };
         match connected {
-            Err(e @ ProviderError::Rejected(_)) => {
-                tracing::error!("{e}");
-                let message = format!("Captions stopped: {e}. Fix the setting and start again.");
-                let _ = out.send(Out::Shown(CaptionEvent::Error { message })).await;
-                return;
-            }
+            Err(e @ (ProviderError::Rejected(_) | ProviderError::Account(_))) => return give_up(e, &out).await,
             Err(e) => {
                 if !*closed.borrow() {
                     let _ = out.send(Out::Shown(CaptionEvent::Error { message: format!("{e}; retrying in {} s", backoff.as_secs()) })).await;
@@ -398,6 +400,7 @@ async fn run_provider<P: SpeechProvider>(provider: Arc<P>, audio: Arc<DropOldest
                 }
                 match end {
                     SessionEnd::Stopped => return,
+                    SessionEnd::Failed(e) => return give_up(e, &out).await,
                     _ if *closed.borrow() => continue,
                     SessionEnd::Renew if healthy => continue,
                     SessionEnd::Renew => {}
@@ -414,6 +417,17 @@ async fn run_provider<P: SpeechProvider>(provider: Arc<P>, audio: Arc<DropOldest
         }
         backoff = (backoff * 2).min(MAX_BACKOFF);
     }
+}
+
+/// Tells the host that captions stopped for good: `Account` for an account problem, else an
+/// `Error` that asks the user to fix the setting.
+async fn give_up(e: ProviderError, out: &mpsc::Sender<Out>) {
+    tracing::error!("{e}");
+    let event = match e {
+        ProviderError::Account(problem) => CaptionEvent::Account { problem },
+        e => CaptionEvent::Error { message: format!("Captions stopped: {e}. Fix the setting and start again.") },
+    };
+    let _ = out.send(Out::Shown(event)).await;
 }
 
 /// Next queued audio that is still fresh, or an end marker of any age. Older audio
@@ -435,6 +449,7 @@ fn route(event: Option<ProviderEvent>) -> Result<ProviderEvent, SessionEnd> {
         None => Err(SessionEnd::Lost(None)),
         Some(ProviderEvent::Closed(reason)) => Err(SessionEnd::Lost(reason)),
         Some(ProviderEvent::Reconnect) => Err(SessionEnd::Renew),
+        Some(ProviderEvent::Failed(e)) => Err(SessionEnd::Failed(e)),
         Some(event) => Ok(event),
     }
 }
@@ -547,6 +562,38 @@ mod tests {
     fn done(translation: &str) -> ProviderEvent {
         let now = Instant::now();
         ProviderEvent::Final { source: String::new(), translation: translation.into(), start: now, end: now }
+    }
+
+    #[tokio::test]
+    async fn relay_account_closes_mid_session_stop_the_engine_without_a_reconnect() {
+        use crate::event::AccountProblem;
+        use crate::relay::tests::{fake_relay, finish_setup, relay_config};
+        use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+        let cases = [
+            (Service::Gemini, 4402, AccountProblem::MinutesUsedUp),
+            (Service::Sarvam, 4409, AccountProblem::Replaced),
+            (Service::OpenAi, 4402, AccountProblem::MinutesUsedUp),
+        ];
+        for (service, code, problem) in cases {
+            let (base, mut sockets) = fake_relay(None).await;
+            let config = relay_config(&base, service, Some("en"));
+            let (out_tx, mut out_rx) = mpsc::channel(16);
+            let task = tokio::spawn(async move {
+                let (audio, closed) = (Arc::new(DropOldest::new(8)), watch::channel(false).1);
+                match service {
+                    Service::Gemini => run_provider(Arc::new(GeminiLive::new(&config)), audio, closed, out_tx).await,
+                    Service::Sarvam => run_provider(Arc::new(SarvamRealtime::new(&config)), audio, closed, out_tx).await,
+                    Service::OpenAi => run_provider(Arc::new(OpenAiRealtime::new(&config)), audio, closed, out_tx).await,
+                }
+            });
+            let (_, mut server) = sockets.recv().await.unwrap();
+            finish_setup(service, &mut server).await;
+            server.close(Some(CloseFrame { code: CloseCode::from(code), reason: "x".into() })).await.unwrap();
+            timeout(Duration::from_secs(5), task).await.expect("the provider task ends").unwrap();
+            let shown: Vec<Out> = std::iter::from_fn(|| out_rx.try_recv().ok()).collect();
+            assert!(matches!(shown.as_slice(), [Out::Shown(CaptionEvent::Status { .. }), Out::Shown(CaptionEvent::Account { problem: p })] if *p == problem), "{service:?}: {shown:?}");
+            assert!(sockets.try_recv().is_err(), "{service:?}: no reconnect");
+        }
     }
 
     #[tokio::test(start_paused = true)]
