@@ -1,7 +1,7 @@
 import DootCore
 import Foundation
 
-/// Stores appearance and engine options. Service keys stay in the Keychain.
+/// Stores appearance and engine options. The Doot sign-in stays in the Keychain.
 struct CaptionPreferences: Codable, Equatable {
   var sourceLanguage = "en"
   var targetLanguage = "de"
@@ -16,11 +16,6 @@ struct CaptionPreferences: Codable, Equatable {
   var silenceGate = true
   /// Pause a capture after this many minutes of sent audio. 0 is Off.
   var sessionLimitMinutes = 0
-  /// What the user pays per minute, in their own currency. `nil` shows no cost estimate.
-  var costPerMinute: Double?
-  /// Optional model names. Empty means the default model.
-  var liveTranslateModel = ""
-  var transcribeModel = ""
   var historyRetention = HistoryRetention.forever
   /// Which service makes the captions. Apple runs on this Mac and needs macOS 26.
   var speechRoute = SpeechRoute.gemini
@@ -30,20 +25,16 @@ struct CaptionPreferences: Codable, Equatable {
   var speakerColours = true
   /// Show a note on the overlay when live captions run about 3 s or more behind the sound.
   var lateCaptionNote = true
-  /// Let Gemini read recent captions to learn the show and fix name spellings. Needs a Gemini key.
+  /// Let Gemini read recent captions to learn the show and fix name spellings. Needs a Doot sign-in.
   var learnNames = true
   /// Names and terms the user knows are spelled right, one per line or separated by commas.
   /// Kept as typed; the engine cleans the terms. Empty means none.
   var glossaryText = ""
-  /// Let name learning look names up with Google Search. Google bills each search, so it is off by default.
-  var nameSearch = false
   /// Where live captions get their audio. File and link imports ignore it.
   var audioSource = AudioSource.systemAudio
 
   /// The engine keeps this many characters of the hint.
   static let contextHintLimit = 80
-  /// The engine rejects a longer model name.
-  static let modelNameLimit = 100
   /// The engine keeps 50 terms and rejects more than 10,000 characters, so longer text is cut.
   static let glossaryTextLimit = 3_000
 
@@ -63,16 +54,12 @@ struct CaptionPreferences: Codable, Equatable {
     contextHint = try values.decodeIfPresent(String.self, forKey: .contextHint) ?? contextHint
     silenceGate = try values.decodeIfPresent(Bool.self, forKey: .silenceGate) ?? silenceGate
     sessionLimitMinutes = try values.decodeIfPresent(Int.self, forKey: .sessionLimitMinutes) ?? sessionLimitMinutes
-    costPerMinute = try values.decodeIfPresent(Double.self, forKey: .costPerMinute)
-    liveTranslateModel = try values.decodeIfPresent(String.self, forKey: .liveTranslateModel) ?? liveTranslateModel
-    transcribeModel = try values.decodeIfPresent(String.self, forKey: .transcribeModel) ?? transcribeModel
     // A retention value from a newer build must not drop the other settings.
     historyRetention = (try? values.decodeIfPresent(HistoryRetention.self, forKey: .historyRetention)) ?? historyRetention
     speechRoute = (try? values.decodeIfPresent(SpeechRoute.self, forKey: .speechRoute)) ?? speechRoute
     soundCues = try values.decodeIfPresent(Bool.self, forKey: .soundCues) ?? soundCues
     learnNames = try values.decodeIfPresent(Bool.self, forKey: .learnNames) ?? learnNames
     glossaryText = try values.decodeIfPresent(String.self, forKey: .glossaryText) ?? glossaryText
-    nameSearch = try values.decodeIfPresent(Bool.self, forKey: .nameSearch) ?? nameSearch
     speakerColours = try values.decodeIfPresent(Bool.self, forKey: .speakerColours) ?? speakerColours
     lateCaptionNote = try values.decodeIfPresent(Bool.self, forKey: .lateCaptionNote) ?? lateCaptionNote
     // A source from a newer build must not drop the other settings.
@@ -102,23 +89,9 @@ struct CaptionPreferences: Codable, Equatable {
     if contextHint.count > Self.contextHintLimit { contextHint = String(contextHint.prefix(Self.contextHintLimit)) }
     if glossaryText.count > Self.glossaryTextLimit { glossaryText = String(glossaryText.prefix(Self.glossaryTextLimit)) }
     if !SessionLimit.choices.contains(sessionLimitMinutes) { sessionLimitMinutes = 0 }
-    if let cost = costPerMinute, !(cost.isFinite && cost >= 0) { costPerMinute = nil }
-    liveTranslateModel = Self.cleanModelName(liveTranslateModel)
-    transcribeModel = Self.cleanModelName(transcribeModel)
     if case .app(let bundleID, let name) = audioSource {
       audioSource = bundleID.isEmpty ? .systemAudio : .app(bundleID: bundleID, name: name.isEmpty ? bundleID : name)
     }
-  }
-
-  /// Model names hold no spaces, so trimming on each keystroke is safe. Cuts to the engine limit.
-  private static func cleanModelName(_ name: String) -> String {
-    String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(modelNameLimit))
-  }
-
-  /// The model name for the mode that the next capture uses, trimmed. `nil` means the default.
-  var activeModel: String? {
-    let name = (translates ? liveTranslateModel : transcribeModel).trimmingCharacters(in: .whitespacesAndNewlines)
-    return name.isEmpty ? nil : name
   }
 
   /// The glossary split at commas and line breaks. The engine trims the terms and drops empty and repeated ones.

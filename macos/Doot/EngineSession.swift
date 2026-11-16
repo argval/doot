@@ -238,6 +238,12 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
       errors += 1
       if Self.isFatal(message) { lastError = message }
       description = "Error  \(message)"
+    case .account(let problem):
+      // The core stopped for good, like a fatal error.
+      let message = Self.accountMessage(problem)
+      errors += 1
+      lastError = message
+      description = "Account  \(message)"
     }
     receive(
       String(format: "%04ld  [%6.2fs]  %@", sequence, Date().timeIntervalSince(start), description))
@@ -427,6 +433,15 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
   /// ponytail: matches the core's message prefixes; a `fatal` flag on the core event is the upgrade.
   static func isFatal(_ message: String) -> Bool {
     message.hasPrefix("Captions stopped:") || message.hasPrefix("Could not save this session to History:")
+  }
+  /// What the user sees when the Doot server stops captions for the account. The only place for these texts.
+  static func accountMessage(_ problem: AccountProblem) -> String {
+    switch problem {
+    case .signInNeeded: "Sign in to Doot to use cloud captions."
+    case .noPlan: "This account has no plan."
+    case .minutesUsedUp: "The minutes of this period are used up."
+    case .replaced: "Captions started on another device with this account."
+    }
   }
   var hasFinishedCaption: Bool { lock.withLock { sawSourceFinal } }
 

@@ -143,7 +143,7 @@ final class AppModelImportTests: XCTestCase {
     try await until { model.snapshot.phase == .idle }
   }
 
-  func testImportSessionLimitPausesAndMonthlyUsageCountsOnce() async throws {
+  func testImportSessionLimitPausesAndResumeAllowsMore() async throws {
     let control = ImportControlProbe()
     let model = AppModel(defaults: try suite(), importRunner: { _, _, _, journal, ready, _, _ in
       journal.attach(control.engineControl)
@@ -157,7 +157,7 @@ final class AppModelImportTests: XCTestCase {
     try await until { model.snapshot.phase == .importing }
     control.sent = 900
     try await until { model.snapshot.phase == .importPaused }
-    XCTAssertEqual(model.monthSentSeconds, 900)
+    XCTAssertEqual(model.sessionSentSeconds, 900)
     XCTAssertTrue(control.paused)
     model.resume()
     control.sent = 901
@@ -165,7 +165,7 @@ final class AppModelImportTests: XCTestCase {
     XCTAssertEqual(model.snapshot.phase, .importing)
     model.stop()
     try await until { model.snapshot.phase == .idle }
-    XCTAssertEqual(model.monthSentSeconds, 901)
+    XCTAssertEqual(model.sessionSentSeconds, 901)
   }
 
   func testCancelDuringPreparationAndAppleImportNeverCountsUsage() async throws {
@@ -181,9 +181,34 @@ final class AppModelImportTests: XCTestCase {
     model.beginMediaImport(URL(fileURLWithPath: "/talk.wav"))
     model.stop()
     try await until { model.snapshot.phase == .idle }
-    XCTAssertEqual(model.monthSentSeconds, 0)
     XCTAssertEqual(model.sessionSentSeconds, 0)
-    XCTAssertFalse(model.keysLoaded)
+  }
+
+  func testAppleImportSendsNoTokenAndNoServerEvenWhenSignedIn() async throws {
+    let server = FakeAccountServer()
+    server.token = "doot_t"
+    let seen = ImportSettingsBox()
+    let model = AppModel(defaults: try suite(), importRunner: { _, settings, _, _, _, _, _ in
+      seen.value = settings
+      return .noTranscript
+    }, offersImportExport: false, accounts: server.services())
+    model.restoreAccount()
+    model.updatePreferences { $0.speechRoute = .apple }
+    model.beginMediaImport(URL(fileURLWithPath: "/talk.wav"))
+    try await until { seen.value != nil }
+    XCTAssertEqual(seen.value?.apiKey, "")
+    XCTAssertNil(seen.value?.contextKey)
+    XCTAssertNil(seen.value?.relayUrl)
+    try await until { model.snapshot.phase == .idle }
+  }
+}
+
+private final class ImportSettingsBox: @unchecked Sendable {
+  private let lock = NSLock()
+  private var stored: EngineSettings?
+  var value: EngineSettings? {
+    get { lock.withLock { stored } }
+    set { lock.withLock { stored = newValue } }
   }
 }
 

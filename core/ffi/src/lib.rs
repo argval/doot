@@ -5,7 +5,7 @@
 
 use doot_core::history::{self, ExportFormat, HistorySegment, HistorySession, HistorySummary};
 use doot_core::config::Service;
-use doot_core::{CaptionEvent, EngineConfig, Secret, TranslationStatus};
+use doot_core::{AccountProblem, CaptionEvent, EngineConfig, Secret, TranslationStatus};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -17,6 +17,15 @@ uniffi::setup_scaffolding!();
 pub enum TranslationStatus {
     Tentative,
     Final,
+}
+
+/// Why the Doot relay stopped captions for this account. The app asks the user to act.
+#[uniffi::remote(Enum)]
+pub enum AccountProblem {
+    SignInNeeded,
+    NoPlan,
+    MinutesUsedUp,
+    Replaced,
 }
 
 #[uniffi::remote(Enum)]
@@ -32,6 +41,8 @@ pub enum CaptionEvent {
     Context { title: String, names: u32 },
     Status { message: String },
     Error { message: String },
+    /// Relay mode only: the relay refused the account. Captions stopped and do not reconnect.
+    Account { problem: AccountProblem },
 }
 
 #[uniffi::remote(Enum)]
@@ -152,6 +163,10 @@ pub struct EngineSettings {
     /// Name learning looks names up with Google Search. Needs `context_key`; Google bills each search.
     #[uniffi(default = false)]
     pub name_search: bool,
+    /// Base URL of the Doot relay. With it, `api_key` and `context_key` hold the Doot session token.
+    /// `https`, or `http` for localhost only. `None` or blank = direct to the provider.
+    #[uniffi(default)]
+    pub relay_url: Option<String>,
 }
 
 /// A key goes into a header or URL: visible ASCII only.
@@ -228,6 +243,10 @@ impl EngineSettings {
         if glossary_chars > MAX_GLOSSARY_CHARS || self.glossary.iter().flat_map(|term| term.chars()).any(|c| c.is_control() && !c.is_whitespace()) {
             return Err(invalid(format!("glossary must be at most {MAX_GLOSSARY_CHARS} characters of text")));
         }
+        let relay = match self.relay_url.map(|url| url.trim().to_owned()).filter(|url| !url.is_empty()) {
+            Some(url) => Some(doot_core::relay::check_url(&url).ok_or_else(|| invalid("relay_url must be an https URL (http only for localhost) with no query, fragment, or credentials".into()))?),
+            None => None,
+        };
         let model = self.model.map(|m| m.trim().to_owned()).filter(|m| !m.is_empty());
         if let Some(m) = &model
             && (m.chars().count() > MAX_MODEL_CHARS || m.chars().any(char::is_control))
@@ -248,6 +267,7 @@ impl EngineSettings {
         config.speaker_labels = self.speaker_labels;
         config.glossary = doot_core::config::clean_glossary(&self.glossary);
         config.name_search = self.name_search && config.context_key.is_some();
+        config.relay = relay;
         Ok(config)
     }
 }
@@ -465,7 +485,7 @@ mod tests {
     use std::sync::Mutex;
 
     fn settings() -> EngineSettings {
-        EngineSettings { src_lang: " es ".into(), dst_lang: Some("en".into()), api_key: "gemini-secret-key".into(), service: SpeechService::Gemini, history_dir: Some("/tmp/doot-history".into()), context_hint: Some(" El\n Clásico ".into()), model: None, silence_gate: false, context_key: None, speaker_labels: true, glossary: Vec::new(), name_search: false }
+        EngineSettings { src_lang: " es ".into(), dst_lang: Some("en".into()), api_key: "gemini-secret-key".into(), service: SpeechService::Gemini, history_dir: Some("/tmp/doot-history".into()), context_hint: Some(" El\n Clásico ".into()), model: None, silence_gate: false, context_key: None, speaker_labels: true, glossary: Vec::new(), name_search: false, relay_url: None }
     }
 
     #[test]
@@ -509,7 +529,7 @@ mod tests {
 
     #[test]
     fn bad_settings_are_rejected_without_leaking_the_key() {
-        let cases: [fn(&mut EngineSettings); 12] = [
+        let cases: [fn(&mut EngineSettings); 15] = [
             |s| s.api_key = "gemini-secret key".into(),
             |s| s.api_key = "gemini-secret-key\n".into(),
             |s| s.src_lang = "".into(),
@@ -522,6 +542,9 @@ mod tests {
             |s| s.context_key = Some("gemini-secret key".into()),
             |s| s.glossary = vec!["gemini-secret\u{7}".into()],
             |s| s.glossary = vec!["gemini-secret".repeat(800)],
+            |s| s.relay_url = Some("http://gemini-secret.example.com".into()),
+            |s| s.relay_url = Some("https://api.example.com/?gemini-secret".into()),
+            |s| s.relay_url = Some("https://gemini-secret@api.example.com".into()),
         ];
         for edit in cases {
             let mut s = settings();
@@ -532,6 +555,19 @@ mod tests {
             };
             assert!(message.starts_with("invalid setting"), "{message}");
             assert!(!message.contains("secret"), "message leaks a value: {message}");
+        }
+    }
+
+    #[test]
+    fn the_relay_url_is_checked_and_trimmed() {
+        let relay = |url: &str| EngineSettings { relay_url: Some(url.into()), ..settings() }.into_config().map(|c| c.relay);
+        assert_eq!(relay(" https://api.example.com/ ").unwrap().as_deref(), Some("https://api.example.com"));
+        assert_eq!(relay("http://localhost:8787/").unwrap().as_deref(), Some("http://localhost:8787"));
+        assert_eq!(relay("http://127.0.0.1:8787").unwrap().as_deref(), Some("http://127.0.0.1:8787"));
+        assert_eq!(relay("  ").unwrap(), None, "blank means direct");
+        assert_eq!(settings().into_config().unwrap().relay, None, "direct by default");
+        for bad in ["api.example.com", "http://api.example.com", "wss://api.example.com", "https://api.example.com/#x", "https://u:p@api.example.com"] {
+            assert!(matches!(relay(bad), Err(EngineError::InvalidSettings { .. })), "{bad}");
         }
     }
 

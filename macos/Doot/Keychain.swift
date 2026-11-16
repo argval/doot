@@ -1,7 +1,8 @@
 import Foundation
 import Security
 
-/// Keeps provider keys in the user's login Keychain, outside preferences and logs.
+/// Keeps the Doot sign-in (account `doot`) in the user's login Keychain, outside preferences and logs.
+/// Older builds stored provider keys here; they stay untouched.
 enum Keychain {
   private static func query(_ account: String) -> [String: Any] {
     [

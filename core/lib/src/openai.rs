@@ -8,6 +8,7 @@ use crate::audio::SAMPLE_RATE;
 use crate::config::{EngineConfig, Secret};
 use crate::gemini::{Activity, Mark, Sink, Stream, Ws, json_of};
 use crate::provider::{ProviderConnection, ProviderError, ProviderEvent, SpeechProvider, Timed};
+use crate::relay;
 use crate::text::{normalize, split_sentence};
 use data_encoding::BASE64;
 use futures_util::{SinkExt, StreamExt};
@@ -20,7 +21,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until, timeout};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::{HeaderValue, header::AUTHORIZATION};
+use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::tungstenite::{self, Message};
 
 const ENDPOINT: &str = "wss://api.openai.com/v1/realtime";
@@ -44,8 +45,11 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const FLUSH_CAP: Duration = Duration::from_secs(3);
 
 pub struct OpenAiRealtime {
+    /// The OpenAI key, or the Doot session token in relay mode. Both go in a bearer header.
     api_key: Secret,
     endpoint: String,
+    /// Relay mode: relay refusals are read.
+    relay: bool,
     source: String,
     /// `None` = transcription only.
     target: Option<String>,
@@ -58,7 +62,8 @@ impl OpenAiRealtime {
         let default = if config.dst_lang.is_some() { TRANSLATE_MODEL } else { TRANSCRIBE_MODEL };
         Self {
             api_key: config.api_key.clone(),
-            endpoint: ENDPOINT.into(),
+            endpoint: config.relay.as_deref().map_or_else(|| ENDPOINT.into(), |base| relay::url(base, "/v1/live/openai")),
+            relay: config.relay.is_some(),
             source: config.src_lang.clone(),
             target: config.dst_lang.clone(),
             model: config.model.clone().unwrap_or_else(|| default.into()),
@@ -101,16 +106,16 @@ impl OpenAiRealtime {
     /// `session.update`, then `session.updated`.
     async fn open(&self) -> Result<ProviderConnection, ProviderError> {
         let mut request = self.url().into_client_request().map_err(|e| ProviderError::Rejected(e.to_string()))?;
-        let mut auth = HeaderValue::from_str(&format!("Bearer {}", self.api_key.expose()))
-            .map_err(|_| ProviderError::Rejected("the OpenAI key contains characters a header cannot hold".into()))?;
-        auth.set_sensitive(true);
-        request.headers_mut().insert(AUTHORIZATION, auth);
+        request.headers_mut().insert(AUTHORIZATION, relay::bearer(&self.api_key)?);
         let (mut ws, _) = tokio_tungstenite::connect_async(request).await.map_err(|e| self.handshake_error(e))?;
         let transient = |e: tungstenite::Error| ProviderError::Connect(self.redact(e));
         let setup = async {
             loop {
                 match ws.next().await {
                     Some(Ok(Message::Close(frame))) => {
+                        if let Some(refusal) = relay::closed(self.relay, frame.as_ref()) {
+                            return Err(refusal);
+                        }
                         return Err(ProviderError::Connect(self.redact(frame.map_or("closed during setup".into(), |f| format!("{} {}", u16::from(f.code), f.reason)))));
                     }
                     Some(Ok(message)) => {
@@ -131,12 +136,16 @@ impl OpenAiRealtime {
         let (audio, audio_rx) = mpsc::channel(64);
         let (event_tx, events) = mpsc::channel(32);
         let captions = if self.target.is_some() { Captions::Lines(Lines::default()) } else { Captions::Items(Items::default()) };
-        let session = Session { captions, activity: Activity::default(), open: false, buffered: 0, upsample: Upsample::default(), last_audio: None, sent: self.sent.clone() };
+        let session = Session { captions, activity: Activity::default(), open: false, buffered: 0, upsample: Upsample::default(), last_audio: None, sent: self.sent.clone(), relay: self.relay };
         tokio::spawn(run_session(ws, audio_rx, event_tx, session));
         Ok(ProviderConnection { audio, events })
     }
 
+    /// In relay mode the relay's refusal code decides; otherwise the OpenAI status does.
     fn handshake_error(&self, e: tungstenite::Error) -> ProviderError {
+        if self.relay && let Some(refusal) = relay::refused(&e) {
+            return refusal;
+        }
         let tungstenite::Error::Http(response) = &e else { return ProviderError::Connect(self.redact(e)) };
         let code = response.status().as_u16();
         let hint = match code {
@@ -174,6 +183,8 @@ struct Session {
     upsample: Upsample,
     last_audio: Option<Instant>,
     sent: Arc<AtomicU64>,
+    /// Relay close codes end the session with `Failed`.
+    relay: bool,
 }
 
 impl Session {
@@ -220,7 +231,9 @@ impl Session {
 }
 
 /// Sends audio and reads captions until the host stops or the socket fails.
+/// A failed socket ends with `Closed`, or `Failed` for a relay close code.
 async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sender<ProviderEvent>, mut session: Session) {
+    let lost = |reason: String| Some(ProviderEvent::Closed(Some(reason)));
     let (mut sink, mut stream) = ws.split();
     let end = loop {
         let idle = match &session.captions {
@@ -237,21 +250,24 @@ async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sen
                 // Pause or silence gate. Translation keeps its stream; transcription commits.
                 Some((_, samples)) if samples.is_empty() => {
                     if session.activity.close() && let Err(e) = commit(&mut sink, &mut session).await {
-                        break Some(e);
+                        break lost(e);
                     }
                     session.open = false;
                     Vec::new()
                 }
                 Some(frame) => match send_frame(&mut sink, &mut session, frame).await {
                     Ok(()) => Vec::new(),
-                    Err(e) => break Some(e),
+                    Err(e) => break lost(e),
                 },
             },
             message = stream.next() => match message {
-                Some(Ok(Message::Close(frame))) => break Some(frame.map_or("closed".into(), |f| format!("{} {}", u16::from(f.code), f.reason))),
+                Some(Ok(Message::Close(frame))) => match relay::closed(session.relay, frame.as_ref()) {
+                    Some(problem) => break Some(ProviderEvent::Failed(problem)),
+                    None => break lost(frame.map_or("closed".into(), |f| format!("{} {}", u16::from(f.code), f.reason))),
+                },
                 Some(Ok(message)) => json_of(&message).map(|m| session.on_message(&m)).unwrap_or_default(),
-                Some(Err(e)) => break Some(e.to_string()),
-                None => break Some("closed".into()),
+                Some(Err(e)) => break lost(e.to_string()),
+                None => break lost("closed".into()),
             },
             _ = sleep_until(idle.unwrap_or_else(Instant::now)), if idle.is_some() => session.finish(),
         };
@@ -259,10 +275,10 @@ async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sen
             return;
         }
     };
-    if let Some(reason) = end {
+    if let Some(end) = end {
         let out = session.finish();
         if send_all(&events, out).await {
-            let _ = events.send(ProviderEvent::Closed(Some(reason))).await;
+            let _ = events.send(end).await;
         }
     }
 }

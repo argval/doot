@@ -34,9 +34,6 @@ final class CaptionPreferencesTests: XCTestCase {
     XCTAssertEqual(value.contextHint, "Le Tour")
     XCTAssertTrue(value.silenceGate)
     XCTAssertEqual(value.sessionLimitMinutes, 0)
-    XCTAssertNil(value.costPerMinute, "Doot never fills in a price.")
-    XCTAssertEqual(value.liveTranslateModel, "")
-    XCTAssertEqual(value.transcribeModel, "")
     XCTAssertEqual(value.historyRetention, .forever)
     XCTAssertEqual(value.speechRoute, .gemini)
     XCTAssertFalse(value.soundCues)
@@ -44,16 +41,13 @@ final class CaptionPreferencesTests: XCTestCase {
     XCTAssertTrue(value.learnNames, "Name learning is on for preferences saved before it existed.")
     XCTAssertTrue(value.lateCaptionNote, "The late note is on for preferences saved before it existed.")
     XCTAssertEqual(value.glossaryText, "")
-    XCTAssertFalse(value.nameSearch, "Google Search costs extra, so it stays off for older preferences.")
   }
 
-  func testGlossaryAndNameSearchRoundTripAndSplitIntoTerms() throws {
+  func testGlossaryRoundTripsAndSplitsIntoTerms() throws {
     var preferences = CaptionPreferences()
     preferences.glossaryText = "Kylian Mbappé, Vinícius Júnior\nJude Bellingham,,"
-    preferences.nameSearch = true
     let back = try JSONDecoder().decode(CaptionPreferences.self, from: try JSONEncoder().encode(preferences))
     XCTAssertEqual(back.glossaryText, preferences.glossaryText)
-    XCTAssertTrue(back.nameSearch)
     XCTAssertEqual(back.glossaryTerms, ["Kylian Mbappé", " Vinícius Júnior", "Jude Bellingham"], "The engine trims each term.")
     preferences.glossaryText = String(repeating: "x", count: 5_000)
     preferences.normalize()
@@ -136,15 +130,15 @@ final class CaptionPreferencesTests: XCTestCase {
     var value = CaptionPreferences()
     value.silenceGate = false
     value.sessionLimitMinutes = 60
-    value.costPerMinute = 0.5
     value.historyRetention = .month
     let back = try JSONDecoder().decode(CaptionPreferences.self, from: JSONEncoder().encode(value))
     XCTAssertEqual(back, value)
     value.sessionLimitMinutes = 45
-    value.costPerMinute = -1
     value.normalize()
     XCTAssertEqual(value.sessionLimitMinutes, 0)
-    XCTAssertNil(value.costPerMinute)
+    let removed = #"{"fontSize":31,"costPerMinute":0.5,"nameSearch":true,"liveTranslateModel":"x"}"#
+    XCTAssertEqual(try JSONDecoder().decode(CaptionPreferences.self, from: Data(removed.utf8)).fontSize, 31,
+      "Settings that this build removed are ignored.")
     let future = #"{"fontSize":31,"historyRetention":365}"#
     let kept = try JSONDecoder().decode(CaptionPreferences.self, from: Data(future.utf8))
     XCTAssertEqual(kept.fontSize, 31, "An unknown retention value must not drop other settings.")
@@ -201,24 +195,6 @@ final class CaptionPreferencesTests: XCTestCase {
     XCTAssertFalse(HistoryRetention.quarter.needsConfirmation(replacing: .week), "A longer period deletes nothing.")
     XCTAssertFalse(HistoryRetention.forever.needsConfirmation(replacing: .week))
     XCTAssertFalse(HistoryRetention.week.needsConfirmation(replacing: .week))
-  }
-
-  func testModelFieldFollowsTheModeAndIsTrimmedAndCapped() {
-    var value = CaptionPreferences()
-    value.liveTranslateModel = "translate-x"
-    value.transcribeModel = " transcribe-y "
-    XCTAssertEqual(value.activeModel, "transcribe-y".trimmingCharacters(in: .whitespaces), "Translation is off.")
-    value.translateEnabled = true
-    value.sourceLanguage = "es"
-    value.targetLanguage = "en"
-    XCTAssertEqual(value.activeModel, "translate-x")
-    value.liveTranslateModel = "  "
-    XCTAssertNil(value.activeModel, "A blank field means the default model.")
-    value.transcribeModel = String(repeating: "m", count: 150)
-    value.normalize()
-    XCTAssertEqual(value.transcribeModel.count, CaptionPreferences.modelNameLimit)
-    value.translateEnabled = false
-    XCTAssertEqual(value.activeModel?.count, CaptionPreferences.modelNameLimit)
   }
 
   func testTranslatingIntoTheSpokenLanguageOnlyTranscribes() {

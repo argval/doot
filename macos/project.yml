@@ -40,6 +40,8 @@ targets:
         INFOPLIST_FILE: Doot/Info.plist
         SWIFT_OBJC_BRIDGING_HEADER: Doot/Doot-Bridging-Header.h
         ENABLE_APP_SANDBOX: NO
+        # The Doot account server. The production URL does not exist yet.
+        DOOT_SERVER_URL: http://localhost:8787
   DootSmoke:
     type: tool
     platform: macOS
