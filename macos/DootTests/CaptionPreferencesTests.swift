@@ -139,6 +139,49 @@ final class CaptionPreferencesTests: XCTestCase {
     XCTAssertEqual(kept.historyRetention, .forever)
   }
 
+  func testAudioSourceDefaultsToSystemAudioAndRoundTrips() throws {
+    let old = try JSONDecoder().decode(CaptionPreferences.self, from: Data(#"{"fontSize":30,"speechRoute":"sarvam"}"#.utf8))
+    XCTAssertEqual(old.audioSource, .systemAudio, "Preferences saved before the setting existed capture all system audio.")
+    for source in [AudioSource.microphone, .app(bundleID: "com.google.Chrome", name: "Google Chrome")] {
+      var value = CaptionPreferences()
+      value.audioSource = source
+      let back = try JSONDecoder().decode(CaptionPreferences.self, from: JSONEncoder().encode(value))
+      XCTAssertEqual(back.audioSource, source)
+    }
+  }
+
+  func testUnknownAudioSourceFallsBackWithoutDroppingOtherSettings() throws {
+    for stored in [#"{"speaker":{}}"#, #""microphone""#, #"{"app":{"name":"Chrome"}}"#] {
+      let json = #"{"fontSize":31,"translateEnabled":true,"audioSource":"# + stored + "}"
+      let value = try JSONDecoder().decode(CaptionPreferences.self, from: Data(json.utf8))
+      XCTAssertEqual(value.audioSource, .systemAudio, stored)
+      XCTAssertEqual(value.fontSize, 31, stored)
+      XCTAssertTrue(value.translateEnabled, stored)
+    }
+  }
+
+  func testAppSourceWithoutABundleIDIsRepaired() {
+    var value = CaptionPreferences()
+    value.audioSource = .app(bundleID: "", name: "Ghost")
+    value.normalize()
+    XCTAssertEqual(value.audioSource, .systemAudio)
+    value.audioSource = .app(bundleID: "com.apple.Safari", name: "")
+    value.normalize()
+    XCTAssertEqual(value.audioSource, .app(bundleID: "com.apple.Safari", name: "com.apple.Safari"), "The picker needs a name.")
+  }
+
+  func testAppChoicesKeepTheSavedAppAndListEachAppOnce() {
+    let playing: [AudioSource] = [.app(bundleID: "com.spotify.client", name: "Spotify"),
+      .app(bundleID: "com.google.Chrome", name: "Google Chrome"), .microphone]
+    let saved = AudioSource.app(bundleID: "us.zoom.xos", name: "zoom.us")
+    XCTAssertEqual(AudioSource.appChoices(playing: playing, keeping: saved).map(\.label),
+      ["Google Chrome", "Spotify", "zoom.us"], "A saved app that is not playing still shows as selected.")
+    let renamed = AudioSource.app(bundleID: "com.google.Chrome", name: "Chrome")
+    XCTAssertEqual(AudioSource.appChoices(playing: playing, keeping: renamed).map(\.label), ["Chrome", "Spotify"],
+      "The saved value replaces the running one, so the picker selection matches its tag.")
+    XCTAssertEqual(AudioSource.appChoices(playing: [], keeping: .microphone), [])
+  }
+
   func testRetentionMapsToDaysAndOnlyAShorterPeriodNeedsConfirmation() {
     XCTAssertEqual(HistoryRetention.allCases.map(\.rawValue), [0, 7, 30, 90])
     XCTAssertTrue(HistoryRetention.week.needsConfirmation(replacing: .forever))

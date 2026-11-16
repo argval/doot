@@ -6,5 +6,7 @@
   <true/>
   <key>NSAudioCaptureUsageDescription</key>
   <string>Doot captures system audio to send it to your speech recognition provider for live captions.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>In Microphone mode, Doot records the microphone and sends it to your chosen speech service for live captions.</string>
 </dict>
 </plist>

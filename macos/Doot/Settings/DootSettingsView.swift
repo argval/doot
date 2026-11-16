@@ -33,7 +33,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
     /// Matches page names and the controls that appear on each page.
     func matches(_ query: String) -> Bool {
         let terms: String = switch self {
-        case .setup: "Preview sample captions demo try Gemini Apple on-device experimental speech download languages API key Keychain language auto detect translate translation target what's playing hint show match names spelling audio permission privacy billing advanced model names Live Translate Transcribe Live"
+        case .setup: "Preview sample captions demo try Gemini Apple on-device experimental speech download languages API key Keychain language auto detect translate translation target what's playing hint show match names spelling glossary terms list known names Google Search check names grounding cost audio permission privacy billing advanced model names Live Translate Transcribe Live audio source system audio one app only Chrome Safari microphone mic room in person"
         case .general: "overlay show hide click-through position size reset"
         case .captions: "appearance preview transparency opacity font text size original speech late behind lag delay note sound cues applause laughter music experimental speaker colours colors voices download model remove"
         case .history: "saved sessions transcript captions save keep retention days delete old search rename copy export txt srt vtt webvtt json import file audio video subtitles cancel"
@@ -253,7 +253,8 @@ struct DootSettingsView: View {
     private var connection: some View {
         Form {
             Section("This Mac") {
-                LabeledContent("Capture backend", value: "Core Audio process tap")
+                LabeledContent("Capture backend", value: model.preferences.audioSource == .microphone
+                               ? "Microphone · AVAudioEngine" : "Core Audio process tap")
                 LabeledContent("Speech service", value: model.activeRoute.label)
                 LabeledContent("Capture", value: model.snapshot.phase.rawValue.capitalized)
                 LabeledContent("Caption lag", value: model.captionLag.text)
@@ -298,9 +299,15 @@ struct DootSettingsView: View {
                 Text("Usage")
             }
             Section("Audio access") {
-                Text("macOS requests system audio recording access when capture starts. The microphone is not used. Silence alone does not prove access is denied: nothing may be playing. If speech is playing and only silence arrives, check Doot under Screen & System Audio Recording, then start again.")
-                    .foregroundStyle(.secondary)
-                Button("Open Audio Permissions", action: model.openAudioPermissions)
+                if model.preferences.audioSource == .microphone {
+                    Text("macOS asks for microphone access when capture starts. If only silence arrives, check the input in System Settings → Sound and Doot under Privacy & Security → Microphone, then start again.")
+                        .foregroundStyle(.secondary)
+                    Button("Open Microphone Permissions", action: model.openMicrophonePermissions)
+                } else {
+                    Text("macOS requests system audio recording access when capture starts. The microphone is not used. Silence alone does not prove access is denied: nothing may be playing. If speech is playing and only silence arrives, check Doot under Screen & System Audio Recording, then start again.")
+                        .foregroundStyle(.secondary)
+                    Button("Open Audio Permissions", action: model.openAudioPermissions)
+                }
             }
             Section("Events") {
                 if model.eventLog.isEmpty {
@@ -343,6 +350,8 @@ struct SetupView: View {
     @State private var targetLanguageOpen = false
     @State private var checkedSetup = false
     @State var advancedExpanded = false
+    /// Apps that play audio now. Read when the page appears.
+    @State private var playingApps: Result<[AudioSource], Error> = .success([])
 
     var body: some View {
         Form {
@@ -375,8 +384,8 @@ struct SetupView: View {
                 Text(model.preferences.speechRoute.label)
             } footer: {
                 Text(model.preferences.speechRoute == .sarvam
-                     ? "Sarvam receives the system audio during capture. Usage is billed to your Sarvam account. Translation into English uses Saaras; other targets use Sarvam text translation."
-                     : "Gemini receives the system audio during capture. Usage is billed to your Google account.")
+                     ? "Sarvam receives \(model.preferences.audioSource.sentAudio) during capture. Usage is billed to your Sarvam account. Translation into English uses Saaras; other targets use Sarvam text translation."
+                     : "Gemini receives \(model.preferences.audioSource.sentAudio) during capture. Usage is billed to your Google account.")
             }
             .disabled(model.languagesLocked)
             }
@@ -486,10 +495,38 @@ struct SetupView: View {
                 Text("Check configuration")
             }
 
-            Section("System audio access") {
-                Text("Doot uses Core Audio to capture audio playing on this Mac. macOS requests audio recording access when capture starts. The microphone is not used.")
-                    .foregroundStyle(.secondary)
-                Button("Open Audio Permissions", action: model.openAudioPermissions)
+            Section("Audio") {
+                Picker("Audio source", selection: preference(\.audioSource)) {
+                    Text(AudioSource.systemAudio.label).tag(AudioSource.systemAudio)
+                    Text(AudioSource.microphone.label).tag(AudioSource.microphone)
+                    if !appChoices.isEmpty {
+                        Divider()
+                        ForEach(appChoices, id: \.self) { Text($0.label).tag($0) }
+                    }
+                }
+                .accessibilityLabel("Audio source")
+                .frame(minHeight: 44)
+                .disabled(model.languagesLocked)
+                switch playingApps {
+                case .failure(let error):
+                    Label("Could not list the apps that play audio. \(error.localizedDescription)", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(DootStyle.warning)
+                case .success(let apps) where apps.isEmpty:
+                    Text("Apps appear in this list after they play sound. Play something, then open this page again.")
+                        .font(.caption).foregroundStyle(.secondary)
+                case .success(let apps):
+                    if case .app(let id, let name) = model.preferences.audioSource,
+                       !apps.contains(where: { if case .app(id, _) = $0 { return true } else { return false } }) {
+                        Text("\(name) is not playing audio now. Play something in it before you start.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Text(sourceText).foregroundStyle(.secondary)
+                if model.preferences.audioSource == .microphone {
+                    Button("Open Microphone Permissions", action: model.openMicrophonePermissions)
+                } else {
+                    Button("Open Audio Permissions", action: model.openAudioPermissions)
+                }
                 Button(model.captureLabel, action: model.toggleCapture)
                     .disabled(model.snapshot.phase == .stopping || model.quitting
                               || (!model.languagesLocked && !setupIssues.isEmpty))
@@ -504,8 +541,29 @@ struct SetupView: View {
             targetLanguageOpen = false
             if route.isCloud, !model.keysLoaded { model.loadKeys() }
         }
-        .task { await model.refreshAppleChoices() }
+        .task {
+            playingApps = Result { try AppAudio.playingSources() }
+            await model.refreshAppleChoices()
+        }
     }
+
+    /// Running apps with audio, plus the saved app when it is not running.
+    private var appChoices: [AudioSource] {
+        AudioSource.appChoices(playing: (try? playingApps.get()) ?? [], keeping: model.preferences.audioSource)
+    }
+
+    /// Says what the chosen source captures and where its audio goes.
+    private var sourceText: String {
+        switch model.preferences.audioSource {
+        case .systemAudio:
+            return "Doot uses Core Audio to capture audio playing on this Mac. macOS requests audio recording access when capture starts. The microphone is not used. Applies to the next capture. File imports ignore it."
+        case .app(_, let name):
+            return "Doot captures only the audio that \(name) plays. Other apps stay out of the captions. macOS requests audio recording access when capture starts. The microphone is not used. Applies to the next capture. File imports ignore it."
+        case .microphone:
+            return "Doot records the default microphone, for speech in the same room. The microphone audio goes to the chosen speech service. macOS asks for microphone access when capture starts. Applies to the next capture. File imports ignore it."
+        }
+    }
+
     /// Name learning runs only when it is on and a Gemini key is set.
     private var nameLearningOn: Bool {
         model.preferences.learnNames && !model.geminiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

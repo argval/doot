@@ -54,6 +54,20 @@ final class CaptureDeliveryTests: XCTestCase {
     }
   }
 
+  func testAppWhoseAudioIsGoneAtRestartEndsTheSessionWithoutWaiting() throws {
+    let journal = EventJournal { _ in }, tap = GoneAppProbe(), lines = CaptureLogs()
+    let started = Date()
+    XCTAssertThrowsError(try LiveSession.run(journal: journal, capture: tap,
+      source: .app(bundleID: "com.google.Chrome", name: "Chrome"), progress: { lines.add($0) },
+      makeConsumer: { _ in ConsumerProbe() })) { error in
+        XCTAssertEqual(error.localizedDescription, "No audio from Chrome yet. Play something in Chrome, then start again.")
+      }
+    XCTAssertEqual(tap.starts, 2, "The process change restarts the tap once, then the session ends.")
+    XCTAssertLessThan(Date().timeIntervalSince(started), 5, "No 30 s device wait for a missing app.")
+    XCTAssertEqual(lines.lines.prefix(2), ["Requesting system audio access…",
+      "Listening to Chrome. Play a video or other speech in Chrome."])
+  }
+
   func testSpeakerModelLivesForTheSessionAndItsTurnsReachTheEngineUntilStop() throws {
     let journal = EventJournal { _ in }, engine = EngineProbe(), speakers = SpeakerHarness()
     let delivery = CaptureDelivery(consumer: GeminiConsumer(engine: engine, journal: journal), journal: journal,
@@ -204,6 +218,23 @@ private final class TapProbe: CaptureSource, @unchecked Sendable {
     samples.replaceSubrange(0..<800, with: repeatElement(0.25, count: 800))
     return (800, AudioConvertHostTimeToNanos(AudioGetCurrentHostTime()))
   }
+}
+
+/// An app tap whose processes change once and are gone at the restart.
+private final class GoneAppProbe: CaptureSource, @unchecked Sendable {
+  let sampleRate: UInt32 = 16_000
+  let droppedFrames: UInt64 = 0
+  let callbackCount: UInt64 = 0
+  var isRunning = false
+  var starts = 0
+  func start() throws {
+    starts += 1
+    if starts > 1 { throw AppAudio.NotPlaying(name: "Chrome") }
+    isRunning = true
+  }
+  func stop() -> String? { isRunning = false; return nil }
+  func routeChanged() throws -> Bool { true }
+  func read(into samples: inout [Float]) throws -> (count: Int, nanoseconds: UInt64)? { nil }
 }
 
 private final class ConsumerProbe: CaptureConsumer, @unchecked Sendable {

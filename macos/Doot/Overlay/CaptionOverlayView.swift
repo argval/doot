@@ -310,9 +310,9 @@ struct CaptionOverlayView: View {
         case .history:
             return [OverlayStatusAction(title: "History", label: "Open History settings",
                                         run: { model.recover(.history) }, minimumHeight: 44)]
-        case .audioPermissions:
+        case .audioPermissions, .microphonePermission:
             var list = [OverlayStatusAction(title: "Privacy Settings", label: "Open Privacy Settings",
-                                            run: { model.recover(.audioPermissions) })]
+                                            run: { model.recover(failure.recovery) })]
             if model.snapshot.failure != nil {
                 list.append(OverlayStatusAction(title: "Retry", label: "Start capture again", run: { model.recover(.retry) }))
             }

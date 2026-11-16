@@ -34,6 +34,11 @@ final class AppModel: ObservableObject {
     "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture",
     "x-apple.systempreferences:com.apple.preference.security?Privacy",
   ].compactMap(URL.init(string:))
+  /// The Microphone privacy pane, then the general Privacy pane as fallback.
+  static let microphonePermissionURLs = [
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
+    "x-apple.systempreferences:com.apple.preference.security?Privacy",
+  ].compactMap(URL.init(string:))
 
   @Published private(set) var preferences: CaptionPreferences
   @Published private(set) var snapshot = SessionSnapshot()
@@ -90,6 +95,8 @@ final class AppModel: ObservableObject {
   private var limitMinutes = 0
   private var lastSentSeconds = 0.0
   private var sessionRoute = SpeechRoute.gemini
+  /// The audio source of the running or last capture. Imports ignore it.
+  private(set) var sessionSource = AudioSource.systemAudio
   /// Shared by Setup and the overlay. An empty list means no supported language was found yet.
   @Published private(set) var appleChoices = AppleLanguageChoices(speech: [], translation: [])
   /// How long a stop may take before the UI says what it is waiting for.
@@ -351,6 +358,8 @@ final class AppModel: ObservableObject {
     let options = preferences
     let speakerModel = speakerModelForSession
     sessionRoute = options.speechRoute
+    sessionSource = options.audioSource
+    let source = options.audioSource
     limitMinutes = options.speechRoute == .apple ? 0 : options.sessionLimitMinutes
     // The Advanced model names are Gemini models, so Sarvam keeps its default.
     let settings = EngineSettings(
@@ -399,11 +408,7 @@ final class AppModel: ObservableObject {
     listener.setNoSignalHandler { [weak self] suspected in
       DispatchQueue.main.async {
         guard let self, self.sessionID == id, self.snapshot.phase != .stopping else { return }
-        self.snapshot.audioWarning = suspected
-          ? CaptionFailure(
-            message: "Only silence is arriving. Nothing may be playing, or Doot may lack System Audio Recording access.",
-            recovery: .audioPermissions)
-          : nil
+        self.snapshot.audioWarning = suspected ? Self.silenceWarning(source) : nil
       }
     }
     journal = listener
@@ -464,10 +469,10 @@ final class AppModel: ObservableObject {
           let hosted = HostedSettings(srcLang: settings.srcLang, dstLang: settings.dstLang, historyDir: settings.historyDir)
           if let appleRunner { try appleRunner(hosted, listener, onReady, progress) }
           else { try LiveSession.run(hosted: hosted, journal: listener, onReady: onReady,
-            soundCues: options.soundCues, progress: progress) }
+            soundCues: options.soundCues, source: source, progress: progress) }
         } else if let runner { try runner(settings, listener, onReady, progress) }
         else { try LiveSession.run(settings: settings, journal: listener, onReady: onReady,
-          soundCues: options.soundCues, speakerModel: speakerModel, progress: progress) }
+          soundCues: options.soundCues, speakerModel: speakerModel, source: source, progress: progress) }
       } catch SessionError.cancelled {
         // Stop releases capture and the engine on this worker before the UI becomes idle.
       } catch is CancellationError {
@@ -477,7 +482,8 @@ final class AppModel: ObservableObject {
           // After a user stop, a banner would only confuse; the bounded event log keeps the error.
           listener.captureStatus("Stopped with error: \(Self.describe(error))")
         } else if case SessionError.audioAccess(let message) = error {
-          failure = CaptionFailure(message: message, recovery: .audioPermissions)
+          failure = CaptionFailure(message: message,
+            recovery: importURL == nil && source == .microphone ? .microphonePermission : .audioPermissions)
         } else if case SessionError.settings(let message) = error {
           failure = CaptionFailure(message: message)
         } else {
@@ -514,6 +520,24 @@ final class AppModel: ObservableObject {
           }
         }
       }
+    }
+  }
+
+  /// The no-signal banner names the source and the privacy pane that matches it.
+  nonisolated static func silenceWarning(_ source: AudioSource) -> CaptionFailure {
+    switch source {
+    case .systemAudio:
+      return CaptionFailure(
+        message: "Only silence is arriving. Nothing may be playing, or Doot may lack System Audio Recording access.",
+        recovery: .audioPermissions)
+    case .app(_, let name):
+      return CaptionFailure(
+        message: "Only silence is arriving from \(name). It may not be playing, or Doot may lack System Audio Recording access.",
+        recovery: .audioPermissions)
+    case .microphone:
+      return CaptionFailure(
+        message: "Only silence is arriving from the microphone. It may be muted, or Doot may lack Microphone access.",
+        recovery: .microphonePermission)
     }
   }
 
@@ -846,10 +870,15 @@ final class AppModel: ObservableObject {
     for url in Self.audioPermissionURLs where NSWorkspace.shared.open(url) { return }
   }
 
+  func openMicrophonePermissions() {
+    for url in Self.microphonePermissionURLs where NSWorkspace.shared.open(url) { return }
+  }
+
   /// Runs the button for a failure's recovery; `nil` opens Settings.
   func recover(_ recovery: FailureRecovery?) {
     switch recovery {
     case .audioPermissions: openAudioPermissions()
+    case .microphonePermission: openMicrophonePermissions()
     case .retry: toggleCapture()
     case .history: showSettings(page: .history)
     case nil: showSettings()

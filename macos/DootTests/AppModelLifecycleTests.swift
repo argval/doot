@@ -122,6 +122,39 @@ final class AppModelLifecycleTests: XCTestCase {
     XCTAssertEqual(model.snapshot.failure, CaptionFailure(message: "Tap denied.", recovery: .audioPermissions))
   }
 
+  func testMicrophoneSourceOffersTheMicrophonePaneForSilenceAndDenial() async throws {
+    let seen = JournalBox(), starts = Counter()
+    let model = AppModel(runner: { _, journal, _, _ in
+      starts.increment()
+      guard starts.value == 1 else { throw SessionError.audioAccess("Mic denied.") }
+      seen.journal = journal
+      try Self.waitForCancel(journal)
+    }, defaults: try throwawayDefaults())
+    model.updatePreferences { $0.audioSource = .microphone }
+    model.start()
+    XCTAssertEqual(model.sessionSource, .microphone)
+    try await until("journal") { seen.journal != nil }
+    try XCTUnwrap(seen.journal).reportNoSignal(true)
+    try await until("warning") { model.snapshot.audioWarning != nil }
+    XCTAssertEqual(model.snapshot.audioWarning?.recovery, .microphonePermission)
+    XCTAssertTrue(model.snapshot.audioWarning?.message.contains("microphone") == true)
+    model.stop()
+    try await until("idle") { model.snapshot.phase == .idle }
+    model.start()
+    try await until("failure") { model.snapshot.phase == .failed }
+    XCTAssertEqual(model.snapshot.failure, CaptionFailure(message: "Mic denied.", recovery: .microphonePermission))
+  }
+
+  func testAppSourceThatIsNotPlayingFailsWithRetry() async throws {
+    let model = AppModel(runner: { _, _, _, _ in throw AppAudio.NotPlaying(name: "Safari") }, defaults: try throwawayDefaults())
+    model.updatePreferences { $0.audioSource = .app(bundleID: "com.apple.Safari", name: "Safari") }
+    model.start()
+    XCTAssertEqual(model.sessionSource, .app(bundleID: "com.apple.Safari", name: "Safari"))
+    try await until("failure") { model.snapshot.phase == .failed }
+    XCTAssertEqual(model.snapshot.failure,
+      CaptionFailure(message: "No audio from Safari yet. Play something in Safari, then start again.", recovery: .retry))
+  }
+
   func testOtherFailureOffersRetryAndRestartClearsIt() async throws {
     let model = AppModel { _, _, _, _ in throw SessionError.failed("No output device.") }
     model.start()

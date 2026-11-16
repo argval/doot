@@ -23,7 +23,7 @@ enum CapturePhase: String {
 
 /// What the user can do about a failure. The UI shows a matching button.
 enum FailureRecovery: Equatable {
-  case audioPermissions, retry, history
+  case audioPermissions, microphonePermission, retry, history
 }
 
 struct CaptionFailure: Equatable {

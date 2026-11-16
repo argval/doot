@@ -37,6 +37,8 @@ struct CaptionPreferences: Codable, Equatable {
   var glossaryText = ""
   /// Let name learning look names up with Google Search. Google bills each search, so it is off by default.
   var nameSearch = false
+  /// Where live captions get their audio. File and link imports ignore it.
+  var audioSource = AudioSource.systemAudio
 
   /// The engine keeps this many characters of the hint.
   static let contextHintLimit = 80
@@ -73,6 +75,8 @@ struct CaptionPreferences: Codable, Equatable {
     nameSearch = try values.decodeIfPresent(Bool.self, forKey: .nameSearch) ?? nameSearch
     speakerColours = try values.decodeIfPresent(Bool.self, forKey: .speakerColours) ?? speakerColours
     lateCaptionNote = try values.decodeIfPresent(Bool.self, forKey: .lateCaptionNote) ?? lateCaptionNote
+    // A source from a newer build must not drop the other settings.
+    audioSource = (try? values.decodeIfPresent(AudioSource.self, forKey: .audioSource)) ?? audioSource
   }
 
   /// Clamps numbers and replaces a language that the cloud route does not offer with a default.
@@ -98,6 +102,9 @@ struct CaptionPreferences: Codable, Equatable {
     if let cost = costPerMinute, !(cost.isFinite && cost >= 0) { costPerMinute = nil }
     liveTranslateModel = Self.cleanModelName(liveTranslateModel)
     transcribeModel = Self.cleanModelName(transcribeModel)
+    if case .app(let bundleID, let name) = audioSource {
+      audioSource = bundleID.isEmpty ? .systemAudio : .app(bundleID: bundleID, name: name.isEmpty ? bundleID : name)
+    }
   }
 
   /// Model names hold no spaces, so trimming on each keystroke is safe. Cuts to the engine limit.
@@ -166,6 +173,55 @@ enum SpeechRoute: String, Codable, CaseIterable {
   static var appleAvailable: Bool {
     if #available(macOS 26, *) { return true }
     return false
+  }
+}
+
+/// Where live captions get their audio. The synthesized coding stores the case name, so an
+/// unknown case fails to decode and the caller falls back to system audio.
+enum AudioSource: Codable, Hashable {
+  /// Every app except Doot.
+  case systemAudio
+  /// One app and its helper processes. `name` is kept so the UI can show the app while it is closed.
+  case app(bundleID: String, name: String)
+  /// The default input device, for speech in the same room.
+  case microphone
+
+  /// The name in the Setup picker.
+  var label: String {
+    switch self {
+    case .systemAudio: return "All system audio"
+    case .app(_, let name): return name
+    case .microphone: return "Microphone"
+    }
+  }
+
+  /// What Doot listens to, as in "Listening to …".
+  var heard: String {
+    switch self {
+    case .systemAudio: return "system audio"
+    case .app(_, let name): return name
+    case .microphone: return "the microphone"
+    }
+  }
+
+  /// What a speech service receives, for privacy text.
+  var sentAudio: String {
+    switch self {
+    case .systemAudio: return "the system audio"
+    case .app(_, let name): return "the audio from \(name)"
+    case .microphone: return "the microphone audio"
+    }
+  }
+
+  /// The app choices for the Setup picker, sorted by name. A saved app that is not playing now
+  /// stays in the list, so the picker can still show it as selected.
+  static func appChoices(playing: [AudioSource], keeping saved: AudioSource) -> [AudioSource] {
+    var list = playing.filter { if case .app = $0 { return true } else { return false } }
+    if case .app(let id, _) = saved {
+      list.removeAll { if case .app(id, _) = $0 { return true } else { return false } }
+      list.append(saved)
+    }
+    return list.sorted { $0.label.localizedStandardCompare($1.label) == .orderedAscending }
   }
 }
 
