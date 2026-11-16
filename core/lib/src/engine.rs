@@ -13,6 +13,7 @@ use crate::context::{self, ContextHandle, GeminiText, Learned};
 use crate::event::{CaptionEvent, CaptionListener};
 use crate::gemini::{FLUSH_CAP, GeminiLive};
 use crate::provider::{ProviderConnection, ProviderError, ProviderEvent, SpeechProvider, Timed};
+use crate::openai::OpenAiRealtime;
 use crate::sarvam::SarvamRealtime;
 use crate::queue::DropOldest;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -44,7 +45,7 @@ pub struct Engine {
 
 impl Engine {
     /// The provider follows `config.service`: Gemini Live (Translate with a target language,
-    /// Transcribe without) or Sarvam.
+    /// Transcribe without), Sarvam, or OpenAI Realtime.
     pub fn new(config: EngineConfig, listener: Arc<dyn CaptionListener>) -> Result<Self, EngineError> {
         match config.service {
             Service::Gemini => {
@@ -53,6 +54,10 @@ impl Engine {
             }
             Service::Sarvam => {
                 let provider = SarvamRealtime::new(&config);
+                Self::with_provider(config, listener, provider)
+            }
+            Service::OpenAi => {
+                let provider = OpenAiRealtime::new(&config);
                 Self::with_provider(config, listener, provider)
             }
         }

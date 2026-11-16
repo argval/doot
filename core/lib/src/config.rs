@@ -22,7 +22,7 @@ impl fmt::Debug for Secret {
     }
 }
 
-/// The cloud speech service. Both bill the audio sent.
+/// The cloud speech service. Each bills the audio sent.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Service {
     /// Gemini Live: Live Translate with a target language, Transcribe Live without.
@@ -30,6 +30,8 @@ pub enum Service {
     Gemini,
     /// Sarvam Saaras: English and Indian languages.
     Sarvam,
+    /// OpenAI Realtime: `gpt-realtime-translate` with a target language, `gpt-live-transcribe` without.
+    OpenAi,
 }
 
 #[derive(Debug, Clone)]

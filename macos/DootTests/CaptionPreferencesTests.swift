@@ -93,6 +93,18 @@ final class CaptionPreferencesTests: XCTestCase {
     XCTAssertEqual(back.speechRoute, .sarvam)
   }
 
+  func testOpenAIRouteRoundTripsAndRepairsUnknownLanguages() throws {
+    var preferences = CaptionPreferences()
+    preferences.speechRoute = .openai
+    preferences.sourceLanguage = "auto"
+    preferences.targetLanguage = "kok"
+    preferences.normalize()
+    XCTAssertEqual(preferences.sourceLanguage, "auto")
+    XCTAssertEqual(preferences.targetLanguage, "de", "OpenAI offers Gemini's list, which has no Konkani target.")
+    let back = try JSONDecoder().decode(CaptionPreferences.self, from: try JSONEncoder().encode(preferences))
+    XCTAssertEqual(back.speechRoute, .openai)
+  }
+
   func testSarvamChoicesOfferAutoAndOnlySupportedTargets() {
     let sources = CaptionLanguage.sarvamChoices(source: true, from: "hi").map(\.id)
     XCTAssertEqual(sources.first, "auto")

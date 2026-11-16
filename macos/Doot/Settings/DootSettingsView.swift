@@ -362,7 +362,12 @@ struct SetupView: View {
                         .textContentType(.password).privacySensitive()
                         .disabled(!model.loadedKeys.contains("sarvam"))
                 }
-                SecureField(model.preferences.speechRoute == .sarvam ? "Gemini API key (optional, for names)" : "Gemini API key",
+                if model.preferences.speechRoute == .openai {
+                    SecureField("OpenAI API key", text: $model.openaiKey)
+                        .textContentType(.password).privacySensitive()
+                        .disabled(!model.loadedKeys.contains("openai"))
+                }
+                SecureField(model.preferences.speechRoute == .gemini ? "Gemini API key" : "Gemini API key (optional, for names)",
                             text: $model.geminiKey)
                     .textContentType(.password).privacySensitive()
                     .disabled(!model.loadedKeys.contains("gemini"))
@@ -383,9 +388,7 @@ struct SetupView: View {
             } header: {
                 Text(model.preferences.speechRoute.label)
             } footer: {
-                Text(model.preferences.speechRoute == .sarvam
-                     ? "Sarvam receives \(model.preferences.audioSource.sentAudio) during capture. Usage is billed to your Sarvam account. Translation into English uses Saaras; other targets use Sarvam text translation."
-                     : "Gemini receives \(model.preferences.audioSource.sentAudio) during capture. Usage is billed to your Google account.")
+                Text(keyFooter)
             }
             .disabled(model.languagesLocked)
             }
@@ -446,6 +449,7 @@ struct SetupView: View {
                     Picker("Speech", selection: preference(\.speechRoute)) {
                         Text(SpeechRoute.gemini.label).tag(SpeechRoute.gemini)
                         Text(SpeechRoute.sarvam.label).tag(SpeechRoute.sarvam)
+                        Text(SpeechRoute.openai.label).tag(SpeechRoute.openai)
                         Text(SpeechRoute.apple.label).tag(SpeechRoute.apple)
                             .disabled(!SpeechRoute.appleAvailable)
                     }
@@ -564,6 +568,19 @@ struct SetupView: View {
         }
     }
 
+    /// Says which service receives the audio and which account pays for it.
+    private var keyFooter: String {
+        let sent = model.preferences.audioSource.sentAudio
+        switch model.preferences.speechRoute {
+        case .sarvam:
+            return "Sarvam receives \(sent) during capture. Usage is billed to your Sarvam account. Translation into English uses Saaras; other targets use Sarvam text translation."
+        case .openai:
+            return "OpenAI receives \(sent) during capture. Usage is billed to your OpenAI account. Doot uses OpenAI's default models."
+        case .gemini, .apple:
+            return "Gemini receives \(sent) during capture. Usage is billed to your Google account."
+        }
+    }
+
     /// Name learning runs only when it is on and a Gemini key is set.
     private var nameLearningOn: Bool {
         model.preferences.learnNames && !model.geminiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -572,12 +589,15 @@ struct SetupView: View {
     /// Says what the hint, the glossary, and name learning do on this route, and what they send where.
     private var spellingFooter: String {
         let service = model.preferences.speechRoute.serviceName ?? "the speech service"
-        let hint = "A show, film, or match name helps the service spell names. Names and terms are spellings that Doot always uses: one per line, or separated by commas. Doot sends them to \(service), and to Gemini when name learning is on. It keeps up to 50 terms of 2 to 48 characters."
+        let sentTo = model.preferences.speechRoute == .openai
+            ? "OpenAI Realtime takes no spelling list, so on this route they help only through name learning with Gemini."
+            : "Doot sends them to \(service), and to Gemini when name learning is on."
+        let hint = "A show, film, or match name helps the service spell names. Names and terms are spellings that Doot always uses: one per line, or separated by commas. \(sentTo) It keeps up to 50 terms of 2 to 48 characters."
         guard model.preferences.learnNames else { return hint + " Applies to the next capture." }
         let noKey = !nameLearningOn
         let learning = noKey
             ? "Name learning needs a Gemini API key; without one it is off."
-            : model.preferences.speechRoute == .sarvam
+            : model.preferences.speechRoute != .gemini
                 ? "Name learning sends recent caption text to Google (Gemini) and is billed to your Google account."
                 : "Name learning sends recent caption text to Gemini, which is billed to your Google account."
         return "\(hint) \(learning) Applies to the next capture."
@@ -586,7 +606,11 @@ struct SetupView: View {
     private var setupIssues: [String] {
         var issues: [String] = []
         if let service = model.preferences.speechRoute.serviceName {
-            let key = model.preferences.speechRoute == .sarvam ? model.sarvamKey : model.geminiKey
+            let key = switch model.preferences.speechRoute {
+            case .sarvam: model.sarvamKey
+            case .openai: model.openaiKey
+            case .gemini, .apple: model.geminiKey
+            }
             if !model.keysLoaded { issues.append("Load the saved keys.") }
             if key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 issues.append("Enter a \(service) API key.")

@@ -1,4 +1,4 @@
-//! OpenAI Realtime over WebSocket, to compare with Gemini (CLI only for now).
+//! OpenAI Realtime over WebSocket: a speech route in the app and the CLI.
 //! With a target language it runs `gpt-realtime-translate`: one continuous stream
 //! with no turns, so the core ends caption lines itself. Without one it runs
 //! `gpt-live-transcribe` with the core's speech marks and one commit per activity.

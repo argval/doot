@@ -31,7 +31,7 @@ struct SpeakerSettings: View {
         get: { model.preferences.speakerColours },
         set: { value in model.updatePreferences { $0.speakerColours = value } }))
         .frame(minHeight: 44)
-      note("Runs on this Mac. Works with Gemini and Sarvam captions, not Apple on-device. Applies to the next session.")
+      note("Runs on this Mac. Works with Gemini, Sarvam, and OpenAI captions, not Apple on-device. Applies to the next session.")
       Button("Remove Speaker Model…", role: .destructive) { confirmingRemove = true }
         .frame(minHeight: 44)
         .disabled(model.snapshot.phase.isRunning)

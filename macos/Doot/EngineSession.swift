@@ -5,7 +5,13 @@ import Foundation
 
 extension EngineSettings {
   /// The cloud service's name in progress and error messages.
-  var serviceName: String { service == .sarvam ? "Sarvam" : "Gemini Live" }
+  var serviceName: String {
+    switch service {
+    case .gemini: "Gemini Live"
+    case .sarvam: "Sarvam"
+    case .openAi: "OpenAI Realtime"
+    }
+  }
 }
 
 enum SessionError: LocalizedError {
