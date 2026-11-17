@@ -200,26 +200,65 @@ fn ends_with_abbreviation(sentence: &str) -> bool {
 /// sends the whole utterance again. Only letters and digits are compared: the
 /// service sends the same text again with a space dropped ("andwelcome") or
 /// with new punctuation. The cut must fall at a word boundary ("He" stays in "Help").
-/// ponytail: a changed word still fails the match and the text shows twice;
-/// add a word-level alignment if live captions show that.
 pub fn text_after_committed(incoming: &str, committed: &str) -> String {
     let (incoming, committed) = (normalize(incoming), normalize(committed));
     if committed.is_empty() || incoming.is_empty() {
         return incoming;
     }
+    match letters_end(&incoming, &committed) {
+        Some(end) => incoming[end..].trim().to_owned(),
+        None => incoming,
+    }
+}
+
+/// Removes earlier captions from a cumulative transcript, including small word corrections.
+/// Incremental translation pieces must use `text_after_committed` to keep real repeated speech.
+pub fn snapshot_after_committed(incoming: &str, committed: &str) -> String {
+    let (incoming, committed) = (normalize(incoming), normalize(committed));
+    if committed.is_empty() || incoming.is_empty() {
+        return incoming;
+    }
+    match letters_end(&incoming, &committed).or_else(|| aligned_end(&incoming, &committed)) {
+        Some(end) => incoming[end..].trim().to_owned(),
+        None => incoming,
+    }
+}
+
+/// Where `committed` ends in `incoming` when their letters and digits match exactly.
+fn letters_end(incoming: &str, committed: &str) -> Option<usize> {
     let mut letters = incoming.char_indices().filter(|(_, c)| c.is_alphanumeric());
     let mut end = 0;
     for expected in committed.chars().filter(|c| c.is_alphanumeric()) {
         match letters.next() {
             Some((i, c)) if c.to_lowercase().eq(expected.to_lowercase()) => end = i + c.len_utf8(),
-            _ => return incoming,
+            _ => return None,
         }
     }
     // Punctuation right after the finished text belongs to it.
     end += incoming[end..].find(|c: char| c.is_alphanumeric() || c == ' ').unwrap_or(incoming.len() - end);
     let (done, rest) = incoming.split_at(end);
-    let boundary = rest.is_empty() || rest.starts_with(' ') || done.ends_with(|c: char| !c.is_alphanumeric());
-    if boundary { rest.trim().to_owned() } else { incoming }
+    (rest.is_empty() || rest.starts_with(' ') || done.ends_with(|c: char| !c.is_alphanumeric())).then_some(end)
+}
+
+/// Finds the prefix with the fewest word changes, preferring the original length on a tie.
+/// Rejects a match when more than a third of the committed words differ.
+fn aligned_end(incoming: &str, committed: &str) -> Option<usize> {
+    let fold = |word: &str| word.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let words = |text| tokenize(text).into_iter().map(|word| (fold(word), word)).filter(|(folded, _)| !folded.is_empty()).collect::<Vec<_>>();
+    let (done, next) = (words(committed), words(incoming));
+    // row[j]: changes between the committed words so far and the first j incoming words.
+    let mut row: Vec<usize> = (0..=next.len()).collect();
+    for (i, (word, _)) in done.iter().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for j in 1..=next.len() {
+            let replaced = diagonal + usize::from(*word != next[j - 1].0);
+            diagonal = row[j];
+            row[j] = replaced.min(row[j] + 1).min(row[j - 1] + 1);
+        }
+    }
+    let (j, &changes) = row.iter().enumerate().min_by_key(|(j, changes)| (**changes, j.abs_diff(done.len()), *j))?;
+    (j > 0 && changes * 3 <= done.len()).then(|| word_end(incoming, next[j - 1].1))
 }
 
 /// Splits a new hypothesis of a live caption into a stable prefix and a tentative tail
@@ -397,6 +436,14 @@ mod tests {
         // The end of the turn re-sent it with corrected punctuation.
         assert_eq!(text_after_committed("Hello everyone, and welcome to the show. Thank you.", "Hello everyone and welcome to the show"), "Thank you.");
         assert_eq!(text_after_committed("これは文です。次の", "これは文です。"), "次の");
+        // Live, Transcribe Live's last text for a 20 s turn changed words of lines already shown.
+        let shown = "Buenas noches a todos. Hoy elReal Madrid recibe al Barcelona. Vinicius recibe por la izquierda. Pedri abre para Lamine Yamal, qué cara, recorta hacia adentro y dispara con la zurda.";
+        let last = "Buenas noches a todos. Hoy el Real Madrid recibe al Barcelona.\n\nVinícius recibe por la izquierda. Pedri abre para Lamine Yamal, que encara, recorta hacia dentro y dispara con la zurda. El balón pasa muy cerca del palo.";
+        assert_eq!(snapshot_after_committed(last, shown), "El balón pasa muy cerca del palo.");
+        assert_eq!(snapshot_after_committed(last, &format!("{shown} El balón pasa muy cerca del palo.")), "");
+        assert_eq!(snapshot_after_committed("Uno dos tres cuatro cinco seis", "Hoy el Real Madrid recibe al Barcelona."), "Uno dos tres cuatro cinco seis", "too different to cut");
+        assert_eq!(snapshot_after_committed("We saw the goalkeeper. Then he dives.", "We saw the keeper."), "Then he dives.");
+        assert_eq!(text_after_committed("He scores toward goal.", "He shoots toward goal."), "He scores toward goal.", "new translation pieces are not revised snapshots");
         assert_eq!(append_committed("He shoots.", "He scores."), "He shoots. He scores.");
     }
 

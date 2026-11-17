@@ -62,6 +62,9 @@ pub struct EngineConfig {
     /// Base URL of the Doot relay (see `relay::check_url`). With it, `api_key` and `context_key`
     /// hold the Doot session token, and every call goes through the relay. `None` = direct to the provider.
     pub relay: Option<String>,
+    /// Gemini with a target language: Transcribe Live, then a text model translates each line
+    /// (see `cascade`), instead of Live Translate's spoken translation. Experimental.
+    pub text_translation: bool,
 }
 
 impl EngineConfig {
@@ -84,6 +87,7 @@ impl EngineConfig {
             glossary: Vec::new(),
             name_search: false,
             relay: None,
+            text_translation: false,
         }
     }
 }

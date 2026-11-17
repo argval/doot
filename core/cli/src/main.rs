@@ -70,6 +70,9 @@ struct Shared {
     /// The Doot session token for `--relay`.
     #[arg(long, env = "DOOT_TOKEN", hide_env_values = true)]
     doot_token: Option<String>,
+    /// Gemini with `--dst`: Transcribe Live, then text translation of each line, instead of Live Translate.
+    #[arg(long)]
+    text_translate: bool,
 }
 
 /// Checks `--relay` with the same rule as the app (see `doot_core::relay::check_url`).
@@ -334,6 +337,7 @@ fn run_clip(shared: &Shared, provider: Provider, input: &ClipInput, verbose: boo
     config.context_hint = doot_core::config::normalize_hint(&shared.hint);
     config.glossary = doot_core::config::clean_glossary(&shared.glossary.split(',').collect::<Vec<_>>());
     config.relay = shared.relay.clone();
+    config.text_translation = shared.text_translate;
 
     let printer = Arc::new(Printer { start: Instant::now(), translating, verbose, state: Mutex::new(State::default()) });
     let state = || printer.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -793,7 +797,7 @@ mod tests {
 
     #[test]
     fn providers_come_from_the_keys_and_a_named_one_without_a_key_is_an_error() {
-        let shared = |gemini: Option<&str>| Shared { src: "auto".into(), dst: "none".into(), api_key: gemini.map(Into::into), openai_key: Some(String::new()), sarvam_key: None, model: None, chunk_ms: 50, hint: String::new(), glossary: String::new(), relay: None, doot_token: None };
+        let shared = |gemini: Option<&str>| Shared { src: "auto".into(), dst: "none".into(), api_key: gemini.map(Into::into), openai_key: Some(String::new()), sarvam_key: None, model: None, chunk_ms: 50, hint: String::new(), glossary: String::new(), relay: None, doot_token: None, text_translate: false };
         let names = |p: Vec<Provider>| p.iter().map(|p| p.name()).collect::<Vec<_>>();
         assert_eq!(names(pick_providers(&[], &shared(Some("k"))).unwrap()), ["gemini"], "an empty key is no key");
         assert!(pick_providers(&[], &shared(None)).is_err());
@@ -808,7 +812,7 @@ mod tests {
         for bad in ["http://api.example.com", "https://api.example.com/?token=x", "api.example.com"] {
             assert!(parse(&["--relay", bad]).is_err(), "{bad}");
         }
-        let relayed = |token: Option<&str>| Shared { src: "hi".into(), dst: "none".into(), api_key: Some("gemini-key".into()), openai_key: None, sarvam_key: None, model: None, chunk_ms: 50, hint: String::new(), glossary: String::new(), relay: args.shared.relay.clone(), doot_token: token.map(Into::into) };
+        let relayed = |token: Option<&str>| Shared { src: "hi".into(), dst: "none".into(), api_key: Some("gemini-key".into()), openai_key: None, sarvam_key: None, model: None, chunk_ms: 50, hint: String::new(), glossary: String::new(), relay: args.shared.relay.clone(), doot_token: token.map(Into::into), text_translate: false };
         assert_eq!(relayed(Some("tok")).key(Provider::Openai), (Some("tok"), "DOOT_TOKEN"), "the token replaces the provider key");
         assert_eq!(relayed(None).key(Provider::Gemini), (None, "DOOT_TOKEN"));
         assert_eq!(pick_providers(&[], &relayed(None)).unwrap_err(), "missing DOOT_TOKEN");

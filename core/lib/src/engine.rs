@@ -8,6 +8,7 @@
 
 use crate::audio::{Chunk, SAMPLE_RATE, run_audio};
 use crate::captions::Captions;
+use crate::cascade::Cascade;
 use crate::config::{EngineConfig, Service};
 use crate::context::{self, ContextHandle, GeminiText, Learned};
 use crate::event::{CaptionEvent, CaptionListener};
@@ -45,13 +46,25 @@ pub struct Engine {
 
 impl Engine {
     /// The provider follows `config.service`: Gemini Live (Translate with a target language,
-    /// Transcribe without), Sarvam, or OpenAI Realtime.
+    /// Transcribe without, or Transcribe then text translation with `text_translation`), Sarvam, or OpenAI Realtime.
     pub fn new(config: EngineConfig, listener: Arc<dyn CaptionListener>) -> Result<Self, EngineError> {
         match config.service {
-            Service::Gemini => {
-                let provider = GeminiLive::new(&config);
-                Self::with_provider(config, listener, provider)
-            }
+            Service::Gemini => match config.dst_lang.clone().filter(|_| config.text_translation) {
+                Some(target) => {
+                    let inner = GeminiLive::new(&EngineConfig { dst_lang: None, ..config.clone() });
+                    let model = match &config.relay {
+                        Some(base) => GeminiText::via_relay(config.api_key.clone(), base),
+                        None => GeminiText::new(config.api_key.clone()),
+                    };
+                    let prompt = Learned::default().speech_bias(&config.context_hint, &config.glossary);
+                    let provider = Cascade::new(inner, model, &config.src_lang, &target, prompt);
+                    Self::with_provider(config, listener, provider)
+                }
+                None => {
+                    let provider = GeminiLive::new(&config);
+                    Self::with_provider(config, listener, provider)
+                }
+            },
             Service::Sarvam => {
                 let provider = SarvamRealtime::new(&config);
                 Self::with_provider(config, listener, provider)
