@@ -9,9 +9,9 @@ import { readFile, mkdir, readdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
-import { SpeakerIdentity, DEFAULT_HOP_MS, type SpeakerAssignment } from "/Users/argvalue/Developer/doot-stuff/doot/services/gateway/src/session/speaker-identity.js";
-import { OnnxSpeakerEmbedder } from "/Users/argvalue/Developer/doot-stuff/doot/services/gateway/src/speech/embedding/onnx-embedder.js";
-import type { SpeakerEmbedder } from "/Users/argvalue/Developer/doot-stuff/doot/services/gateway/src/session/speaker-embedder.js";
+import { SpeakerIdentity, DEFAULT_HOP_MS, type SpeakerAssignment } from "../../../doot-legacy/services/gateway/src/session/speaker-identity.js";
+import { OnnxSpeakerEmbedder } from "../../../doot-legacy/services/gateway/src/speech/embedding/onnx-embedder.js";
+import type { SpeakerEmbedder } from "../../../doot-legacy/services/gateway/src/session/speaker-embedder.js";
 
 const CHUNK_MS = 50;
 const BRIDGE_MS = 500;

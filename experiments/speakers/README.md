@@ -8,7 +8,7 @@ Which model should tell Doot who is speaking, so that each caption line can get 
 |---|---|---|---|---|
 | `nemotron3-low` | NVIDIA Nemotron 3 Diarization, CoreML port from FluidAudio, about 1 s delay | 8 | 193 MB | Swift (CoreML) |
 | `sortformer2-low` | NVIDIA Streaming Sortformer v2.1, CoreML port from FluidAudio, about 1 s delay | 4 | 251 MB | Swift (CoreML) |
-| `campp-3slot` | The sibling `doot` app's method: CAM++ voice fingerprints and its online clusterer, as shipped | 3 | 27 MB | Node (ONNX) |
+| `campp-3slot` | The sibling `doot-legacy` app's method: CAM++ voice fingerprints and its online clusterer, as shipped | 3 | 27 MB | Node (ONNX) |
 | `campp-8slot` | The same, with 8 speaker slots | 8 | 27 MB | Node (ONNX) |
 
 All four run as a live stream: a label uses only the audio up to that time plus the stated delay. A label that was given is never changed later.
@@ -96,12 +96,12 @@ R=fluidaudio-runner/.build/out/Products/Release/runner
 $R nemotron3 vendor/models/nemotron3 out/nemotron3-low clips/*.wav
 $R sortformer vendor/models/sortformer out/sortformer2-low clips/*.wav
 
-# 3. CAM++. Needs the sibling `doot` checkout with its dependencies and speaker model.
-(cd ../../../doot/services/gateway && ./node_modules/.bin/tsx "$OLDPWD/campp-replay.ts")
+# 3. CAM++. Needs the sibling `doot-legacy` checkout with its dependencies and speaker model.
+(cd ../../../doot-legacy/services/gateway && ./node_modules/.bin/tsx "$OLDPWD/campp-replay.ts")
 
 # 4. Score.
 uv run --python 3.14 score.py clips out
 uv run --python 3.14 score.py --self-test
 ```
 
-`clips/`, `out/`, and `vendor/` are git-ignored. `campp-replay.ts` imports the `doot` gateway by its absolute path on this Mac.
+`clips/`, `out/`, and `vendor/` are git-ignored. `campp-replay.ts` imports the `doot-legacy` gateway through a relative path to the sibling checkout.

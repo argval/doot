@@ -167,7 +167,7 @@ struct State {
     /// The caption line on screen per segment, and its finished text.
     shown: HashMap<u64, String>,
     finished: Vec<(u64, String)>,
-    /// Words that were shown and then replaced (doot's "erasure").
+    /// Words that were shown and then replaced (doot-legacy's "erasure").
     erased_words: usize,
     /// The committed (stable) part of the line on screen per segment.
     stable: HashMap<u64, String>,
@@ -645,7 +645,7 @@ fn audible_span(samples: &[f32], rate: u32) -> Option<(Duration, Duration)> {
     Some((at(first), at(last + 1)))
 }
 
-/// Lowercase words; whitespace and punctuation separate words, as in doot's benchmark.
+/// Lowercase words; whitespace and punctuation separate words, as in doot-legacy's benchmark.
 /// Not "every non-letter": Indic vowel signs and the virama are marks inside a word.
 // ponytail: fixed punctuation list instead of Unicode categories; add marks a script needs.
 fn words(text: &str) -> Vec<String> {

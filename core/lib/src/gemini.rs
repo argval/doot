@@ -1,7 +1,7 @@
 //! Gemini Live over WebSocket (`BidiGenerateContent`). With a target language
 //! it runs Live Translate: one session returns the source transcript and the
 //! translated caption. Without one it runs Transcribe Live.
-//! Ported from doot's gateway (`services/gateway/src/speech/gemini/live.ts`),
+//! Ported from doot-legacy's gateway (`services/gateway/src/speech/gemini/live.ts`),
 //! whose use of the protocol was checked against the live service. This port
 //! is checked against a local fake server; the live test needs a key.
 
@@ -42,7 +42,7 @@ const ACTIVITY_HARD_MAX: Duration = Duration::from_secs(30);
 /// Continuous speech never reaches that silence. Once a caption is this long,
 /// a finished sentence is split off as its own line.
 const SOFT_SPLIT_MIN: Duration = Duration::from_millis(2_500);
-/// Caption text trails its audio by about this much (doot's estimate, not measured here).
+/// Caption text trails its audio by about this much (doot-legacy's estimate, not measured here).
 const CAPTION_LAG: Duration = Duration::from_millis(1_500);
 /// Reconnect this long before the time the service announced it will disconnect.
 const GO_AWAY_LEAD: Duration = Duration::from_secs(1);
@@ -55,16 +55,16 @@ const AUDIBLE_RMS: f32 = 0.01;
 /// A send that cannot finish in this time means the socket is stuck.
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// Audio a stalled session never answered is sent again to its replacement (6 s).
-/// Live, doot saw Gemini absorb a 5 s backlog within ~15 s and then match real time.
+/// Live, doot-legacy saw Gemini absorb a 5 s backlog within ~15 s and then match real time.
 const MAX_REPLAY_SAMPLES: usize = 6 * SAMPLE_RATE as usize;
 /// Captions trail their audio by ~2 s, so keep that much after each one.
 const REPLAY_TRAIL: Duration = Duration::from_millis(2_500);
 /// After Stop, an open caption is done once its text has not changed for this long.
-/// doot uses 450 ms; live, Live Translate's pieces came up to ~0.8 s apart, which cut the last words.
+/// doot-legacy uses 450 ms; live, Live Translate's pieces came up to ~0.8 s apart, which cut the last words.
 const CAPTION_QUIET: Duration = Duration::from_millis(1_000);
 /// Longest wait after Stop for the last words of an open caption.
 pub const FLUSH_CAP: Duration = Duration::from_secs(3);
-/// App languages that Gemini Transcribe Live does not list (doot's set). Live Translate takes them.
+/// App languages that Gemini Transcribe Live does not list (doot-legacy's set). Live Translate takes them.
 const TRANSCRIBE_UNSUPPORTED: &[&str] = &["ak", "sq", "eu", "rw", "su", "zu", "kok", "ks", "sa", "sat", "mni", "brx", "mai", "doi"];
 
 /// False for a source language that only Live Translate accepts, so captions
@@ -127,8 +127,8 @@ impl GeminiLive {
         }
     }
 
-    /// The first message of a session, with the hint and glossary as spelling bias (doot's
-    /// wording). A new session also gets the learned names; a resumed one keeps the base prompt, as in doot.
+    /// The first message of a session, with the hint and glossary as spelling bias (doot-legacy's
+    /// wording). A new session also gets the learned names; a resumed one keeps the base prompt, as in doot-legacy.
     fn setup(&self, handle: Option<&str>) -> Value {
         let mut setup = self.setup_fields(handle);
         let learned = if handle.is_none() { lock(&self.learned).clone() } else { String::new() };
@@ -363,7 +363,7 @@ async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sen
     }
     let end = 'session: {
         // Replayed audio goes out first and does not count toward stall detection, as
-        // in doot. A fresh turn has no caption yet, so sending it produces no events.
+        // in doot-legacy. A fresh turn has no caption yet, so sending it produces no events.
         for frame in replayed {
             if let Err(lost) = send(&mut sink, &mut turn, frame).await {
                 break 'session lost;

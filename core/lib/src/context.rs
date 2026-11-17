@@ -1,4 +1,4 @@
-//! Context learning, ported from doot's gateway (`caption-context.ts`, `context-hint.ts`,
+//! Context learning, ported from doot-legacy's gateway (`caption-context.ts`, `context-hint.ts`,
 //! `translation/gemini/provider.ts`). A small text model reads the recent captions, names the
 //! show or match, and fixes proper-name spellings. The core then corrects names in finished
 //! captions (`Learned::apply`) and biases the speech model (`Learned::speech_bias`).
@@ -28,7 +28,7 @@ const MIN_LINES_FOR_INFER: usize = 2;
 const MIN_CHARS_FOR_INFER: usize = 24;
 const INFER_EVERY_FINALS: usize = 6;
 const INFER_EVERY: Duration = Duration::from_secs(8);
-/// doot's 1.5 s cut most live answers on 2026-11-14 (they took 1.2-3.5 s). The call runs beside
+/// doot-legacy's 1.5 s cut most live answers on 2026-11-14 (they took 1.2-3.5 s). The call runs beside
 /// the captions, so a longer wait only delays name fixes.
 pub const INFER_TIMEOUT: Duration = Duration::from_secs(5);
 /// A name lookup lists up to 30 names, and with Google Search it runs searches first, so it
@@ -47,7 +47,7 @@ const MAX_BIAS_NAMES: usize = 60;
 /// Lookups in one session. ponytail: a cap, not a fuzzy "same title" check; a guessed title
 /// can change its wording, and each change would otherwise cost one search call.
 const MAX_LOOKUPS: usize = 3;
-/// doot uses gemini-3.8-flash; on 2026-11-14 it hung or returned 503 in every live try.
+/// doot-legacy uses gemini-3.8-flash; on 2026-11-14 it hung or returned 503 in every live try.
 const DEFAULT_ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent";
 const SYSTEM_PROMPT: &str = "You identify the show, film, sport, or program in live captions and correct proper-name spellings. Reply with JSON only.";
 
@@ -73,7 +73,7 @@ pub trait TextModel: Send + Sync + 'static {
     fn generate(&self, system: &str, prompt: &str, search: bool) -> impl Future<Output = Result<String, TextError>> + Send;
 }
 
-/// Gemini `generateContent`, set up as doot does: no thinking, temperature 0, JSON reply.
+/// Gemini `generateContent`, set up as doot-legacy does: no thinking, temperature 0, JSON reply.
 /// A call with `search` adds the Google Search tool.
 pub struct GeminiText {
     /// The Gemini key, or the Doot session token in relay mode.
@@ -430,7 +430,7 @@ fn clean_name(value: &Value) -> Option<String> {
 
 // ---------- the request ----------
 
-/// Builds the user prompt, line for line as doot's `contextPrompt`.
+/// Builds the user prompt, line for line as doot-legacy's `contextPrompt`.
 /// The glossary line is added only when the user entered terms.
 fn prompt(label: &str, hint: &str, glossary: &[String], learned: &Learned, lines: &[String], sources: &[String]) -> String {
     let known: Vec<String> = learned.names.iter().take(MAX_LISTED_NAMES).map(|n| format!("{} → {}", n.heard, n.canonical)).collect();

@@ -155,7 +155,7 @@ struct DootSettingsView: View {
                     VStack(spacing: 12) {
                         Image(systemName: "captions.bubble.fill")
                             .font(.system(size: 44)).foregroundStyle(DootStyle.accent)
-                        Text("Doot Native").font(.largeTitle.bold())
+                        Text("Doot").font(.largeTitle.bold())
                         Text("Live captions for your Mac.").foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity).padding(.vertical, 28)

@@ -65,7 +65,7 @@ pub struct EngineConfig {
 }
 
 impl EngineConfig {
-    /// A target equal to the source means transcription only, as in doot's router:
+    /// A target equal to the source means transcription only, as in doot-legacy's router:
     /// Transcribe Live, not Live Translate into the same language.
     pub fn new(src_lang: impl Into<String>, dst_lang: Option<String>, api_key: Secret) -> Self {
         let src_lang = src_lang.into();
@@ -88,7 +88,7 @@ impl EngineConfig {
     }
 }
 
-/// Longest "What's playing?" hint kept (doot's limit).
+/// Longest "What's playing?" hint kept (doot-legacy's limit).
 pub const HINT_MAX_CHARS: usize = 80;
 
 /// Collapses whitespace and keeps at most `HINT_MAX_CHARS` characters.

@@ -37,7 +37,7 @@ const CAPTION_IDLE: Duration = Duration::from_millis(1_200);
 const UNTRANSLATED_IDLE: Duration = Duration::from_secs(5);
 /// Caption text trails its audio by about this much (Gemini's estimate, not measured here).
 const CAPTION_LAG: Duration = Duration::from_millis(1_500);
-/// doot found live that a commit needs 100 ms of audio. The docs give no minimum.
+/// doot-legacy found live that a commit needs 100 ms of audio. The docs give no minimum.
 const MIN_COMMIT: usize = RATE as usize / 10;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(8);
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -503,7 +503,7 @@ impl Items {
 }
 
 /// 16 kHz → 24 kHz by linear interpolation, continuous across chunks.
-// ponytail: linear, as in doot; a windowed resampler (rubato) if accuracy suffers.
+// ponytail: linear, as in doot-legacy; a windowed resampler (rubato) if accuracy suffers.
 #[derive(Default)]
 struct Upsample {
     /// Input samples from index `base` on, kept for the next output's neighbours.

@@ -198,7 +198,7 @@ fn check_lang(field: &str, value: &str) -> Result<(), EngineError> {
     if ok { Ok(()) } else { Err(invalid(format!("{field} must be a language code like \"en\" or \"auto\""))) }
 }
 
-/// Longest hint accepted before it is cut to the core's 80 characters (doot's limit).
+/// Longest hint accepted before it is cut to the core's 80 characters (doot-legacy's limit).
 const MAX_HINT_CHARS: usize = 200;
 /// Longest model name accepted.
 const MAX_MODEL_CHARS: usize = 100;

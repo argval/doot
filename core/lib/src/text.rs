@@ -1,4 +1,4 @@
-//! Caption text helpers, ported from doot's gateway (`merge-text.ts`,
+//! Caption text helpers, ported from doot-legacy's gateway (`merge-text.ts`,
 //! `session/sentences.ts`, `speech/gemini/languages.ts`): join streamed pieces,
 //! split a finished sentence off a long caption, and drop source-language leaks.
 
@@ -71,7 +71,7 @@ pub fn collapse_stutter(text: &str) -> String {
     let mut end = words.len();
     let longest = |end: usize| 8.min(end / 2);
     let mut n = longest(end);
-    // ponytail: doot allows one-token repeats in unspaced text because ICU gives
+    // ponytail: doot-legacy allows one-token repeats in unspaced text because ICU gives
     // whole words. Tokens here are single characters there, so two is the minimum.
     while n >= 2 {
         if same_words(&words[end - n..end], &words[end - 2 * n..end - n]) {
@@ -86,7 +86,7 @@ pub fn collapse_stutter(text: &str) -> String {
 
 /// Words of normalized text. Text without spaces gets one token per character
 /// of a script that is written without spaces, and one token per other run.
-/// ponytail: doot uses the ICU word segmenter; add `icu_segmenter` if
+/// ponytail: doot-legacy uses the ICU word segmenter; add `icu_segmenter` if
 /// per-character tokens merge Chinese, Japanese, or Thai captions badly.
 fn tokenize(text: &str) -> Vec<&str> {
     if text.contains(' ') {
@@ -153,7 +153,7 @@ fn shares_long_prefix(a: &[&str], b: &[&str]) -> bool {
 
 /// Splits the first finished sentence off `text`. Returns `None` when no
 /// sentence has ended or nothing follows it.
-/// ponytail: doot uses the ICU sentence segmenter. This covers Latin, CJK, and
+/// ponytail: doot-legacy uses the ICU sentence segmenter. This covers Latin, CJK, and
 /// Devanagari sentence ends; extend the rules from real failures.
 pub fn split_sentence(text: &str) -> Option<(String, String)> {
     let text = normalize(text);
@@ -298,7 +298,7 @@ fn language_score(text: &str, language: &str) -> Option<usize> {
 /// Gemini Live Translate sometimes puts source-language speech into the
 /// translated stream. Drops each sentence that shows source-language markers
 /// and no more target-language markers.
-/// Differs from doot: a sentence with no source markers is always kept, so a
+/// Differs from doot-legacy: a sentence with no source markers is always kept, so a
 /// short translation such as "Gracias." is not lost.
 pub fn drop_source_leaks(text: &str, target: &str, source: &str) -> String {
     let text = normalize(text);
