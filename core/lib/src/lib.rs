@@ -11,6 +11,7 @@ pub mod event;
 pub mod gemini;
 pub mod history;
 mod http;
+mod lag;
 pub mod hosted;
 pub mod openai;
 pub mod provider;

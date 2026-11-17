@@ -8,6 +8,7 @@
 use crate::audio::{SAMPLE_RATE, rms};
 use crate::config::{EngineConfig, Secret};
 use crate::context::Learned;
+use crate::lag::{self, TranslationLag, sentences};
 use crate::provider::{ProviderConnection, ProviderError, ProviderEvent, SpeechProvider, Timed};
 use crate::relay;
 use crate::text::{append_committed, drop_source_leaks, merge_streaming, normalize, split_sentence, text_after_committed};
@@ -422,6 +423,12 @@ async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sen
                     return;
                 }
             }
+            if let Some(lag) = turn.behind.take() {
+                // Resuming could keep the backlog, and replaying it would add to it.
+                *lock(&resume) = None;
+                warning = Some(lag::skipped("Gemini", lag));
+                break End::Renew;
+            }
         }
     };
     for event in turn.finish().into_iter().chain(warning) {
@@ -694,6 +701,10 @@ struct Turn {
     sent: Arc<AtomicU64>,
     /// `Some` in Transcribe Live, where the core marks speech.
     activity: Option<Activity>,
+    /// Live Translate: how far the translation trails the source in this turn.
+    lag: TranslationLag,
+    /// Set when the translation trails its audio by more than `lag::MAX_TRANSLATION_LAG`.
+    behind: Option<Duration>,
 }
 
 impl Turn {
@@ -712,6 +723,8 @@ impl Turn {
             replay: Unanswered::default(),
             sent: Arc::default(),
             activity: target.is_none().then(Activity::default),
+            lag: TranslationLag::default(),
+            behind: None,
         }
     }
 
@@ -756,8 +769,14 @@ impl Turn {
         let snapshot = is_final || self.target.is_none();
         let merged = if snapshot || relative.is_empty() { relative } else { merge_streaming(&self.source, &relative, true, false) };
         if !merged.is_empty() && merged != self.source {
-            if self.target.is_some() { self.stall.untranslated = true } else { self.on_caption() }
             self.source = merged;
+            if self.target.is_some() {
+                self.stall.untranslated = true;
+                let at = self.last_audio.unwrap_or_else(Instant::now);
+                self.lag.source(sentences(&format!("{} {}", self.committed_source, self.source)), at);
+            } else {
+                self.on_caption();
+            }
             self.show(out);
         }
         if is_final {
@@ -780,7 +799,16 @@ impl Turn {
         }
         self.on_caption();
         self.translated = merged;
+        self.check_lag();
         self.show(out);
+    }
+
+    /// Measures the lag when a translated sentence finishes (see `lag`).
+    fn check_lag(&mut self) {
+        let at = self.last_audio.unwrap_or_else(Instant::now);
+        if let Some(lag) = self.lag.translated(sentences(&format!("{} {}", self.committed_translated, self.translated)), at) {
+            self.behind = Some(lag);
+        }
     }
 
     /// New caption text answers the audio sent so far.
@@ -850,6 +878,7 @@ impl Turn {
         self.committed_source.clear();
         self.committed_translated.clear();
         self.emitted = Default::default();
+        self.lag = TranslationLag::default();
         if source.is_empty() && translation.is_empty() {
             return Vec::new();
         }
@@ -941,6 +970,41 @@ pub(crate) mod tests {
         let events = turn.on_audio(t0 + Duration::from_secs(2), 3 * SAMPLE_RATE as usize);
         assert_eq!(finals(&events), vec![("Es muy interesante.", "It is very interesting.")]);
         assert_eq!(events.last(), Some(&partial("Gracias por escuchar.", "Thanks")));
+    }
+
+    #[test]
+    fn translation_lag_is_measured_per_sentence_across_splits() {
+        let second = SAMPLE_RATE as usize;
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut turn = Turn::new("en", Some("es"));
+        // Each translation follows its source sentence by ~3 s; splits move text to the committed part.
+        turn.on_audio(at(0), 2 * second);
+        turn.on_content(&json!({"inputTranscription": {"text": "One. Two"}}));
+        for s in 2..30 {
+            turn.on_audio(at(s), second);
+            if s % 3 == 0 {
+                turn.on_content(&json!({"inputTranscription": {"text": format!(". S{s} ")}}));
+                turn.on_content(&output(&format!("T{s}. ")));
+            }
+        }
+        assert_eq!(turn.behind, None, "a translation that keeps up is not behind");
+
+        let mut turn = Turn::new("en", Some("es"));
+        turn.on_audio(at(0), 2 * second);
+        turn.on_content(&json!({"inputTranscription": {"text": "One. Two. Three. Four"}}));
+        turn.on_audio(at(9), second);
+        turn.on_content(&output("Uno. Dos"));
+        assert_eq!(turn.behind, None, "8 s behind is under the limit");
+        turn.on_audio(at(12), second);
+        turn.on_content(&output(". Tres. Cuatro"));
+        assert_eq!(turn.behind, Some(Duration::from_secs(11)));
+        assert!(turn.on_content(&json!({"turnComplete": true})).len() == 1);
+        turn.behind = None;
+        turn.on_content(&json!({"inputTranscription": {"text": "Five. Six"}}));
+        turn.on_audio(at(20), second);
+        turn.on_content(&output("Cinco. Seis"));
+        assert_eq!(turn.behind, None, "a new turn starts its count again");
     }
 
     #[test]
@@ -1185,6 +1249,57 @@ pub(crate) mod tests {
         session.audio.send((Instant::now(), vec![0.1; 800])).await.unwrap();
         let sent = [audio_samples(&mut server).await, audio_samples(&mut server).await, audio_samples(&mut server).await];
         assert_eq!(sent, [second, 3 * second, 800], "the unanswered audio, the frame that found the stall, then live audio");
+    }
+
+    /// Live, 2026-11-17: fast sports commentary left Live Translate ~30 s behind, and the
+    /// late lines kept coming after the video stopped. Past the limit the session restarts
+    /// fresh: not resumed, and the backlog is not replayed.
+    #[tokio::test]
+    async fn a_translation_far_behind_its_audio_restarts_without_the_backlog() {
+        let (endpoint, mut sockets) = fake_service().await;
+        let gemini = provider(endpoint);
+        let connecting = tokio::spawn({
+            let gemini = gemini.clone();
+            async move { gemini.connect().await }
+        });
+        let mut server = sockets.recv().await.unwrap();
+        next_json(&mut server).await;
+        say(&mut server, json!({"setupComplete": {}})).await;
+        let mut session = connecting.await.unwrap().unwrap();
+        say(&mut server, json!({"sessionResumptionUpdate": {"resumable": true, "newHandle": "behind"}})).await;
+
+        // The source finishes a sentence right after its audio; its translation arrives 20 s of audio later.
+        let t0 = Instant::now();
+        session.audio.send((t0, vec![0.0; 800])).await.unwrap();
+        audio_samples(&mut server).await;
+        say(&mut server, json!({"serverContent": {"inputTranscription": {"text": "Uno. Dos"}}})).await;
+        assert_eq!(session.events.recv().await, Some(partial("Uno. Dos", "")));
+        session.audio.send((t0 + Duration::from_secs(20), vec![0.0; 800])).await.unwrap();
+        audio_samples(&mut server).await;
+        say(&mut server, json!({"serverContent": {"outputTranscription": {"text": "One. Two"}}})).await;
+
+        let mut events = Vec::new();
+        while let Ok(Some(event)) = timeout(Duration::from_secs(2), session.events.recv()).await {
+            let done = event == ProviderEvent::Reconnect;
+            events.push(event);
+            if done {
+                break;
+            }
+        }
+        assert_eq!(finals(&events), vec![("Uno.", "One."), ("Dos", "Two")], "the long caption splits, then the open rest is finished");
+        assert!(events.iter().any(|e| matches!(e, ProviderEvent::Warning(w) if w.contains("behind"))), "{events:?}");
+        assert_eq!(events.last(), Some(&ProviderEvent::Reconnect));
+
+        let connecting = tokio::spawn({
+            let gemini = gemini.clone();
+            async move { gemini.connect().await }
+        });
+        let mut server = sockets.recv().await.unwrap();
+        assert_eq!(next_json(&mut server).await["setup"]["sessionResumption"], json!({}), "a session that fell behind is not resumed");
+        say(&mut server, json!({"setupComplete": {}})).await;
+        let session = connecting.await.unwrap().unwrap();
+        session.audio.send((Instant::now(), vec![0.1; 800])).await.unwrap();
+        assert_eq!(audio_samples(&mut server).await, 800, "live audio first: the backlog is not replayed");
     }
 
     /// A wss:// connection must reach the TLS handshake. Without a crypto provider it panics first.

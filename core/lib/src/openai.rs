@@ -7,6 +7,7 @@
 use crate::audio::SAMPLE_RATE;
 use crate::config::{EngineConfig, Secret};
 use crate::gemini::{Activity, Mark, Sink, Stream, Ws, json_of};
+use crate::lag::{self, SentenceCount, TranslationLag};
 use crate::provider::{ProviderConnection, ProviderError, ProviderEvent, SpeechProvider, Timed};
 use crate::relay;
 use crate::text::{normalize, split_sentence};
@@ -235,6 +236,8 @@ impl Session {
 async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sender<ProviderEvent>, mut session: Session) {
     let lost = |reason: String| Some(ProviderEvent::Closed(Some(reason)));
     let (mut sink, mut stream) = ws.split();
+    // A note about this session goes out after its open line is finished.
+    let mut warning = None;
     let end = loop {
         let idle = match &session.captions {
             Captions::Lines(lines) => lines.idle_at,
@@ -274,9 +277,13 @@ async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sen
         if !send_all(&events, out).await {
             return;
         }
+        if let Captions::Lines(lines) = &mut session.captions && let Some(behind) = lines.behind.take() {
+            warning = Some(lag::skipped("OpenAI", behind));
+            break Some(ProviderEvent::Reconnect);
+        }
     };
     if let Some(end) = end {
-        let out = session.finish();
+        let out = session.finish().into_iter().chain(warning).collect();
         if send_all(&events, out).await {
             let _ = events.send(end).await;
         }
@@ -389,16 +396,26 @@ struct Lines {
     emitted: (String, String),
     start: Option<Instant>,
     idle_at: Option<Instant>,
+    /// Finished sentences in each stream since the last pause, for `lag`.
+    heard: SentenceCount,
+    spoken: SentenceCount,
+    lag: TranslationLag,
+    /// Set when the translation trails its audio by more than `lag::MAX_TRANSLATION_LAG`.
+    behind: Option<Duration>,
 }
 
 impl Lines {
     fn on_source(&mut self, delta: &str, now: Instant) -> Vec<ProviderEvent> {
         self.source.push_str(delta);
+        self.lag.source(self.heard.push(delta), now);
         self.show(now)
     }
 
     fn on_output(&mut self, delta: &str, now: Instant) -> Vec<ProviderEvent> {
         self.translated.push_str(delta);
+        if let Some(behind) = self.lag.translated(self.spoken.push(delta), now) {
+            self.behind = Some(behind);
+        }
         self.show(now)
     }
 
@@ -428,10 +445,13 @@ impl Lines {
         out
     }
 
+    /// Ends the open line. It also follows a pause in the text, when the translation has caught up,
+    /// so the sentence count starts again.
     fn finish(&mut self, now: Instant) -> Vec<ProviderEvent> {
         let (source, translation) = (normalize(&take(&mut self.source)), normalize(&take(&mut self.translated)));
         let start = self.start.take().unwrap_or(now);
         self.idle_at = None;
+        (self.heard, self.spoken, self.lag) = Default::default();
         self.emitted = Default::default();
         if source.is_empty() && translation.is_empty() {
             return Vec::new();
@@ -642,6 +662,36 @@ mod tests {
         assert_eq!(events.recv().await, Some(ProviderEvent::Partial { source: String::new(), translation: "Hello there.".into() }));
         assert_eq!(finals(&[events.recv().await.unwrap()]), [("", "Hello there.")], "words after Stop join the line");
         assert_eq!(events.recv().await, None);
+    }
+
+    /// Like Gemini, OpenAI speaks its translation, so fast speech can leave it far behind.
+    #[tokio::test]
+    async fn a_translation_far_behind_its_audio_asks_for_a_new_session() {
+        let (endpoint, mut sockets) = fake_service().await;
+        let connecting = tokio::spawn(async move { provider(endpoint, Some("en")).connect().await });
+        let mut server = sockets.recv().await.unwrap();
+        say(&mut server, json!({"type": "session.created"})).await;
+        next_json(&mut server).await;
+        say(&mut server, json!({"type": "session.updated"})).await;
+        let ProviderConnection { audio, mut events } = connecting.await.unwrap().unwrap();
+
+        // The source finishes a sentence right after its audio; its translation arrives 20 s of audio later.
+        let t0 = Instant::now();
+        audio.send((t0, vec![0.0; 1600])).await.unwrap();
+        next_json(&mut server).await;
+        say(&mut server, json!({"type": "session.input_transcript.delta", "delta": "Uno. Dos"})).await;
+        assert_eq!(events.recv().await, Some(ProviderEvent::Partial { source: "Uno. Dos".into(), translation: String::new() }));
+        audio.send((t0 + Duration::from_secs(20), vec![0.0; 1600])).await.unwrap();
+        next_json(&mut server).await;
+        say(&mut server, json!({"type": "session.output_transcript.delta", "delta": "One. Two"})).await;
+
+        let mut out = Vec::new();
+        while let Ok(Some(event)) = timeout(Duration::from_secs(2), events.recv()).await {
+            out.push(event);
+        }
+        assert_eq!(finals(&out), [("Uno.", "One."), ("Dos", "Two")], "the open line is finished first");
+        assert!(out.iter().any(|e| matches!(e, ProviderEvent::Warning(w) if w.contains("OpenAI translation fell 20 s behind"))), "{out:?}");
+        assert_eq!(out.last(), Some(&ProviderEvent::Reconnect));
     }
 
     #[tokio::test]
