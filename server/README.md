@@ -21,6 +21,16 @@ A speech service without a key answers 502 `upstream_unavailable`. The server ma
 
 The server speaks plain HTTP. In production, put it behind a host that adds HTTPS, and set `HOST=0.0.0.0`.
 
+## Local app testing
+
+For local app testing, run `../scripts/dev.sh` from this folder (or `./scripts/dev.sh`
+from the repo root). It loads the repo-root `.env`, creates a private account and
+database in `.dev/`, and opens the Debug app signed in. No Google or Polar setup is
+needed. Use `--server-only` for just the local server. The dev entry point always
+binds `127.0.0.1:8787` and ignores `HOST`, `PORT`, `DOOT_DB`, Google, and Polar settings.
+Normal `bun run start` and the admin commands keep their existing configuration.
+Real speech calls still cost money. See **Local app development** in the root README.
+
 ## Accounts
 
 A user signs in with Google and buys a plan with Polar (see the next sections). The operator can also give an account a free plan with the admin commands, on the machine that holds the database, and make a token without a sign-in:

@@ -7,6 +7,54 @@ import XCTest
 /// Checks sign-in, the account answer, and the account state without a network or the real Keychain.
 @MainActor
 final class AccountTests: XCTestCase {
+  #if DEBUG
+  /// Creates private throwaway credentials. Tests never read the developer's real Keychain.
+  private func developmentTokenFile() throws -> URL {
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+      attributes: [.posixPermissions: 0o700])
+    addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+    return directory.appending(path: "token")
+  }
+
+  func testDevelopmentCredentialsReadSaveAndSignOutThroughTheTokenFile() throws {
+    let file = try developmentTokenFile()
+    let services = AccountServices.development(tokenFile: file)
+    XCTAssertEqual(services.client.base.absoluteString, "http://127.0.0.1:8787")
+    XCTAssertEqual(try services.readToken(), "")
+    try services.saveToken("doot_local_test")
+    XCTAssertEqual(try services.readToken(), "doot_local_test")
+    let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+    XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+    try services.saveToken("")
+    XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    XCTAssertEqual(try services.readToken(), "")
+  }
+
+  func testDevelopmentCredentialsRejectRemoteServersAndMalformedTokens() throws {
+    let file = try developmentTokenFile()
+    try Data("doot_local_test".utf8).write(to: file)
+    for address in ["https://relay.example.com", "http://localhost:9999", "http://localhost.evil:8787", "http://user@localhost:8787"] {
+      let services = AccountServices.development(tokenFile: file, base: try XCTUnwrap(URL(string: address)))
+      XCTAssertThrowsError(try services.readToken(), address)
+      XCTAssertThrowsError(try services.saveToken(""), address)
+    }
+    XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+    try Data("doot_bad token\n".utf8).write(to: file)
+    XCTAssertThrowsError(try AccountServices.development(tokenFile: file).readToken())
+  }
+
+  func testDevelopmentSignInExplainsHowToRestoreTheLocalAccount() async throws {
+    let services = AccountServices.development(tokenFile: try developmentTokenFile())
+    do {
+      _ = try await services.webSignIn(try XCTUnwrap(URL(string: "http://localhost:8787")))
+      XCTFail("The local account must not open Google sign-in.")
+    } catch {
+      XCTAssertTrue(error.localizedDescription.contains("restart scripts/dev.sh"))
+    }
+  }
+  #endif
+
   private func until(_ what: String, _ condition: () -> Bool) async throws {
     let deadline = Date().addingTimeInterval(3)
     while !condition() {

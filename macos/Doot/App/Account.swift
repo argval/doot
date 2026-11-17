@@ -279,9 +279,47 @@ struct AccountServices {
   var openLink: @MainActor (URL) -> Void = { NSWorkspace.shared.open($0) }
 
   @MainActor static var live: AccountServices {
+    #if DEBUG
+    if let path = ProcessInfo.processInfo.environment["DOOT_DEV_TOKEN_FILE"] {
+      return development(tokenFile: URL(fileURLWithPath: path))
+    }
+    #endif
     let session = WebSignIn()
     return AccountServices(webSignIn: { try await session.start($0) })
   }
+
+  #if DEBUG
+  /// Uses a local token file only in Debug builds. Sign out clears it without touching the Keychain.
+  @MainActor static func development(tokenFile: URL, base: URL = AccountClient.defaultBase) -> AccountServices {
+    let local = base.scheme == "http" && ["localhost", "127.0.0.1"].contains(base.host ?? "")
+      && base.port == 8787 && base.user == nil && base.password == nil
+      && ["", "/"].contains(base.path) && base.query == nil && base.fragment == nil
+    var services = AccountServices(webSignIn: { _ in
+      throw AccountError.failed("To sign in to the local test account again, restart scripts/dev.sh.")
+    })
+    // Match the dev server's IPv4 listener, even when the build setting uses localhost.
+    services.client.base = URL(string: "http://127.0.0.1:8787")!
+    services.readToken = {
+      guard local else { throw AccountError.failed("Local test sign-in requires http://localhost:8787.") }
+      guard FileManager.default.fileExists(atPath: tokenFile.path) else { return "" }
+      let token = try String(contentsOf: tokenFile, encoding: .utf8)
+      guard token.hasPrefix("doot_"), !token.contains(where: { $0.isWhitespace || $0.isNewline }) else {
+        throw AccountError.failed("The local test token is invalid. Restart scripts/dev.sh.")
+      }
+      return token
+    }
+    services.saveToken = { token in
+      guard local else { throw AccountError.failed("Local test sign-in requires http://localhost:8787.") }
+      if token.isEmpty {
+        if FileManager.default.fileExists(atPath: tokenFile.path) { try FileManager.default.removeItem(at: tokenFile) }
+      } else {
+        try Data(token.utf8).write(to: tokenFile, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tokenFile.path)
+      }
+    }
+    return services
+  }
+  #endif
 }
 
 /// Runs `ASWebAuthenticationSession` with the `doot` callback scheme. It keeps the session alive until it ends.
