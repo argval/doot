@@ -12,6 +12,55 @@ Live captions and translation for whatever plays on your Mac. The Swift app capt
 2. `cp .env.example .env` and fill in `GEMINI_API_KEY` (and `SARVAM_API_KEY` for the Sarvam CLI and live tests). `.env` is git-ignored. Only the CLI and the development tests read it. The app does not use provider keys: cloud captions in the app need a Doot account (see [Doot account](#doot-account)).
 3. `./scripts/make-testdata.sh` regenerates the test clips in `testdata/` (macOS `say`; the speech is synthetic, so latency and accuracy numbers are optimistic).
 
+## Local app development
+
+To test cloud captions on this Mac without setting up Google sign-in or payments:
+
+```sh
+./scripts/dev.sh                 # build Rust and Swift, start the server, and open Doot
+./scripts/dev.sh --skip-core     # after Swift-only edits
+./scripts/dev.sh --skip-build    # reopen the existing Debug app
+./scripts/dev.sh --server-only   # run only the local account server
+```
+
+Use the repo-root `.env` from Setup above. Set at least one of `GEMINI_API_KEY`,
+`SARVAM_API_KEY`, or `OPENAI_API_KEY`, then choose that service under
+**Settings → Setup → Advanced → Speech**. The command lists the services with a key
+and fails clearly if none are set. Provider keys stay in the server process.
+
+The command starts the real relay at `http://127.0.0.1:8787` and signs the Debug app
+in as `dev@example.test`. This local account gets a free Beta plan with 300 test
+minutes, reset each time the command starts. Google and Polar are disabled.
+The server checks the account before it launches the app; this makes no provider call.
+Starting captions, importing audio, or learning names calls real providers and can cost money.
+Choose **All System Audio**, play some speech on the Mac, and start captions.
+Allow macOS audio capture if it asks. This setup does not bypass audio permissions.
+
+Keep the terminal open. Quit Doot or press **Ctrl+C** to stop this dev session.
+The private, ignored `.dev/` folder holds the dev database, a temporary session
+token, and `app.log`. Server messages appear in the terminal. The command never
+prints the token. Shutdown revokes and removes it. Signing out in the app also
+revokes it; restart the command to sign in again.
+
+The Debug app reads the token only when the launcher supplies `DOOT_DEV_TOKEN_FILE`
+and its server URL is local. Release builds ignore that setting. The normal account
+database and login Keychain are untouched. The app still uses its existing preferences
+and caption History. Quit any other Doot instance before running this command.
+If port 8787 is occupied, the command fails instead of using the other process.
+
+The default command needs the Mac build tools listed below, plus Bun 1.4 or later.
+No new dependency is needed. `--skip-core` requires a previous full build;
+`--skip-build` requires a current Debug app. The offline checks remain:
+
+```sh
+./scripts/test-server.sh         # server type check and tests, including dev account setup
+./scripts/test-macos.sh          # build and Swift tests; no paid calls without --live
+./scripts/test.sh                # Rust lint and unit tests
+```
+
+This is a local environment for real cloud captions. The offline unit tests use
+fake services; the app itself still needs a real speech service for cloud captions.
+
 ## Run the CLI
 
 ```sh
