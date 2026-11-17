@@ -4,6 +4,7 @@
 
 pub mod audio;
 pub mod captions;
+pub mod cascade;
 pub mod config;
 pub mod context;
 pub mod engine;

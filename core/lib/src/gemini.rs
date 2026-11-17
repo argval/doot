@@ -11,7 +11,7 @@ use crate::context::Learned;
 use crate::lag::{self, TranslationLag, sentences};
 use crate::provider::{ProviderConnection, ProviderError, ProviderEvent, SpeechProvider, Timed};
 use crate::relay;
-use crate::text::{append_committed, drop_source_leaks, merge_streaming, normalize, split_sentence, text_after_committed};
+use crate::text::{append_committed, drop_source_leaks, merge_streaming, normalize, snapshot_after_committed, split_sentence, text_after_committed};
 use data_encoding::BASE64;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -332,6 +332,9 @@ enum Server {
 fn on_server(message: &Value, turn: &mut Turn, resume: &Mutex<Option<String>>) -> Server {
     turn.stall.on_server_message();
     tracing::trace!(%message, "server message");
+    if message["voiceActivity"]["type"] == "ACTIVITY_END" && let Some(activity) = &mut turn.activity {
+        activity.end_confirmed();
+    }
     if let Some(update) = message.get("sessionResumptionUpdate") {
         let handle = update["newHandle"].as_str().filter(|_| turn.target.is_some() && update["resumable"] == true);
         *lock(resume) = handle.map(str::to_owned);
@@ -374,7 +377,7 @@ async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sen
             let out = tokio::select! {
                 frame = audio.recv() => {
                     let Some(frame) = frame else {
-                        if turn.is_open() {
+                        if turn.is_open() || turn.activity.as_ref().is_some_and(Activity::pending) {
                             end_audio(&mut sink, &mut stream, &mut turn, &events, &resume, &mut renew_at).await;
                         }
                         break End::Stopped;
@@ -404,7 +407,15 @@ async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sen
                         None => break End::Lost(frame.map(|f| format!("{} {}", u16::from(f.code), f.reason))),
                     },
                     Some(Ok(message)) => match json_of(&message).map(|m| on_server(&m, &mut turn, &resume)) {
-                        Some(Server::Events(out)) => out,
+                        Some(Server::Events(mut out)) => {
+                            // Speech held while the service closed the last activity goes out now.
+                            let held = turn.activity.as_mut().map(|a| a.released()).unwrap_or_default();
+                            match send_marks(&mut sink, &mut turn, held).await {
+                                Ok(more) => out.extend(more),
+                                Err(lost) => break lost,
+                            }
+                            out
+                        }
                         Some(Server::Failed(message)) => break End::Lost(Some(message)),
                         Some(Server::GoAway(left)) => {
                             tracing::info!(?left, "Gemini announced a disconnect");
@@ -455,7 +466,8 @@ async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sen
 async fn end_audio(sink: &mut Sink, stream: &mut Stream, turn: &mut Turn, events: &mpsc::Sender<ProviderEvent>, resume: &Mutex<Option<String>>, renew_at: &mut Option<Instant>) {
     let _ = timeout(FLUSH_CAP, async {
         if let Some(activity) = &mut turn.activity {
-            if activity.close() && sink.send(Message::Text(ACTIVITY_END.into())).await.is_err() {
+            let marks = activity.finish();
+            if send_marks(sink, turn, marks).await.is_err() {
                 return;
             }
         } else if turn.is_open() {
@@ -471,27 +483,45 @@ async fn end_audio(sink: &mut Sink, stream: &mut Stream, turn: &mut Turn, events
                 return;
             }
         }
-        if !turn.is_open() {
+        if !turn.is_open() && !turn.activity.as_ref().is_some_and(Activity::pending) {
             return;
         }
-        let mut quiet = Instant::now() + CAPTION_QUIET;
+        let wait = if turn.activity.as_ref().is_some_and(Activity::pending) { END_CONFIRM_WAIT } else { CAPTION_QUIET };
+        let mut quiet = Instant::now() + wait;
         loop {
             let message = tokio::select! {
                 message = stream.next() => message,
-                _ = sleep_until(quiet) => return,
+                _ = sleep_until(quiet) => {
+                    let Some(activity) = turn.activity.as_mut().filter(|activity| activity.held_speech) else { return };
+                    tracing::warn!("Gemini did not confirm the end of speech during Stop; flushing held speech");
+                    activity.end_confirmed();
+                    let marks = activity.finish();
+                    if send_marks(sink, turn, marks).await.is_err() { return; }
+                    quiet = Instant::now() + CAPTION_QUIET;
+                    continue;
+                },
             };
             let Some(Ok(message)) = message else { return };
             match json_of(&message).map(|m| on_server(&m, turn, resume)) {
-                Some(Server::Events(out)) if !out.is_empty() => {
+                Some(Server::Events(out)) => {
+                    let changed = !out.is_empty();
                     for event in out {
                         if events.send(event).await.is_err() {
                             return;
                         }
                     }
-                    if !turn.is_open() {
+                    let marks = turn.activity.as_mut().map(Activity::finish).unwrap_or_default();
+                    let sent_audio = marks.iter().any(|mark| matches!(mark, Mark::Audio(_)));
+                    if send_marks(sink, turn, marks).await.is_err() {
+                        return;
+                    }
+                    let buffered = turn.activity.as_ref().is_some_and(|activity| activity.held_speech);
+                    if !turn.is_open() && !buffered && !sent_audio && changed {
                         return; // the turn completed
                     }
-                    quiet = Instant::now() + CAPTION_QUIET;
+                    if changed || sent_audio {
+                        quiet = Instant::now() + if buffered || sent_audio { END_CONFIRM_WAIT } else { CAPTION_QUIET };
+                    }
                 }
                 Some(Server::GoAway(left)) => _ = renew_at.get_or_insert(Instant::now() + left.saturating_sub(GO_AWAY_LEAD)),
                 Some(Server::Failed(_)) => return,
@@ -505,8 +535,14 @@ async fn end_audio(sink: &mut Sink, stream: &mut Stream, turn: &mut Turn, events
 /// Sends one audio frame, with Transcribe Live's activity marks around it.
 async fn send(sink: &mut Sink, turn: &mut Turn, frame: Timed) -> Result<Vec<ProviderEvent>, End> {
     let Some(activity) = &mut turn.activity else { return send_audio(sink, turn, frame).await };
+    let marks = activity.plan(frame);
+    send_marks(sink, turn, marks).await
+}
+
+/// Sends activity marks and audio in order.
+async fn send_marks(sink: &mut Sink, turn: &mut Turn, marks: Vec<Mark>) -> Result<Vec<ProviderEvent>, End> {
     let mut out = Vec::new();
-    for item in activity.plan(frame) {
+    for item in marks {
         match item {
             Mark::Start => send_text(sink, ACTIVITY_START.into()).await?,
             Mark::End => send_text(sink, ACTIVITY_END.into()).await?,
@@ -577,37 +613,63 @@ pub(crate) enum Mark {
 /// Transcribe Live (and OpenAI transcription): the core marks speech, because Gemini's own
 /// detection cut mid-sentence live and never transcribed the audio between its cuts.
 /// Loud audio opens an activity; `SILENCE_MS` of quiet or the length caps close it.
+#[derive(Default, PartialEq, Eq)]
+enum ActivityPhase {
+    #[default]
+    Idle,
+    Streaming,
+    WaitingForEnd,
+}
+
 #[derive(Default)]
 pub(crate) struct Activity {
-    open: bool,
+    phase: ActivityPhase,
     length: Duration,
     quiet: Duration,
-    /// Quiet audio held back while closed, so a soft first sound is inside the next activity.
+    /// Audio held back while closed: quiet audio, so a soft first sound is inside the next
+    /// activity, and (with `wait_for_end`) speech until the service confirms the last end.
     preroll: VecDeque<Timed>,
     preroll_length: Duration,
+    /// Gemini: live (2026-11-17) it ignored a start sent ~0.1 s after an end, before it confirmed
+    /// that end ~0.9 s later, and transcribed nothing until a reconnect. So speech waits for `end_confirmed`.
+    wait_for_end: bool,
+    /// Loud audio is among the held frames.
+    held_speech: bool,
+}
+
+/// Longest wait for the service to confirm an end; then the held speech starts an activity anyway.
+const END_CONFIRM_WAIT: Duration = Duration::from_secs(2);
+
+fn frame_length(frame: &Timed) -> Duration {
+    Duration::from_secs_f64(frame.1.len() as f64 / f64::from(SAMPLE_RATE))
 }
 
 impl Activity {
+    /// For a service that confirms each end (Gemini's `voiceActivity` `ACTIVITY_END`).
+    pub(crate) fn confirmed() -> Self {
+        Self { wait_for_end: true, ..Self::default() }
+    }
+
     /// The messages for one frame, in send order.
     pub(crate) fn plan(&mut self, frame: Timed) -> Vec<Mark> {
-        let length = Duration::from_secs_f64(frame.1.len() as f64 / f64::from(SAMPLE_RATE));
+        let length = frame_length(&frame);
         let loud = rms(&frame.1) >= AUDIBLE_RMS;
         let mut out = Vec::new();
-        if !self.open {
-            if !loud {
+        if self.phase != ActivityPhase::Streaming {
+            if !loud || self.phase == ActivityPhase::WaitingForEnd {
+                self.held_speech |= loud;
                 self.preroll.push_back(frame);
                 self.preroll_length += length;
-                // Older quiet audio goes out outside any activity.
-                while self.preroll_length > Duration::from_millis(PREFIX_PADDING_MS.into()) && let Some(old) = self.preroll.pop_front() {
-                    self.preroll_length -= Duration::from_secs_f64(old.1.len() as f64 / f64::from(SAMPLE_RATE));
-                    out.push(Mark::Audio(old));
+                if self.phase != ActivityPhase::WaitingForEnd {
+                    out.extend(self.trim_preroll());
+                } else if self.preroll_length >= END_CONFIRM_WAIT {
+                    tracing::warn!("Gemini did not confirm the end of speech; starting the next anyway");
+                    self.phase = ActivityPhase::Idle;
+                    out.extend(self.release());
                 }
                 return out;
             }
-            let preroll = take(&mut self.preroll);
-            *self = Self { open: true, ..Self::default() };
-            out.push(Mark::Start);
-            out.extend(preroll.into_iter().map(Mark::Audio));
+            out.extend(self.start());
         }
         out.push(Mark::Audio(frame));
         self.length += length;
@@ -616,16 +678,66 @@ impl Activity {
             || (self.length >= ACTIVITY_SOFT_MAX && !loud)
             || self.length >= ACTIVITY_HARD_MAX;
         if ended {
-            self.open = false;
+            self.phase = if self.wait_for_end { ActivityPhase::WaitingForEnd } else { ActivityPhase::Idle };
             out.push(Mark::End);
         }
         out
     }
 
-    /// Pause or Stop. True when an activity was open and needs its end mark.
-    /// Held-back quiet audio is dropped.
+    /// The service confirmed the last end, so `released` can start the next activity.
+    pub(crate) fn end_confirmed(&mut self) {
+        if self.phase == ActivityPhase::WaitingForEnd {
+            self.phase = ActivityPhase::Idle;
+        }
+    }
+
+    /// Speech held while waiting for the end to be confirmed, now in a new activity. Empty while
+    /// still waiting or when nothing loud was held.
+    pub(crate) fn released(&mut self) -> Vec<Mark> {
+        if self.phase == ActivityPhase::WaitingForEnd || !self.held_speech { Vec::new() } else { self.release() }
+    }
+
+    /// Starts an activity with the held audio, or, with no speech held, sends older quiet audio
+    /// outside any activity.
+    fn release(&mut self) -> Vec<Mark> {
+        if self.held_speech { self.start() } else { self.trim_preroll() }
+    }
+
+    fn start(&mut self) -> Vec<Mark> {
+        let (preroll, length) = (take(&mut self.preroll), self.preroll_length);
+        *self = Self { phase: ActivityPhase::Streaming, length, wait_for_end: self.wait_for_end, ..Self::default() };
+        std::iter::once(Mark::Start).chain(preroll.into_iter().map(Mark::Audio)).collect()
+    }
+
+    /// Keeps the last `PREFIX_PADDING_MS` of held quiet audio; older audio goes out outside any activity.
+    fn trim_preroll(&mut self) -> Vec<Mark> {
+        let mut out = Vec::new();
+        while self.preroll_length > Duration::from_millis(PREFIX_PADDING_MS.into()) && let Some(old) = self.preroll.pop_front() {
+            self.preroll_length -= frame_length(&old);
+            out.push(Mark::Audio(old));
+        }
+        out
+    }
+
+    /// Pause or Stop for Gemini: send held speech once its preceding end is confirmed, then end it.
+    fn finish(&mut self) -> Vec<Mark> {
+        let mut marks = self.released();
+        if self.phase == ActivityPhase::Streaming {
+            self.phase = ActivityPhase::WaitingForEnd;
+            marks.push(Mark::End);
+        }
+        marks
+    }
+
+    fn pending(&self) -> bool {
+        self.phase != ActivityPhase::Idle || self.held_speech
+    }
+
+    /// OpenAI pause or Stop. True when an activity was open and needs its end mark.
     pub(crate) fn close(&mut self) -> bool {
-        take(self).open
+        let open = self.phase == ActivityPhase::Streaming;
+        *self = Self { wait_for_end: self.wait_for_end, ..Self::default() };
+        open
     }
 }
 
@@ -722,7 +834,7 @@ impl Turn {
             stall: Stall { translating: target.is_some(), ..Stall::default() },
             replay: Unanswered::default(),
             sent: Arc::default(),
-            activity: target.is_none().then(Activity::default),
+            activity: target.is_none().then(Activity::confirmed),
             lag: TranslationLag::default(),
             behind: None,
         }
@@ -765,10 +877,10 @@ impl Turn {
     /// and it can re-space earlier words ("are going" → "aregoing"), so it replaces
     /// the caption. A word-level merge would append it and show the text twice.
     fn on_input(&mut self, text: &str, is_final: bool, out: &mut Vec<ProviderEvent>) {
-        let relative = text_after_committed(text, &self.committed_source);
         let snapshot = is_final || self.target.is_none();
+        let relative = if snapshot { snapshot_after_committed(text, &self.committed_source) } else { text_after_committed(text, &self.committed_source) };
         let merged = if snapshot || relative.is_empty() { relative } else { merge_streaming(&self.source, &relative, true, false) };
-        if !merged.is_empty() && merged != self.source {
+        if (snapshot || !merged.is_empty()) && merged != self.source {
             self.source = merged;
             if self.target.is_some() {
                 self.stall.untranslated = true;
@@ -1369,6 +1481,85 @@ pub(crate) mod tests {
         assert_eq!(events.recv().await, Some(partial("Hola a todos.", "")));
         assert_eq!(finals(&[events.recv().await.unwrap()]), vec![("Hola a todos.", "")], "the last words arrive after the end mark");
         assert_eq!(events.recv().await, None);
+    }
+
+    #[test]
+    fn transcribe_live_waits_for_a_standalone_end_confirmation_without_losing_audio() {
+        let mut turn = Turn::new("es", None);
+        let frame = |ms| (Instant::now(), vec![0.1; ms * SAMPLE_RATE as usize / 1000]);
+        let activity = turn.activity.as_mut().unwrap();
+        assert!(matches!(activity.plan(frame(30_000)).last(), Some(Mark::End)));
+        assert!(activity.plan(frame(100)).is_empty());
+        assert!(activity.released().is_empty(), "speech must wait for confirmation");
+        on_server(&json!({"voiceActivity": {"type": "ACTIVITY_END"}}), &mut turn, &Mutex::new(None));
+        let held = turn.activity.as_mut().unwrap().released();
+        assert!(matches!(held.first(), Some(Mark::Start)));
+        assert!(matches!(held.get(1), Some(Mark::Audio((_, samples))) if samples.len() == 1600));
+        assert!(turn.activity.as_mut().unwrap().released().is_empty(), "held audio is sent only once");
+    }
+
+    #[test]
+    fn transcribe_live_bounds_the_confirmation_wait_and_ignores_a_late_confirmation() {
+        let mut activity = Activity::confirmed();
+        activity.plan((Instant::now(), vec![0.1; 30 * SAMPLE_RATE as usize]));
+        for _ in 0..39 {
+            assert!(activity.plan((Instant::now(), vec![0.2; 800])).is_empty());
+        }
+        let released = activity.plan((Instant::now(), vec![0.2; 800]));
+        assert!(matches!(released.first(), Some(Mark::Start)));
+        let sent: usize = released.iter().filter_map(|mark| match mark { Mark::Audio((_, samples)) => Some(samples.len()), _ => None }).sum();
+        assert_eq!(sent, 2 * SAMPLE_RATE as usize, "the timeout keeps every held frame");
+        activity.end_confirmed();
+        assert!(matches!(activity.plan((Instant::now(), vec![0.2; 800])).as_slice(), [Mark::Audio(_)]), "a late confirmation must not start a third activity");
+    }
+
+    #[test]
+    fn transcribe_live_final_corrections_do_not_repeat_committed_words_or_keep_a_retracted_tail() {
+        for (final_text, expected) in [("We saw the goalkeeper. Then he dives.", vec![("Then he dives.", "")]), ("We saw the keeper.", vec![])] {
+            let mut turn = Turn::new("en", None);
+            let t0 = Instant::now();
+            turn.on_audio(t0, 2 * SAMPLE_RATE as usize);
+            turn.on_content(&json!({"interimInputTranscription": {"text": "We saw the keeper. Extra words"}}));
+            assert_eq!(finals(&turn.on_audio(t0 + Duration::from_secs(2), 3 * SAMPLE_RATE as usize)), [("We saw the keeper.", "")]);
+            let final_events = turn.on_content(&json!({"inputTranscription": {"text": final_text}}));
+            assert_eq!(finals(&final_events), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn transcribe_live_stop_keeps_speech_buffered_after_a_length_cut() {
+        timeout(Duration::from_secs(2), async {
+            let (endpoint, mut sockets) = fake_service().await;
+            let config = EngineConfig::new("es", None, Secret::new("secret-key"));
+            let gemini = Arc::new(GeminiLive { endpoint, ..live(&config, "") });
+            let connecting = tokio::spawn(async move { gemini.connect().await });
+            let mut server = sockets.recv().await.unwrap();
+            next_json(&mut server).await;
+            say(&mut server, json!({"setupComplete": {}})).await;
+            let ProviderConnection { audio, mut events } = connecting.await.unwrap().unwrap();
+            for index in 0..6 {
+                audio.send((Instant::now(), vec![0.1; 5 * SAMPLE_RATE as usize])).await.unwrap();
+                if index == 0 {
+                    assert_eq!(next_json(&mut server).await, json!({"realtimeInput": {"activityStart": {}}}));
+                }
+                assert_eq!(audio_samples(&mut server).await, 5 * SAMPLE_RATE as usize);
+                say(&mut server, json!({"serverContent": {"interimInputTranscription": {"text": format!("Antes {index}")}}})).await;
+                assert_eq!(events.recv().await, Some(partial(&format!("Antes {index}"), "")));
+            }
+            assert_eq!(next_json(&mut server).await, json!({"realtimeInput": {"activityEnd": {}}}));
+            audio.send((Instant::now(), vec![0.2; 800])).await.unwrap();
+            drop(audio);
+            say(&mut server, json!({"serverContent": {"inputTranscription": {"text": "Antes."}}})).await;
+            say(&mut server, json!({"serverContent": {}, "voiceActivity": {"type": "ACTIVITY_END"}})).await;
+            assert_eq!(next_json(&mut server).await, json!({"realtimeInput": {"activityStart": {}}}));
+            assert_eq!(audio_samples(&mut server).await, 800, "Stop must send the held speech");
+            assert_eq!(next_json(&mut server).await, json!({"realtimeInput": {"activityEnd": {}}}));
+            say(&mut server, json!({"serverContent": {"inputTranscription": {"text": "Después."}}})).await;
+            say(&mut server, json!({"voiceActivity": {"type": "ACTIVITY_END"}})).await;
+            let mut seen = Vec::new();
+            while let Some(event) = events.recv().await { seen.push(event); }
+            assert_eq!(finals(&seen), [("Antes.", ""), ("Después.", "")]);
+        }).await.expect("Stop did not finish the buffered activity");
     }
 
     #[tokio::test]

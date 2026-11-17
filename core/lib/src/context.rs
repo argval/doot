@@ -391,7 +391,7 @@ fn parse_reply(text: &str, lines: &[String], glossary: &[String]) -> Option<Pars
 }
 
 /// Removes a surrounding ```json fence, if there is one.
-fn strip_fence(text: &str) -> &str {
+pub(crate) fn strip_fence(text: &str) -> &str {
     let text = text.trim();
     let Some(inner) = text.strip_prefix("```").and_then(|rest| rest.strip_suffix("```")) else { return text };
     let inner = inner.trim_start();
