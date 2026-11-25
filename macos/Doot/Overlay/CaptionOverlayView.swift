@@ -18,6 +18,7 @@ struct CaptionOverlayView: View {
     @State private var pointerInside = false
     @State private var sourceLanguageOpen = false
     @State private var targetLanguageOpen = false
+    @State private var dropTargeted = false
 
     private var popupOpen: Bool {
         Self.popupMenuOpen || sourceLanguageOpen || targetLanguageOpen
@@ -36,6 +37,23 @@ struct CaptionOverlayView: View {
     private var fill: Double {
         OverlayAppearance.fill(idleOpacity: model.preferences.idleOpacity, revealed: revealed,
                                reduceTransparency: reduceTransparency, increaseContrast: contrast == .increased)
+    }
+
+    /// Covers the caption plate while a file or link is dragged over it (ported from doot-legacy).
+    private var dropHint: some View {
+        let shape = RoundedRectangle(cornerRadius: CGFloat(OverlayMetrics.cornerRadius), style: .continuous)
+        return shape.fill(DootStyle.charcoal)
+            .overlay { shape.strokeBorder(DootStyle.accent, lineWidth: 2) }
+            .overlay {
+                Label("Drop audio, video, or a link to make captions", systemImage: "arrow.down.doc")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(DootStyle.ink)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .padding(.horizontal, 16)
+            }
+            .allowsHitTesting(false)
+            .accessibilityElement(children: .combine)
     }
 
     var body: some View {
@@ -59,6 +77,7 @@ struct CaptionOverlayView: View {
                 .background(OverlayDragRegion())
                 .background(OverlayGlass(fill: fill))
                 .clipShape(RoundedRectangle(cornerRadius: CGFloat(OverlayMetrics.cornerRadius), style: .continuous))
+                .overlay { if dropTargeted { dropHint } }
                 .overlay(alignment: .bottomTrailing) {
                     OverlayResizeHandle()
                         .frame(width: OverlayMetrics.resizeHandle, height: OverlayMetrics.resizeHandle)
@@ -71,7 +90,9 @@ struct CaptionOverlayView: View {
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: showsChrome)
         .onHover { pointerInside = $0 }
-        .dropDestination(for: URL.self) { urls, _ in model.importDroppedFiles(urls) }
+        .dropDestination(for: URL.self) { urls, _ in
+            model.importDroppedFiles(urls)
+        } isTargeted: { dropTargeted = $0 }
         .onChange(of: model.languagesLocked) { _, locked in
             if locked {
                 sourceLanguageOpen = false
