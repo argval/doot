@@ -364,7 +364,15 @@ export function createServer(options: ServerOptions) {
     async fetch(request, server) {
       const url = new URL(request.url);
       const path = url.pathname;
-      if (path === "/healthz") return new Response("ok");
+      if (path === "/healthz") {
+        try {
+          db.ping();
+          return new Response("ok");
+        } catch (error) {
+          console.error(`healthz: the database does not answer: ${error instanceof Error ? error.message : "unknown error"}`);
+          return new Response("database unavailable", { status: 503 });
+        }
+      }
 
       const liveMatch = /^\/v1\/live\/([a-z]+)(\/.*)?$/.exec(path);
       if (liveMatch?.[1] && isRoute(liveMatch[1]) && request.method === "GET") return live(request, server, url, liveMatch[1], liveMatch[2] ?? "");

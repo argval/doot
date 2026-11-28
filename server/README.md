@@ -21,6 +21,29 @@ A speech service without a key answers 502 `upstream_unavailable`. The server ma
 
 The server speaks plain HTTP. In production, put it behind a host that adds HTTPS, and set `HOST=0.0.0.0`.
 
+## Run it in a container
+
+`Dockerfile` in this folder builds the server on `oven/bun:1.4.4-slim`. It runs as the image's non-root user, keeps the database on the `/data` volume, and listens on `0.0.0.0:8787`.
+
+```sh
+docker build -t doot-server .
+docker run -d --name doot -p 8787:8787 -v doot-data:/data --env-file .env doot-server
+```
+
+The image does not contain `.env`; pass the settings as environment variables, as above. `docker stop` sends SIGTERM, so open live sessions save their usage before the process exits. The container health check calls `/healthz`, which answers 503 when the database does not answer. The container speaks plain HTTP: put it behind a host or proxy that adds HTTPS, and set `PUBLIC_URL` to that `https` address.
+
+Run the admin commands in the container, for example `docker exec doot bun run admin show you@example.com`.
+
+## Backups
+
+The whole state is one SQLite file. Copy it while the server runs with:
+
+```sh
+bun run admin backup /path/to/doot-2026-11-28.sqlite         # or: docker exec doot bun run admin backup /data/backup.sqlite
+```
+
+This uses SQLite's `VACUUM INTO`, so the copy is consistent even during writes. A backup never replaces a file: choose a new path each time. Do not copy `doot.sqlite` with `cp` while the server runs, because recent writes are in `doot.sqlite-wal`. To restore, stop the server and put the backup in place of `doot.sqlite` (remove the old `-wal` and `-shm` files).
+
 ## Local app testing
 
 For local app testing, run `../scripts/dev.sh` from this folder (or `./scripts/dev.sh`
@@ -112,6 +135,7 @@ The tests start a fake provider on a local port. They make no call to a real ser
 
 ## Known limits
 
+- **Backups are manual.** `bun run admin backup` makes a copy; nothing runs it on a schedule yet.
 - **One process.** The live sessions, the call limits, and the sign-ins that wait are in memory. SQLite is one file. This is enough for hundreds of users. More than one server needs a shared store.
 - **No database migrations.** The tables are created if they are missing. The first change to a table after launch needs a migration step. A `doot.sqlite` from before payments has no `billing_id` column: delete it (there are no real users yet).
 - **A crash loses up to 15 seconds of usage** for each open session, because usage is saved at that interval.
