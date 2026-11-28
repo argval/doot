@@ -11,7 +11,8 @@ const USAGE = `Usage:
                                                           Plans: ${Object.keys(PLANS).join(", ")}. --minutes replaces the plan's minutes.
   bun run admin revoke <email>                            End the plan now.
   bun run admin token <email>                             Print a new session token. It is shown once.
-  bun run admin show <email>                              Show the plan and the usage of this period.`;
+  bun run admin show <email>                              Show the plan and the usage of this period.
+  bun run admin backup <path>                             Copy the whole database to a new file. Safe while the server runs.`;
 
 function fail(message: string): never {
   console.error(message);
@@ -27,6 +28,17 @@ function positive(name: string, value: string | undefined, fallback: number): nu
 
 const { positionals, values } = parseArgs({ args: Bun.argv.slice(2), allowPositionals: true, options: { days: { type: "string" }, minutes: { type: "string" } } });
 const [command, email, plan] = positionals;
+
+if (command === "backup") {
+  const target = positionals[1] ?? fail(USAGE);
+  if (await Bun.file(target).exists()) fail(`${target} exists. Choose a new path: a backup never replaces a file.`);
+  const source = openDb(Bun.env.DOOT_DB || "doot.sqlite");
+  source.backup(target);
+  source.close();
+  console.log(`Backup written to ${target}.`);
+  process.exit(0);
+}
+
 if (!command || !email || !email.includes("@")) fail(USAGE);
 
 const db = openDb(Bun.env.DOOT_DB || "doot.sqlite");
