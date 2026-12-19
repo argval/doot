@@ -143,6 +143,19 @@ export function openDb(path: string) {
       return row?.total ?? 0;
     },
 
+    /** Throws when the database cannot answer. The health check uses it. */
+    ping(): void {
+      db.query("SELECT 1").get();
+    },
+
+    /**
+     * Writes a consistent copy of the whole database to a new file, while the server runs.
+     * SQLite refuses a path that already exists, so a backup never replaces a file.
+     */
+    backup(path: string): void {
+      db.query("VACUUM INTO ?").run(path);
+    },
+
     close(): void {
       db.close();
     },

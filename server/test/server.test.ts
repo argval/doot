@@ -291,6 +291,29 @@ test("the database file holds no clear session token", () => {
   expect(dump).not.toContain(secret.slice(5));
 });
 
+test("the health check answers ok while the database works, and 503 when it does not", async () => {
+  expect(await (await get("/healthz", {})).text()).toBe("ok");
+  db.close();
+  const broken = await get("/healthz", {});
+  expect(broken.status).toBe(503);
+  db = openDb(":memory:");
+});
+
+test("a backup is a full copy, and it never replaces a file", () => {
+  const path = join(tmpdir(), `doot-backup-${crypto.randomUUID()}.sqlite`);
+  try {
+    db.backup(path);
+    const copy = openDb(path);
+    expect(copy.userByEmail("tester@example.com")?.id).toBe(userId);
+    expect(copy.subscription(userId)?.allowanceMs).toBe(60_000);
+    expect(copy.userForToken(token)?.id).toBe(userId);
+    copy.close();
+    expect(() => db.backup(path)).toThrow();
+  } finally {
+    for (const suffix of ["", "-wal", "-shm"]) rmSync(path + suffix, { force: true });
+  }
+});
+
 const NAMES = { systemInstruction: { parts: [{ text: "s" }] }, contents: [{ parts: [{ text: "p" }] }], generationConfig: { maxOutputTokens: 512 } };
 
 test("a text call reaches the provider unchanged with the real key, and the reply comes back", async () => {
