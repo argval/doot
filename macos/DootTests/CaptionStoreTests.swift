@@ -197,6 +197,162 @@ final class CaptionStoreTests: XCTestCase {
     XCTAssertTrue(store.lines[0].faded)
   }
 
+  func testSpeakerLayoutReplacesFinalizedRowAtomicallyWithDistinctRowIDsAndParentSegmentID() {
+    var store = CaptionStore()
+    store.accept(.sourceFinal(segment: 1, text: "Hola. ¿Todo bien?"))
+    store.accept(.translation(segment: 1, committed: "Hello. All good?", tentative: "", status: .final, revision: 2))
+
+    let accepted = store.accept(.speakerLayout(segment: 1, parts: [
+      HistorySegment(source: "Hola.", text: "Hello.", startMs: 0, endMs: 800, speaker: 1, overlapping: false),
+      HistorySegment(source: "¿Todo bien?", text: "All good?", startMs: 800, endMs: 1_600, speaker: 8, overlapping: false),
+    ]))
+    XCTAssertTrue(accepted)
+    XCTAssertEqual(store.lines.map(\.id), [1, 1], "Split rows keep the parent segment ID for timing.")
+    XCTAssertEqual(Set(store.lines.map(\.rowID)).count, 2, "Split rows have distinct SwiftUI identities.")
+    XCTAssertEqual(store.lines.map(\.sourceText), ["Hola.", "¿Todo bien?"])
+    XCTAssertEqual(store.lines.map(\.text), ["Hello.", "All good?"])
+    XCTAssertEqual(store.lines.map(\.speaker), [1, 8])
+    XCTAssertEqual(store.lines.map(\.speakerIdentity), [.confirmed(1), .confirmed(8)])
+    XCTAssertTrue(store.lines.allSatisfy { !$0.isLive && $0.translationFinal && $0.isLaidOut })
+  }
+
+  func testSpeakerLayoutPreservesArrivalOrderCapsToThreeRowsAndKeepsUpdatedAtAndFade() {
+    var store = CaptionStore()
+    store.accept(.sourceFinal(segment: 1, text: "First"))
+    store.accept(.sourceFinal(segment: 2, text: "Second A. Second B."))
+    let secondShown = store.lines[1].updatedAt
+    store.expire(now: secondShown.addingTimeInterval(10), translating: false, running: true)
+    XCTAssertTrue(store.lines[1].faded)
+    store.accept(.sourceFinal(segment: 3, text: "Third"))
+
+    Thread.sleep(forTimeInterval: 0.01)
+    XCTAssertTrue(store.accept(.speakerLayout(segment: 2, parts: [
+      HistorySegment(source: "", text: "Second A.", startMs: 1_000, endMs: 1_500, speaker: 2, overlapping: false),
+      HistorySegment(source: "", text: "Second B.", startMs: 1_500, endMs: 2_000, speaker: 4, overlapping: false),
+    ])))
+    XCTAssertEqual(store.lines.map(\.id), [2, 2, 3], "Segment 1 is evicted to keep the last 3 rows in arrival order.")
+    XCTAssertEqual(store.lines.map(\.text), ["Second A.", "Second B.", "Third"])
+    XCTAssertEqual(store.lines[0].updatedAt, secondShown)
+    XCTAssertEqual(store.lines[1].updatedAt, secondShown)
+    XCTAssertTrue(store.lines[0].faded)
+    XCTAssertTrue(store.lines[1].faded)
+    XCTAssertFalse(store.lines[2].faded)
+  }
+
+  func testSpeakerLayoutHandlesUntranslatedUnavailableAndTranslationOnlyParts() {
+    // 1. Transcription-only (source empty, text is transcript).
+    var transcriptStore = CaptionStore()
+    transcriptStore.accept(.sourceFinal(segment: 1, text: "One. Two."))
+    XCTAssertTrue(transcriptStore.accept(.speakerLayout(segment: 1, parts: [
+      HistorySegment(source: "", text: "One.", startMs: 0, endMs: 500, speaker: 1, overlapping: false),
+      HistorySegment(source: "", text: "Two.", startMs: 500, endMs: 1_000, speaker: 2, overlapping: false),
+    ])))
+    XCTAssertEqual(transcriptStore.lines.map(\.text), ["One.", "Two."])
+    XCTAssertEqual(transcriptStore.lines.map(\.sourceText), ["One.", "Two."])
+    XCTAssertTrue(transcriptStore.lines.allSatisfy { !$0.hasTranslation && $0.isSettled(translating: false, running: true) })
+
+    // 2. Translation unavailable (source present, text empty) settles on normal 10 s / 11 s timer.
+    var unavailableStore = CaptionStore()
+    unavailableStore.accept(.sourceFinal(segment: 1, text: "Uno. Dos."))
+    unavailableStore.accept(.translation(segment: 1, committed: "", tentative: "", status: .unavailable, revision: 1))
+    XCTAssertTrue(unavailableStore.accept(.speakerLayout(segment: 1, parts: [
+      HistorySegment(source: "Uno.", text: "", startMs: 0, endMs: 500, speaker: 3, overlapping: false),
+      HistorySegment(source: "Dos.", text: "", startMs: 500, endMs: 1_000, speaker: 4, overlapping: false),
+    ])))
+    XCTAssertEqual(unavailableStore.lines.map(\.text), ["Uno.", "Dos."])
+    XCTAssertTrue(unavailableStore.lines.allSatisfy { !$0.hasTranslation && $0.isSettled(translating: true, running: true) })
+    let shown = unavailableStore.lines[0].updatedAt
+    unavailableStore.expire(now: shown.addingTimeInterval(10), translating: true, running: true)
+    XCTAssertTrue(unavailableStore.lines.allSatisfy(\.faded))
+    unavailableStore.expire(now: shown.addingTimeInterval(11), translating: true, running: true)
+    XCTAssertTrue(unavailableStore.lines.isEmpty)
+
+    // 3. Translation without transcript (source empty, parent had final translation).
+    var translationOnlyStore = CaptionStore()
+    translationOnlyStore.accept(.sourceFinal(segment: 1, text: ""))
+    translationOnlyStore.accept(.translation(segment: 1, committed: "One. Two.", tentative: "", status: .final, revision: 1))
+    XCTAssertTrue(translationOnlyStore.accept(.speakerLayout(segment: 1, parts: [
+      HistorySegment(source: "", text: "One.", startMs: 0, endMs: 500, speaker: 5, overlapping: false),
+      HistorySegment(source: "", text: "Two.", startMs: 500, endMs: 1_000, speaker: 6, overlapping: false),
+    ])))
+    XCTAssertEqual(translationOnlyStore.lines.map(\.text), ["One.", "Two."])
+    XCTAssertEqual(translationOnlyStore.lines.map(\.sourceText), ["", ""])
+    XCTAssertTrue(translationOnlyStore.lines.allSatisfy { $0.translationFinal && $0.isSettled(translating: true, running: true) })
+  }
+
+  func testSpeakerLayoutMarksOverlappingOrUncertainAndNeverReopens() {
+    var store = CaptionStore()
+    store.accept(.sourceFinal(segment: 1, text: "Wait no—"))
+    XCTAssertTrue(store.accept(.speakerLayout(segment: 1, parts: [
+      HistorySegment(source: "", text: "Wait no—", startMs: 0, endMs: 900, speaker: 2, overlapping: true),
+    ])))
+    XCTAssertEqual(store.lines[0].speakerIdentity, .overlapping)
+    XCTAssertNil(store.lines[0].speaker, "Overlapping rows never also claim a confirmed single speaker.")
+    XCTAssertFalse(store.accept(.speakerLayout(segment: 1, parts: [
+      HistorySegment(source: "", text: "Wait no—", startMs: 0, endMs: 900, speaker: 1, overlapping: false),
+    ])), "Laid-out rows must never re-open.")
+    XCTAssertFalse(store.accept(.speaker(segment: 1, speaker: 1)))
+    XCTAssertFalse(store.accept(.translation(segment: 1, committed: "Late", tentative: "", status: .final, revision: 1)))
+
+    // Uncertain single row seals the layout too and suppresses duplicates after partial eviction.
+    store.accept(.sourceFinal(segment: 2, text: "Uncertain"))
+    XCTAssertTrue(store.accept(.speakerLayout(segment: 2, parts: [
+      HistorySegment(source: "", text: "Uncertain", startMs: 1_000, endMs: 1_500, speaker: nil, overlapping: false),
+    ])))
+    XCTAssertEqual(store.lines[1].speakerIdentity, .unknown)
+    XCTAssertTrue(store.lines[1].isLaidOut)
+    XCTAssertFalse(store.accept(.speakerLayout(segment: 2, parts: [
+      HistorySegment(source: "", text: "Uncertain", startMs: 1_000, endMs: 1_500, speaker: 3, overlapping: false),
+    ])))
+
+    // Split segment 3, partially evict part 0, then verify duplicate layout for segment 3 is rejected.
+    store.accept(.sourceFinal(segment: 3, text: "A. B."))
+    XCTAssertTrue(store.accept(.speakerLayout(segment: 3, parts: [
+      HistorySegment(source: "", text: "A.", startMs: 2_000, endMs: 2_400, speaker: 1, overlapping: false),
+      HistorySegment(source: "", text: "B.", startMs: 2_400, endMs: 2_800, speaker: 2, overlapping: false),
+    ])))
+    store.accept(.sourceFinal(segment: 4, text: "C."))
+    store.accept(.sourceFinal(segment: 5, text: "D."))
+    XCTAssertEqual(store.lines.map(\.id), [3, 4, 5], "Part 0 of segment 3 is evicted while part 1 remains.")
+    XCTAssertFalse(store.accept(.speakerLayout(segment: 3, parts: [
+      HistorySegment(source: "", text: "A.", startMs: 2_000, endMs: 2_400, speaker: 1, overlapping: false),
+    ])), "Partially evicted laid-out segment must not re-open.")
+  }
+
+  func testSpeakerLayoutRejectsLiveUnknownEvictedEmptyAndAlreadyLabeledRows() {
+    var store = CaptionStore()
+    let sample = [HistorySegment(source: "", text: "Hi", startMs: 0, endMs: 500, speaker: 1, overlapping: false)]
+
+    // Unknown segment before any caption must not create a line or advance newestSegment.
+    XCTAssertFalse(store.accept(.speakerLayout(segment: 5, parts: sample)))
+    XCTAssertTrue(store.lines.isEmpty)
+
+    // Live source or tentative translation is rejected.
+    XCTAssertTrue(store.accept(.sourcePartial(segment: 1, committed: "Hi", tentative: " there")))
+    XCTAssertFalse(store.accept(.speakerLayout(segment: 1, parts: sample)))
+    XCTAssertTrue(store.accept(.translation(segment: 1, committed: "", tentative: "Hallo", status: .tentative, revision: 1)))
+    XCTAssertTrue(store.accept(.sourceFinal(segment: 1, text: "Hi there")))
+    XCTAssertFalse(store.accept(.speakerLayout(segment: 1, parts: sample)), "Tentative translation is still live.")
+
+    // Empty parts or blank parts are rejected without deleting the shown row.
+    XCTAssertTrue(store.accept(.translation(segment: 1, committed: "Hallo dort", tentative: "", status: .final, revision: 2)))
+    XCTAssertFalse(store.accept(.speakerLayout(segment: 1, parts: [])))
+    XCTAssertFalse(store.accept(.speakerLayout(segment: 1, parts: [
+      HistorySegment(source: "", text: "", startMs: 0, endMs: 500, speaker: 1, overlapping: false),
+    ])))
+    XCTAssertEqual(store.lines.map(\.text), ["Hallo dort"])
+
+    // Speaker 0 is invalid; already-confirmed speaker rejects subsequent layout.
+    XCTAssertFalse(store.accept(.speaker(segment: 1, speaker: 0)))
+    XCTAssertTrue(store.accept(.speaker(segment: 1, speaker: 2)))
+    XCTAssertFalse(store.accept(.speakerLayout(segment: 1, parts: sample)))
+
+    // Evicted segment is rejected.
+    for id in UInt64(2)...4 { store.accept(.sourceFinal(segment: id, text: "Line \(id)")) }
+    XCTAssertEqual(store.lines.map(\.id), [2, 3, 4])
+    XCTAssertFalse(store.accept(.speakerLayout(segment: 1, parts: sample)))
+  }
+
   func testMenuLineForWhatNameLearningKnows() {
     XCTAssertNil(SessionSnapshot.listeningTo(title: "", names: 0))
     XCTAssertEqual(SessionSnapshot.listeningTo(title: "", names: 1), "Learned 1 name")

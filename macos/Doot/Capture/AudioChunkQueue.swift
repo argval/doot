@@ -5,6 +5,8 @@ final class AudioChunkQueue: @unchecked Sendable {
   struct Chunk: Sendable {
     let samples: [Float]
     let startFrame: UInt64
+    /// The speech clock can jump on resume while the model's frame count stays continuous.
+    let positionMs: UInt64?
   }
 
   private enum State { case open, finishing, cancelled }
@@ -26,7 +28,7 @@ final class AudioChunkQueue: @unchecked Sendable {
   var droppedFrames: UInt64 { lock.withLock { dropped } }
 
   /// Live input never waits for capacity. A full queue loses its oldest chunk.
-  func push(_ samples: [Float]) {
+  func push(_ samples: [Float], positionMs: UInt64? = nil) {
     lock.withLock {
       guard state == .open, !samples.isEmpty else { return }
       if count == slots.count {
@@ -35,12 +37,12 @@ final class AudioChunkQueue: @unchecked Sendable {
         head = (head + 1) % slots.count
         count -= 1
       }
-      append(samples)
+      append(samples, positionMs: positionMs)
     }
   }
 
   /// File producers must call this in sequence. Cancellation closes the whole audio session.
-  func feed(_ samples: [Float], startFrame: UInt64? = nil) async throws {
+  func feed(_ samples: [Float], startFrame: UInt64? = nil, positionMs: UInt64? = nil) async throws {
     try await withTaskCancellationHandler {
       while true {
         try Task.checkCancellation()
@@ -49,7 +51,7 @@ final class AudioChunkQueue: @unchecked Sendable {
           guard count < slots.count else { return false }
           if !samples.isEmpty {
             if let startFrame { nextFrame = startFrame }
-            append(samples)
+            append(samples, positionMs: positionMs)
           }
           return true
         }
@@ -90,8 +92,8 @@ final class AudioChunkQueue: @unchecked Sendable {
   func finish() { close(cancelled: false) }
   func cancel() { close(cancelled: true) }
 
-  private func append(_ samples: [Float]) {
-    let chunk = Chunk(samples: samples, startFrame: nextFrame)
+  private func append(_ samples: [Float], positionMs: UInt64?) {
+    let chunk = Chunk(samples: samples, startFrame: nextFrame, positionMs: positionMs)
     nextFrame += UInt64(samples.count)
     if let consumer {
       self.consumer = nil

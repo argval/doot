@@ -38,6 +38,8 @@ pub enum CaptionEvent {
     Translation { segment: u64, committed: String, tentative: String, status: TranslationStatus, revision: u32 },
     /// Who spoke a finished segment, counted from 1. Sent after its final events, when known.
     Speaker { segment: u64, speaker: u8 },
+    /// Replace one finished caption in place. The same parts are saved in History.
+    SpeakerLayout { segment: u64, parts: Vec<HistorySegment> },
     /// The program name learning guessed (or the hint) and how many names it holds.
     Context { title: String, names: u32 },
     Status { message: String },
@@ -61,6 +63,7 @@ pub struct HistorySegment {
     pub start_ms: u64,
     pub end_ms: u64,
     pub speaker: Option<u8>,
+    pub overlapping: bool,
 }
 
 #[uniffi::remote(Record)]
@@ -334,8 +337,8 @@ impl Engine {
     }
 
     /// A span where one speaker talked, from the app's speaker model. `speaker` counts from 1.
-    /// The span is given as how long ago it started and ended. A caption that finishes later
-    /// takes the speaker who talked longest in its span. Never blocks. Ignored after `stop`.
+    /// Times count back from now. Spans can divide a finished caption.
+    /// Never blocks. Ignored after `stop`.
     pub fn add_speaker(&self, speaker: u8, start_ago_ms: u32, end_ago_ms: u32) {
         self.inner.add_speaker(speaker, start_ago_ms, end_ago_ms);
     }
@@ -382,6 +385,8 @@ pub struct HostedSettings {
     pub dst_lang: Option<String>,
     /// Folder for saved sessions. `None` = do not save this session.
     pub history_dir: Option<String>,
+    #[uniffi(default = false)]
+    pub speaker_labels: bool,
 }
 
 /// Gives text the app made the same segment IDs, events, and History as Gemini
@@ -401,7 +406,7 @@ impl HostedEngine {
         if src_lang.eq_ignore_ascii_case("auto") {
             return Err(invalid("src_lang must be a language code like \"en\", not \"auto\"".into()));
         }
-        let inner = doot_core::hosted::HostedEngine::new(&src_lang, dst_lang, history_dir, Arc::new(Forward(listener)));
+        let inner = doot_core::hosted::HostedEngine::new(&src_lang, dst_lang, history_dir, settings.speaker_labels, Arc::new(Forward(listener)));
         Ok(Arc::new(Self { inner }))
     }
 
@@ -423,6 +428,19 @@ impl HostedEngine {
     /// Resolves the oldest pending source. An empty result clears its draft.
     pub fn translation_ready(&self, translation: String) {
         self.inner.translation_ready(&translation);
+    }
+
+    /// Apple reports positions on the same timeline as SpeechTranscriber.
+    pub fn add_speaker(&self, speaker: u8, start_ms: u64, end_ms: u64) {
+        self.inner.add_speaker(speaker, start_ms, end_ms);
+    }
+
+    pub fn speakers_covered(&self, through_ms: u64) {
+        self.inner.speakers_covered(through_ms);
+    }
+
+    pub fn speaker_detection_stopped(&self) {
+        self.inner.speaker_detection_stopped();
     }
 
     /// A sound cue such as "[applause]" at an audio position.
@@ -605,7 +623,7 @@ mod tests {
 
     #[test]
     fn hosted_settings_are_checked() {
-        let ok = HostedSettings { src_lang: " en ".into(), dst_lang: Some("EN".into()), history_dir: None };
+        let ok = HostedSettings { src_lang: " en ".into(), dst_lang: Some("EN".into()), history_dir: None, speaker_labels: false };
         let rec = Arc::new(Recorder(Mutex::new(Vec::new())));
         let hosted = HostedEngine::new(ok.clone(), rec.clone()).unwrap();
         hosted.finish("Hello.".into(), String::new(), 0, 1);

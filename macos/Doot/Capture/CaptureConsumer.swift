@@ -2,17 +2,30 @@ import DootCore
 import Foundation
 import os
 
+/// How `CaptureDelivery` should forward a live audio chunk to the speaker detector.
+enum SpeakerAudioDelivery: Equatable, Sendable {
+  /// Forward without an absolute timeline position (cloud relative timing).
+  case relative
+  /// Forward anchored at this absolute position in ms (Apple speech timeline).
+  case timed(positionMs: UInt64)
+  /// Skip forwarding because the consumer dropped this chunk (for example during a restart).
+  case skip
+}
+
 /// The shared capture loop owns one consumer. All audio work stays off the main actor.
 protocol CaptureConsumer: AnyObject, Sendable {
   func ready() throws -> Bool
   func push(_ samples: [Float], sampleRate: UInt32) throws
   func pushCaptured(_ samples: [Float], sampleRate: UInt32, ageNs: UInt64) throws
+  func pushCapturedForSpeakers(_ samples: [Float], sampleRate: UInt32, ageNs: UInt64) throws -> SpeakerAudioDelivery
   func sendDelaysMs() -> [UInt64]
   func setPaused(_ paused: Bool)
   func sentSeconds() -> Double
   func addCue(_ text: String)
   /// A span where one speaker talked, or how far the speaker model has reported. See `SpeakerReport`.
   func addSpeaker(_ report: SpeakerReport)
+  /// Releases captions waiting for speaker labels after speaker detection stops or fails.
+  func speakerDetectionStopped()
   func stop()
 }
 
@@ -20,9 +33,13 @@ extension CaptureConsumer {
   func pushCaptured(_ samples: [Float], sampleRate: UInt32, ageNs: UInt64) throws {
     try push(samples, sampleRate: sampleRate)
   }
+  func pushCapturedForSpeakers(_ samples: [Float], sampleRate: UInt32, ageNs: UInt64) throws -> SpeakerAudioDelivery {
+    try pushCaptured(samples, sampleRate: sampleRate, ageNs: ageNs)
+    return .relative
+  }
   func sendDelaysMs() -> [UInt64] { [] }
-  /// Only the network engine labels lines with speakers.
   func addSpeaker(_ report: SpeakerReport) {}
+  func speakerDetectionStopped() {}
 }
 
 /// Adapts the network engine without changing its connection or pause behavior.
@@ -53,6 +70,7 @@ final class GeminiConsumer: CaptureConsumer, Sendable {
     switch report {
     case .turn(let speaker, let start, let end): engine.addSpeaker(speaker: speaker, startAgoMs: start, endAgoMs: end)
     case .covered(let ago): engine.speakersCovered(coveredAgoMs: ago)
+    case .timedTurn, .timedCovered: break
     }
   }
   func stop() { engine.stop() }
@@ -82,7 +100,7 @@ final class CaptureDelivery: CaptureConsumer, @unchecked Sendable {
   private var health = CueHealth.enabled
   private var generation: UInt64 = 0
   private var detector: (input: any CueInput, rate: UInt32, generation: UInt64)?
-  private var speakers: (any SpeakerInput)?
+  private let speakers: SpeakerDelivery?
   private let consumer: any CaptureConsumer
   private let journal: EventJournal
   private let makeCue: CueFactory?
@@ -92,9 +110,7 @@ final class CaptureDelivery: CaptureConsumer, @unchecked Sendable {
     self.consumer = consumer
     self.journal = journal
     self.makeCue = makeCue
-    speakers = makeSpeakers?(
-      { [weak self] report in self?.speaker(report) },
-      { [weak self] error in self?.speakersFailed(error) })
+    speakers = makeSpeakers.map { SpeakerDelivery(consumer: consumer, journal: journal, make: $0) }
   }
 
   static let soundDetector: CueFactory = { rate, cue, error in
@@ -102,9 +118,9 @@ final class CaptureDelivery: CaptureConsumer, @unchecked Sendable {
   }
 
   /// Nil when speaker colours are off or the speaker model is not downloaded.
-  static func speakerDetector(model directory: URL?) -> SpeakerFactory? {
+  static func speakerDetector(model directory: URL?, capacity: Int = 128) -> SpeakerFactory? {
     guard let directory else { return nil }
-    return { report, error in SpeakerDetector(directory: directory, onReport: report, onError: error) }
+    return { report, error in SpeakerDetector(directory: directory, capacity: capacity, onReport: report, onError: error) }
   }
 
   func ready() throws -> Bool { try consumer.ready() }
@@ -138,13 +154,15 @@ final class CaptureDelivery: CaptureConsumer, @unchecked Sendable {
         if !kept { input.cancel() }
       } catch { cueFailed(error, generation: version) }
     }
-    return try lock.withLock {
-      guard state == .running else { return false }
-      try consumer.pushCaptured(samples, sampleRate: sampleRate, ageNs: ageNs)
-      if health == .enabled { detector?.input.push(samples) }
-      speakers?.push(samples, sampleRate: sampleRate)
-      return true
+    let dispatched: (cue: (any CueInput)?, mode: SpeakerAudioDelivery)? = try lock.withLock {
+      guard state == .running else { return nil }
+      let mode = try consumer.pushCapturedForSpeakers(samples, sampleRate: sampleRate, ageNs: ageNs)
+      return (health == .enabled ? detector?.input : nil, mode)
     }
+    guard let dispatched else { return false }
+    dispatched.cue?.push(samples)
+    speakers?.push(samples, sampleRate: sampleRate, mode: dispatched.mode)
+    return true
   }
 
   func setPaused(_ paused: Bool) {
@@ -183,21 +201,6 @@ final class CaptureDelivery: CaptureConsumer, @unchecked Sendable {
     if report { journal.captureStatus("Sound cues stopped. Captions continue. \(error.localizedDescription)") }
   }
 
-  /// Turns for audio from before a pause or stop can arrive until the engine closes.
-  /// Stop cancels the journal first, so reports drain through `finishing` and stop at `stopped`.
-  private func speaker(_ report: SpeakerReport) {
-    lock.withLock {
-      guard speakers != nil, state != .stopped else { return }
-      consumer.addSpeaker(report)
-    }
-  }
-
-  private func speakersFailed(_ error: any Error) {
-    guard let failed = lock.withLock({ let failed = speakers; speakers = nil; return failed }) else { return }
-    failed.cancel()
-    journal.captureStatus("Speaker colours stopped. Captions continue. \(error.localizedDescription)")
-  }
-
   /// Drains the classifier and the speaker model before closing the engine. Cleanup cannot
   /// hold capture open forever.
   func stop() {
@@ -217,21 +220,132 @@ final class CaptureDelivery: CaptureConsumer, @unchecked Sendable {
         }
       } catch { journal.captureStatus("Sound cue cleanup failed. \(error.localizedDescription)") }
     }
-    if let speakers = lock.withLock({ speakers }) {
-      // The engine finishes the open caption next. Its last second of speaker turns arrives here.
-      do {
-        if try LiveSession.blockingWait(1, { await speakers.finish() }) == nil {
-          lock.withLock { state = .stopped; self.speakers = nil }
-          speakers.cancel()
-        }
-      } catch {
-        lock.withLock { state = .stopped; self.speakers = nil }
-        speakers.cancel()
-        journal.captureStatus("Speaker cleanup failed. \(error.localizedDescription)")
+    // A live Stop cancels the journal before draining the last speaker reports.
+    speakers?.finish(drain: true, timeout: 1)
+    lock.withLock { state = .stopped; generation = work.generation &+ 1 }
+    consumer.stop()
+  }
+}
+
+/// Reports can arrive after pause or during stop. Close the gate before stopping the engine.
+/// Transitions: starting → active → finishing → stopped; starting/active/finishing → failed.
+final class SpeakerDelivery: @unchecked Sendable {
+  private enum State {
+    case starting
+    case active(any SpeakerInput)
+    case finishing(any SpeakerInput)
+    case failed
+    case stopped
+  }
+
+  private let lock = NSRecursiveLock()
+  private var state = State.starting
+  private let consumer: any CaptureConsumer
+  private let journal: EventJournal
+
+  init(consumer: any CaptureConsumer, journal: EventJournal, make: CaptureDelivery.SpeakerFactory) {
+    self.consumer = consumer
+    self.journal = journal
+    let input = make(
+      { [weak self] report in self?.report(report) },
+      { [weak self] error in self?.fail(error) })
+    let cancelFailed = lock.withLock { () -> Bool in
+      guard case .starting = state else { return true }
+      state = .active(input)
+      return false
+    }
+    if cancelFailed { input.cancel() }
+  }
+
+  private var active: (any SpeakerInput)? {
+    lock.withLock {
+      if case .active(let input) = state { return input }
+      return nil
+    }
+  }
+
+  func push(_ samples: [Float], sampleRate: UInt32, mode: SpeakerAudioDelivery) {
+    switch mode {
+    case .relative: active?.push(samples, sampleRate: sampleRate)
+    case .timed(let position): active?.push(samples, sampleRate: sampleRate, positionMs: position)
+    case .skip: break
+    }
+  }
+
+  func feed(_ samples: [Float], sampleRate: UInt32, positionMs: UInt64) async throws {
+    guard let input = active else { return }
+    do {
+      try await input.feed(samples, sampleRate: sampleRate, positionMs: positionMs)
+    } catch is CancellationError {
+      if Task.isCancelled { throw CancellationError() }
+      // Detector failed while waiting for queue space; captions continue.
+    } catch {
+      fail(error)
+    }
+  }
+
+  private func report(_ report: SpeakerReport) {
+    lock.withLock {
+      switch state {
+      case .starting, .active, .finishing:
+        consumer.addSpeaker(report)
+      case .failed, .stopped:
+        return
       }
     }
-    lock.withLock { state = .stopped; speakers = nil; generation = work.generation &+ 1 }
-    consumer.stop()
+  }
+
+  private func fail(_ error: any Error) {
+    let work: (input: (any SpeakerInput)?, notify: Bool) = lock.withLock {
+      switch state {
+      case .starting:
+        state = .failed
+        return (nil, true)
+      case .active(let input), .finishing(let input):
+        state = .failed
+        return (input, true)
+      case .failed, .stopped:
+        return (nil, false)
+      }
+    }
+    guard work.notify else { return }
+    work.input?.cancel()
+    consumer.speakerDetectionStopped()
+    journal.captureStatus("Speaker colours stopped. Captions continue. \(error.localizedDescription)")
+  }
+
+  func finish(drain: Bool, timeout: TimeInterval, cancel: EventJournal? = nil) {
+    let input: (any SpeakerInput)? = lock.withLock {
+      guard case .active(let input) = state else {
+        state = .stopped
+        return nil
+      }
+      state = drain ? .finishing(input) : .stopped
+      return input
+    }
+    guard let input else { return }
+    guard drain else {
+      input.cancel()
+      return
+    }
+    do {
+      if try LiveSession.blockingWait(timeout, cancel: cancel, { await input.finish() }) == nil {
+        lock.withLock { state = .stopped }
+        input.cancel()
+        consumer.speakerDetectionStopped()
+        journal.captureStatus("Speaker colours did not finish in time. Captions are saved.")
+        return
+      }
+    } catch {
+      lock.withLock { state = .stopped }
+      input.cancel()
+      if !journal.isCancelled {
+        consumer.speakerDetectionStopped()
+        journal.captureStatus("Speaker cleanup failed. \(error.localizedDescription)")
+      }
+      return
+    }
+    lock.withLock { state = .stopped }
   }
 }
 

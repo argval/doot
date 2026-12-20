@@ -266,12 +266,15 @@ enum LiveSession {
 
   static func run(
     hosted settings: HostedSettings, journal: EventJournal,
-    onReady: @Sendable () throws -> Void, soundCues: Bool, source: AudioSource = .systemAudio,
+    onReady: @Sendable () throws -> Void, soundCues: Bool, speakerModel: URL? = nil,
+    source: AudioSource = .systemAudio,
     progress: @escaping @Sendable (String) -> Void
   ) throws {
     guard #available(macOS 26, *) else { throw SessionError.settings("Apple captions need macOS 26 or later.") }
     let makeConsumer = try AppleRoute.prepare(settings, journal: journal, progress: progress)
-    try run(journal: journal, capture: source.makeCapture(), source: source, onReady: onReady, makeCue: soundCues ? CaptureDelivery.soundDetector : nil,
+    try run(journal: journal, capture: source.makeCapture(), source: source, onReady: onReady,
+      makeCue: soundCues ? CaptureDelivery.soundDetector : nil,
+      makeSpeakers: CaptureDelivery.speakerDetector(model: speakerModel),
       progress: progress, makeConsumer: makeConsumer)
   }
 

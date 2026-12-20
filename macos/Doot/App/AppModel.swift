@@ -548,10 +548,11 @@ final class AppModel: ObservableObject {
               confirm: confirmImport, onReady: onReady, progress: report, finishing: finishing)
           }
         } else if options.speechRoute == .apple {
-          let hosted = HostedSettings(srcLang: settings.srcLang, dstLang: settings.dstLang, historyDir: settings.historyDir)
+          let hosted = HostedSettings(srcLang: settings.srcLang, dstLang: settings.dstLang,
+            historyDir: settings.historyDir, speakerLabels: speakerModel != nil)
           if let appleRunner { try appleRunner(hosted, listener, onReady, progress) }
           else { try LiveSession.run(hosted: hosted, journal: listener, onReady: onReady,
-            soundCues: options.soundCues, source: source, progress: progress) }
+            soundCues: options.soundCues, speakerModel: speakerModel, source: source, progress: progress) }
         } else if let runner { try runner(settings, listener, onReady, progress) }
         else { try LiveSession.run(settings: settings, journal: listener, onReady: onReady,
           soundCues: options.soundCues, speakerModel: speakerModel, source: source, progress: progress) }

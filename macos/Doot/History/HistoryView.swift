@@ -378,16 +378,20 @@ private struct HistoryDetailView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 14) {
                     ForEach(Array(session.segments.enumerated()), id: \.offset) { _, segment in
+                        let identity = SpeakerIdentity(speaker: segment.speaker, overlapping: segment.overlapping)
                         HStack(alignment: .firstTextBaseline, spacing: 10) {
                             Text(Self.clock(segment.startMs))
                                 .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(segment.text.isEmpty ? segment.source : segment.text)
-                                if !segment.text.isEmpty, !segment.source.isEmpty {
-                                    Text(segment.source).font(.callout).foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 3) {
+                                HistorySpeakerBadge(identity: identity)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(segment.text.isEmpty ? segment.source : segment.text)
+                                    if !segment.text.isEmpty, !segment.source.isEmpty {
+                                        Text(segment.source).font(.callout).foregroundStyle(.secondary)
+                                    }
                                 }
+                                .textSelection(.enabled)
                             }
-                            .textSelection(.enabled)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -468,5 +472,33 @@ private struct HistoryDetailView: View {
     private func delete() {
         let (directory, id) = (directory, summary.id)
         perform({ try historyDelete(dir: directory, id: id) }, finish: { dismiss() })
+    }
+}
+
+/// Use the same speaker numbers and overlap symbol as the live overlay.
+private struct HistorySpeakerBadge: View {
+    let identity: SpeakerIdentity
+
+    var body: some View {
+        if let label = identity.historyLabel {
+            HStack(spacing: 5) {
+                if identity.isOverlapping {
+                    Image(systemName: "person.2.fill").font(.caption2)
+                } else {
+                    Circle()
+                        .fill(CaptionOverlayView.finishedBarColor(for: identity))
+                        .overlay { Circle().strokeBorder(Color.primary.opacity(0.25), lineWidth: 0.75) }
+                        .frame(width: 8, height: 8)
+                }
+                Text(label).font(.caption.weight(.medium))
+            }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(Color.primary.opacity(0.06), in: Capsule())
+            .overlay { Capsule().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5) }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(identity.accessibilityLabel ?? label)
+        }
     }
 }

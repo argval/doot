@@ -31,10 +31,65 @@ struct CaptionFailure: Equatable {
   var recovery: FailureRecovery?
 }
 
+/// Typed speaker attribution for a caption row so unknown, confirmed, and overlapping states
+/// cannot contradict each other.
+enum SpeakerIdentity: Equatable, Hashable, Sendable {
+  /// Speaker not known yet, labels are off, or diarization was uncertain.
+  case unknown
+  /// One confirmed speaker, counted from 1 in the order voices were first heard.
+  case confirmed(UInt8)
+  /// Multiple voices overlapped during this caption.
+  case overlapping
+
+  /// Maps optional speaker and overlap fields into one valid state.
+  init(speaker: UInt8?, overlapping: Bool) {
+    if overlapping {
+      self = .overlapping
+    } else if let speaker, (1...8).contains(speaker) {
+      self = .confirmed(speaker)
+    } else {
+      self = .unknown
+    }
+  }
+
+  /// Confirmed speaker number (counted from 1), or `nil` when unknown or overlapping.
+  var confirmedSpeaker: UInt8? {
+    if case .confirmed(let speaker) = self { return speaker }
+    return nil
+  }
+
+  var isOverlapping: Bool { self == .overlapping }
+
+  /// Short label for History rows, or `nil` when speaker is unknown.
+  var historyLabel: String? {
+    switch self {
+    case .unknown: nil
+    case .confirmed(let speaker): "Speaker \(speaker)"
+    case .overlapping: "Overlapping"
+    }
+  }
+
+  /// VoiceOver label for this speaker state, or `nil` when unknown.
+  var accessibilityLabel: String? {
+    switch self {
+    case .unknown: nil
+    case .confirmed(let speaker): "Speaker \(speaker)"
+    case .overlapping: "Overlapping speakers"
+    }
+  }
+}
+
 /// Keeps source and translation tracks separate so a source final cannot seal a translation early.
 /// Source committed text only grows until final; a tentative translation can change in full until
 /// it settles as final or unavailable.
-struct CaptionLine: Identifiable, Equatable {
+struct CaptionLine: Equatable {
+  /// Unique view identity for one visible row. Split parts keep the parent segment ID for timing
+  /// while differing by `partIndex` so SwiftUI never renders duplicate identities.
+  struct RowID: Hashable, Sendable {
+    let segment: UInt64
+    let partIndex: Int?
+  }
+
   enum SourceState: Equatable {
     case live(committed: String, tentative: String)
     case final(String)
@@ -61,13 +116,23 @@ struct CaptionLine: Identifiable, Equatable {
     }
   }
 
+  /// Parent segment ID, kept across split rows for overlay presentation timing.
   let id: UInt64
+  /// Index within a `speakerLayout` replacement, or `nil` before a layout is applied.
+  var partIndex: Int?
   var source: SourceState = .live(committed: "", tentative: "")
   var translation: TranslationState = .none
   var updatedAt = Date()
   var faded = false
-  /// Who spoke a finished line, counted from 1. `nil` until the core labels it.
-  var speaker: UInt8?
+  /// Typed speaker state for a finished line. `.unknown` until diarization labels it.
+  var speakerIdentity: SpeakerIdentity = .unknown
+
+  /// Unique identity for this rendered row across split parts of the same segment.
+  var rowID: RowID { RowID(segment: id, partIndex: partIndex) }
+  /// True once `speakerLayout` replaced this segment; laid-out rows are never re-opened.
+  var isLaidOut: Bool { partIndex != nil }
+  /// Confirmed speaker number, counted from 1. `nil` when unknown, pending, or overlapping.
+  var speaker: UInt8? { speakerIdentity.confirmedSpeaker }
 
   var sourceCommitted: String {
     switch source {
@@ -117,8 +182,9 @@ struct CaptionLine: Identifiable, Equatable {
     translation.isSettled || (sourceFinal && !translating) || !running
   }
 
-  /// Applies one text event for this segment and rejects invalid or stale transitions.
+  /// Applies one text event for this segment and rejects invalid, laid-out, or stale transitions.
   mutating func apply(_ event: DootCore.CaptionEvent) -> Bool {
+    guard !isLaidOut else { return false }
     switch event {
     case .sourcePartial(_, let committed, let tentative):
       guard case .live(let currentCommitted, _) = source,
@@ -151,6 +217,25 @@ struct CaptionLine: Identifiable, Equatable {
     default:
       return false
     }
+  }
+
+  /// Reuse the parent lifetime and translation state. History stores transcripts in text.
+  func replacing(with part: HistorySegment, index: Int) -> CaptionLine? {
+    var line = self
+    line.partIndex = index
+    line.speakerIdentity = SpeakerIdentity(speaker: part.speaker, overlapping: part.overlapping)
+    switch translation {
+    case .none:
+      line.source = .final(part.text)
+    case .final(_, let revision):
+      line.source = .final(part.source)
+      line.translation = .final(text: part.text, revision: revision)
+    case .unavailable:
+      line.source = .final(part.source)
+    case .tentative:
+      return nil
+    }
+    return line.text.isEmpty ? nil : line
   }
 }
 
@@ -198,9 +283,28 @@ struct CaptionStore {
     case .sourcePartial(let id, _, _), .sourceFinal(let id, _), .translation(let id, _, _, _, _):
       segment = id
     case .speaker(let id, let speaker):
-      // A label only marks a shown line. It never makes a line, and it does not keep it alive.
-      guard let index = lines.firstIndex(where: { $0.id == id }), lines[index].speaker != speaker else { return false }
-      lines[index].speaker = speaker
+      // A label only marks a shown, non-laid-out line. It never makes a line or keeps it alive.
+      guard (1...8).contains(speaker),
+        let index = lines.firstIndex(where: { $0.id == id }),
+        !lines[index].isLaidOut,
+        lines[index].speakerIdentity != .confirmed(speaker)
+      else { return false }
+      lines[index].speakerIdentity = .confirmed(speaker)
+      return true
+    case .speakerLayout(let id, let parts):
+      // Atomically replace one shown finalized row with its layout parts, preserving parent
+      // segment ID, arrival order, updatedAt, and fade state. Laid-out rows never re-open.
+      guard let index = lines.firstIndex(where: { $0.id == id }) else { return false }
+      let parent = lines[index]
+      guard !parent.isLive, !parent.isLaidOut, parent.speakerIdentity == .unknown else { return false }
+      guard !parts.isEmpty else { return false }
+      var replacements: [CaptionLine] = []
+      for (index, part) in parts.enumerated() {
+        guard let line = parent.replacing(with: part, index: index) else { return false }
+        replacements.append(line)
+      }
+      lines.replaceSubrange(index...index, with: replacements)
+      if lines.count > 3 { lines.removeFirst(lines.count - 3) }
       return true
     default: return false
     }

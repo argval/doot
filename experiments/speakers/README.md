@@ -56,6 +56,27 @@ The first choice, `nemotron3-low`, is a 199 MB download. Round 2 tested smaller 
 
 Runner commands: `$R nemotron3:fast32-split-w8a8 vendor/models/nemotron3-s32 out/nemotron3-s32-w8a8 clips/*.wav` and `$R pyannote:3,1 vendor/models/pyannote out/pyannote-stream clips/*.wav` (`pyannote:<window>,<step>` in seconds). The models come from `FluidInference/nemotron-3-diarization-coreml@25a90f9` and `FluidInference/speaker-diarization-coreml@7eab74f`.
 
+## Phase 3 speaker model comparison (2026-12-20)
+
+Keep the current 102 MB model for now. The low-latency model can report a speaker about 1.8 s sooner in the worst case of the cached streaming run. It needs a 199 MB download and got seven more short replies right, but missed five more longer turns. Neither model reliably separates overlapping voices.
+
+| Cached measurement | Current `fast32-split-w8a8` | `nemotron3-low` |
+|---|---:|---:|
+| Model size | 102.1 MB | 199.1 MB |
+| Speaker label delay with 100 ms chunks | 0.34–2.97 s | 0.34–1.13 s |
+| Correct speaker for turns of at least 1 s | 315/365 (86.3%) | 310/365 (84.9%) |
+| Correct speaker for shorter turns | 162/332 (48.8%) | 169/332 (50.9%) |
+| Short turns with one voice | 56/85 (65.9%) | 59/85 (69.4%) |
+| Short turns with other voices present | 106/247 (42.9%) | 110/247 (44.5%) |
+| Fraction of simultaneous speech detected | 46.7% | 46.4% |
+| Fraction of overlap reports that were correct | 87.8% | 87.0% |
+
+We rescored cached outputs for three four-person AMI meetings (ES2004a, IS1009a and TS3003a, 56.6 minutes total). The inputs are `clips/ami-*.rttm` and their matches in `out/nemotron3-s32-w8a8` and `out/nemotron3-low`. We excluded VoxConverse because it appears in the training data.
+
+For each meeting, use the speaker mapping and 10 ms frames in `score.py`. Count the voice with the most active frames during each reference turn. Pool counts across meetings, including turns with no prediction. A turn counts as overlapping if at least one frame has two or more reference voices. For overlap detection, compare those frames with frames where the model reports at least two voices. The two models detected 11,734 and 11,654 of 25,118 overlap frames respectively.
+
+These results describe the models before Doot splits captions. The cached runner drops spans under 200 ms. Doot reads 10 ms frames and generally keeps spans of at least 120 ms. The delay measures when speaker labels become available. It excludes live audio capture, transcription, translation and drawing. Compare both models on the same live replay before switching defaults.
+
 ## Measurements (M5 Pro, macOS 27)
 
 | | `nemotron3-low` | `sortformer2-low` | CAM++ |

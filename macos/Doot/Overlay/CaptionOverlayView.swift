@@ -6,8 +6,20 @@ enum DootStyle {
     static let accent = Color(red: 216 / 255, green: 228 / 255, blue: 142 / 255)
     static let ink = Color(red: 245 / 255, green: 245 / 255, blue: 239 / 255)
     static let olive = Color(red: 89 / 255, green: 101 / 255, blue: 46 / 255)
+    static let oliveHighlight = Color(red: 138 / 255, green: 156 / 255, blue: 76 / 255)
     static let charcoal = Color(red: 25 / 255, green: 26 / 255, blue: 23 / 255)
     static let warning = Color(red: 1, green: 0.67, blue: 0.63)
+    static let speakerSky = Color(red: 130 / 255, green: 196 / 255, blue: 235 / 255)
+    static let speakerAmber = Color(red: 238 / 255, green: 186 / 255, blue: 120 / 255)
+    static let speakerLavender = Color(red: 194 / 255, green: 168 / 255, blue: 232 / 255)
+    static let speakerRose = Color(red: 238 / 255, green: 152 / 255, blue: 156 / 255)
+    static let speakerMint = Color(red: 126 / 255, green: 214 / 255, blue: 190 / 255)
+}
+
+/// Non-color visual cue paired with a finished caption's speaker bar.
+enum SpeakerVisualCue: Equatable, Sendable {
+    case speaker(label: String)
+    case overlapping(symbol: String)
 }
 
 struct CaptionOverlayView: View {
@@ -128,7 +140,11 @@ struct CaptionOverlayView: View {
 
     private var captionColumn: some View {
         GeometryReader { geometry in
-            VStack(alignment: .leading, spacing: 0) {
+            // The Cancel button needs 44 pt plus an 8 pt gap. Move it beside the text in a short panel.
+            let compact = model.snapshot.fileImport != nil && model.snapshot.banner == nil
+                && !model.snapshot.lines.isEmpty && geometry.size.height < captionLineHeight + 52
+            let layout = compact ? AnyLayout(HStackLayout(spacing: 8)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+            layout {
                 ZStack(alignment: .leading) {
                     if model.snapshot.lines.isEmpty {
                         primaryIdleLine
@@ -142,7 +158,12 @@ struct CaptionOverlayView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: model.snapshot.lines.isEmpty)
-                if !model.snapshot.lines.isEmpty {
+                if compact, let progress = model.snapshot.fileImport {
+                    let percent = "\(Int(progress.fraction * 100))%"
+                    statusRow(model.snapshot.phase.isPaused ? "Paused\n" + percent : percent)
+                        .frame(width: 192)
+                        .help(status ?? progress.text)
+                } else if !model.snapshot.lines.isEmpty {
                     captionStatus(lineLimit: geometry.size.height >= captionLineHeight + 40 ? 2 : 1)
                 }
             }
@@ -153,8 +174,9 @@ struct CaptionOverlayView: View {
     private var captionStack: some View {
         let lines = model.snapshot.lines
         let spacing = isLooseScript ? 5.0 : 2.0
+        let textInset = Self.textInset(for: lines, labelsEnabled: model.speakerModel == .ready && model.preferences.speakerColours)
         return GeometryReader { geo in
-            let textWidth = max(1, Double(geo.size.width) - Self.captionTextInset)
+            let textWidth = max(1, Double(geo.size.width) - textInset)
             let sources = lines.map {
                 showsOriginal($0) ? OverlayCaptionLayout.textHeight(
                     text: $0.sourceText, width: textWidth, fontSize: model.preferences.fontSize * 0.7, lineSpacing: 0) : 0
@@ -170,17 +192,18 @@ struct CaptionOverlayView: View {
                 viewport: Double(geo.size.height),
                 spacing: Self.captionSpacing,
                 lineHeight: captionLineHeight)
-            let presentedIDs = placements.compactMap { placement -> UInt64? in
-                let line = lines[placement.index]
-                return (!line.faded && !line.text.isEmpty) ? line.id : nil
-            }
+            let presentedIDs = Self.presentedSegmentIDs(lines: lines, placements: placements)
+            let rows = placements.map { PlacementRow(id: lines[$0.index].rowID, placement: $0) }
             VStack(alignment: .leading, spacing: Self.captionSpacing) {
-                ForEach(placements, id: \.index) { placement in
+                ForEach(rows) { item in
+                    let index = item.placement.index
                     clippedCaption(
-                        lines[placement.index],
-                        clip: placement.clip,
-                        measuredHeight: heights[placement.index],
-                        sourceHeight: sources[placement.index])
+                        lines[index],
+                        isLatest: index == lines.count - 1,
+                        clip: item.placement.clip,
+                        measuredHeight: heights[index],
+                        sourceHeight: sources[index],
+                        textInset: textInset)
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height, alignment: .bottomLeading)
@@ -197,9 +220,36 @@ struct CaptionOverlayView: View {
         .environment(\.layoutDirection, isRTL ? .rightToLeft : .leftToRight)
     }
 
+    /// Pairs a layout placement with its row's unique identity so split segments never duplicate view IDs.
+    private struct PlacementRow: Identifiable {
+        let id: CaptionLine.RowID
+        let placement: OverlayCaptionPlacement
+    }
+
     private static let captionSpacing = 8.0
-    /// Accent bar plus the gap before the text.
-    private static let captionTextInset = 13.0
+    /// Accent bar plus the gap before the text when no speaker badge is shown.
+    static let captionTextInset = 13.0
+    /// Bar, compact speaker badge (`S1`–`S8` or overlap icon), and gap before the text.
+    static let speakerCueInset = 42.0
+    private static let speakerBadgeWidth: CGFloat = 26
+    private static let speakerBadgeHeight: CGFloat = 18
+
+    /// Reserve the gutter before a late label arrives so it cannot reflow the live caption.
+    static func textInset(for lines: [CaptionLine], labelsEnabled: Bool = false) -> Double {
+        labelsEnabled || lines.contains { speakerVisualCue(for: $0) != nil } ? speakerCueInset : captionTextInset
+    }
+
+    /// Collects visible parent segment IDs in display order without duplicates when a segment splits.
+    static func presentedSegmentIDs(
+        lines: [CaptionLine], placements: [OverlayCaptionPlacement]
+    ) -> [UInt64] {
+        var seen: Set<UInt64> = []
+        return placements.compactMap { placement in
+            let line = lines[placement.index]
+            guard !line.faded, !line.text.isEmpty, seen.insert(line.id).inserted else { return nil }
+            return line.id
+        }
+    }
 
     private var captionLineHeight: Double {
         let font = NSFont.systemFont(ofSize: model.preferences.fontSize, weight: .medium)
@@ -214,16 +264,20 @@ struct CaptionOverlayView: View {
 
     /// `sourceHeight` is the wrapped height of the source line, or 0 when it is not shown.
     private func clippedCaption(
-        _ line: CaptionLine, clip: OverlayCaptionClip, measuredHeight: Double, sourceHeight: Double
+        _ line: CaptionLine,
+        isLatest: Bool,
+        clip: OverlayCaptionClip,
+        measuredHeight: Double,
+        sourceHeight: Double,
+        textInset: Double
     ) -> some View {
-        let latest = line.id == model.snapshot.lines.last?.id
         let height: Double
         let alignment: Alignment
         var tail: OverlayCaptionTail?
         switch clip {
         case .full:
             height = measuredHeight
-            alignment = latest ? .bottomLeading : .topLeading
+            alignment = isLatest ? .bottomLeading : .topLeading
         case .latestTail(let maxHeight):
             // The newest words of both lines stay in view, so the source line does not
             // vanish once a caption grows taller than the bar.
@@ -240,7 +294,7 @@ struct CaptionOverlayView: View {
             .frame(maxWidth: .infinity)
             .frame(height: max(1, CGFloat(height)))
             .overlay(alignment: alignment) {
-                captionBody(line, showSource: showSource, tail: tail)
+                captionBody(line, showSource: showSource, textInset: textInset, tail: tail)
             }
             .clipped()
     }
@@ -265,13 +319,18 @@ struct CaptionOverlayView: View {
     }
 
     /// `tail` limits each part to its newest lines; `nil` shows both parts whole.
-    private func captionBody(_ line: CaptionLine, showSource: Bool, tail: OverlayCaptionTail? = nil) -> some View {
+    private func captionBody(
+        _ line: CaptionLine,
+        showSource: Bool,
+        textInset: Double,
+        tail: OverlayCaptionTail? = nil
+    ) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             newestLines(captionText(line)
                 .font(.system(size: model.preferences.fontSize, weight: .medium))
                 .lineSpacing(isLooseScript ? 5 : 2)
                 .fixedSize(horizontal: false, vertical: true)
-                .accessibilityLabel(line.speaker.map { "Speaker \($0): \(line.text)" } ?? line.text),
+                .accessibilityLabel(Self.accessibilityLabel(for: line)),
                 height: tail?.translation)
             if showSource {
                 newestLines(Text(line.sourceText)
@@ -284,13 +343,74 @@ struct CaptionOverlayView: View {
         .opacity(line.faded ? 0 : (model.snapshot.failure != nil && line.hasTranslation && !line.translationFinal ? 0.65 : 1))
         .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: line.faded)
         .accessibilityHidden(line.faded)
-        .padding(.leading, Self.captionTextInset)
+        .padding(.leading, textInset)
         .background(alignment: .leading) {
+            speakerGutter(for: line)
+                .accessibilityHidden(true)
+                // Speaker attribution comes up to about 3 s after the line finishes, so it fades in.
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.3), value: line.speakerIdentity)
+        }
+    }
+
+    /// Leading vertical bar plus non-color speaker badge aligned with the first visible text line.
+    private func speakerGutter(for line: CaptionLine) -> some View {
+        let badgeTop = max(0, CGFloat((captionLineHeight - Double(Self.speakerBadgeHeight)) / 2) - 1)
+        return HStack(alignment: .top, spacing: 4) {
+            speakerBar(for: line)
+            if let cue = Self.speakerVisualCue(for: line) {
+                speakerBadge(for: cue, identity: line.speakerIdentity)
+                    .padding(.top, badgeTop)
+                    .transition(.opacity)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func speakerBar(for line: CaptionLine) -> some View {
+        if !line.isLive, line.speakerIdentity.isOverlapping {
+            HStack(spacing: 1) {
+                RoundedRectangle(cornerRadius: 1)
+                    .fill(DootStyle.warning)
+                    .frame(width: 1.5)
+                RoundedRectangle(cornerRadius: 1)
+                    .fill(DootStyle.warning)
+                    .frame(width: 1.5)
+            }
+            .frame(width: 4, alignment: .leading)
+        } else {
             RoundedRectangle(cornerRadius: 2)
                 .fill(barColor(for: line))
                 .frame(width: 3)
-                // The speaker comes up to about 3 s after the line finishes, so its colour fades in.
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.3), value: line.speaker)
+                .frame(width: 4, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder
+    private func speakerBadge(for cue: SpeakerVisualCue, identity: SpeakerIdentity) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 5, style: .continuous)
+        switch cue {
+        case .speaker(let label):
+            Text(label)
+                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .foregroundStyle(DootStyle.ink)
+                .frame(width: Self.speakerBadgeWidth, height: Self.speakerBadgeHeight)
+                .background(Self.speakerBadgeFill(for: identity), in: shape)
+                .overlay { shape.strokeBorder(Self.speakerBadgeBorder(for: identity), lineWidth: 1) }
+        case .overlapping(let symbol):
+            Image(systemName: symbol)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(DootStyle.warning)
+                .frame(width: Self.speakerBadgeWidth, height: Self.speakerBadgeHeight)
+                .background(DootStyle.warning.opacity(0.18), in: shape)
+                .overlay {
+                    shape.strokeBorder(
+                        DootStyle.warning.opacity(0.85),
+                        style: StrokeStyle(lineWidth: 1, dash: [3, 2])
+                    )
+                }
         }
     }
 
@@ -464,16 +584,67 @@ struct CaptionOverlayView: View {
         }
     }
     private func barColor(for line: CaptionLine) -> Color {
-        line.isLive ? DootStyle.accent : Self.finishedBarColor(speaker: line.speaker)
+        line.isLive ? DootStyle.accent : Self.finishedBarColor(for: line.speakerIdentity)
     }
 
-    /// Bar colour of a finished line. Speakers 1 to 3 have a colour. Others keep the grey bar.
+    /// Bar colour for a finished line's typed speaker state.
+    static func finishedBarColor(for identity: SpeakerIdentity) -> Color {
+        switch identity {
+        case .unknown: DootStyle.ink.opacity(0.3)
+        case .confirmed(let speaker): finishedBarColor(speaker: speaker)
+        case .overlapping: DootStyle.warning
+        }
+    }
+
+    /// Bar colour for a confirmed speaker. Speakers 1 to 8 have distinct colours; others stay neutral.
     static func finishedBarColor(speaker: UInt8?) -> Color {
         switch speaker {
         case 1: DootStyle.accent
         case 2: DootStyle.ink
         case 3: DootStyle.olive
+        case 4: DootStyle.speakerSky
+        case 5: DootStyle.speakerAmber
+        case 6: DootStyle.speakerLavender
+        case 7: DootStyle.speakerRose
+        case 8: DootStyle.speakerMint
         default: DootStyle.ink.opacity(0.3)
+        }
+    }
+
+    /// Non-color visual cue shown beside the bar on finished lines with known speaker or overlap.
+    static func speakerVisualCue(for line: CaptionLine) -> SpeakerVisualCue? {
+        guard !line.isLive else { return nil }
+        switch line.speakerIdentity {
+        case .unknown: return line.isLaidOut ? .speaker(label: "?") : nil
+        case .confirmed(let speaker): return .speaker(label: "S\(speaker)")
+        case .overlapping: return .overlapping(symbol: "person.2.fill")
+        }
+    }
+
+    /// VoiceOver text for a caption row, including confirmed speaker or overlapping-speech prefix.
+    static func accessibilityLabel(for line: CaptionLine) -> String {
+        if line.isLaidOut, line.speakerIdentity == .unknown { return "Unknown speaker: \(line.text)" }
+        guard !line.isLive, let prefix = line.speakerIdentity.accessibilityLabel else {
+            return line.text
+        }
+        return "\(prefix): \(line.text)"
+    }
+
+    private static func speakerBadgeFill(for identity: SpeakerIdentity) -> Color {
+        switch identity {
+        case .confirmed(3): DootStyle.olive.opacity(0.55)
+        case .confirmed(let speaker): finishedBarColor(speaker: speaker).opacity(0.2)
+        case .overlapping: DootStyle.warning.opacity(0.18)
+        case .unknown: .clear
+        }
+    }
+
+    private static func speakerBadgeBorder(for identity: SpeakerIdentity) -> Color {
+        switch identity {
+        case .confirmed(3): DootStyle.oliveHighlight
+        case .confirmed(let speaker): finishedBarColor(speaker: speaker).opacity(0.85)
+        case .overlapping: DootStyle.warning.opacity(0.85)
+        case .unknown: .clear
         }
     }
 
@@ -533,6 +704,7 @@ struct OverlayStatusRow: View {
             ForEach(actions, id: \.title) { action in
                 Button(action.title, action: action.run)
                     .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
                     .foregroundStyle(DootStyle.ink)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 2)

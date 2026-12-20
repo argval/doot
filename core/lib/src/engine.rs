@@ -156,8 +156,8 @@ impl Engine {
 
     /// A span where one speaker talked, from the host's speaker model. `speaker` counts
     /// from 1. The span is given as how long ago it started and ended, because the host
-    /// knows it only after the audio. A caption that finishes later takes the speaker who
-    /// talked longest in its span. Never blocks, safe from any thread. Ignored after `stop`.
+    /// knows it only after the audio. These spans can divide a finished caption.
+    /// Never blocks, safe from any thread. Ignored after `stop`.
     pub fn add_speaker(&self, speaker: u8, start_ago_ms: u32, end_ago_ms: u32) {
         let now = Instant::now();
         let at = |ago_ms: u32| now.checked_sub(Duration::from_millis(ago_ms.into())).unwrap_or(now);
@@ -818,6 +818,8 @@ mod tests {
         sleep(Duration::from_millis(10)).await;
         assert_eq!(speakers(), vec![CaptionEvent::Speaker { segment: 1, speaker: 2 }], "a late label for a shown line");
 
+        // Start after the first voice ends. Simultaneous voices produce an overlap label.
+        sleep(Duration::from_secs(1)).await;
         // No progress at all: the timer decides the line `SPEAKER_WAIT_MS` after its audio.
         let (start, end) = (Instant::now(), Instant::now() + Duration::from_secs(1));
         note_tx.send(HostNote::Speaker { speaker: 1, start, end }).await.ok().unwrap();

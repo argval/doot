@@ -27,11 +27,15 @@ struct State {
 
 impl HostedEngine {
     /// A target equal to the source means transcription only, as in `EngineConfig::new`.
-    pub fn new(src_lang: &str, dst_lang: Option<String>, history_dir: Option<PathBuf>, listener: Arc<dyn CaptionListener>) -> Self {
+    pub fn new(src_lang: &str, dst_lang: Option<String>, history_dir: Option<PathBuf>, speaker_labels: bool, listener: Arc<dyn CaptionListener>) -> Self {
         // No key: hosted captions call no service.
         let mut config = EngineConfig::new(src_lang, dst_lang, Secret::new(""));
         config.history_dir = history_dir;
-        let state = State { captions: Some(Captions::new(&config)), queue: VecDeque::new(), delivering: false };
+        let mut captions = Captions::new(&config);
+        if speaker_labels {
+            captions.enable_hosted_speakers();
+        }
+        let state = State { captions: Some(captions), queue: VecDeque::new(), delivering: false };
         Self { state: Mutex::new(state), listener }
     }
 
@@ -56,6 +60,21 @@ impl HostedEngine {
         self.run(|captions| captions.translation_ready(normalize(translation)));
     }
 
+    pub fn add_speaker(&self, speaker: u8, start_ms: u64, end_ms: u64) {
+        self.run(|captions| {
+            captions.add_speaker(speaker, start_ms, end_ms);
+            Vec::new()
+        });
+    }
+
+    pub fn speakers_covered(&self, through_ms: u64) {
+        self.run(|captions| captions.speakers_covered(through_ms, captions.ms(tokio::time::Instant::now())));
+    }
+
+    pub fn speaker_detection_stopped(&self) {
+        self.run(Captions::stop_speakers);
+    }
+
     /// A sound cue such as "[applause]" at an audio position. The open caption continues.
     pub fn add_cue(&self, text: &str, at_ms: u64) {
         self.run(|captions| captions.cue(text, at_ms));
@@ -63,7 +82,12 @@ impl HostedEngine {
 
     /// Closes History. Later calls are ignored. Events made before it are still delivered.
     pub fn stop(&self) {
-        self.enqueue(|captions| captions.take().map(|mut c| c.finish_pending()).unwrap_or_default());
+        self.enqueue(|captions| {
+            let Some(mut captions) = captions.take() else { return Vec::new() };
+            let mut out = captions.finish_pending();
+            out.extend(captions.settle_all());
+            out
+        });
     }
 
     /// Makes events under the lock and queues them. One caller at a time gives the
@@ -136,7 +160,7 @@ mod tests {
             .collect();
 
             let collected = Arc::new(Collect::default());
-            let hosted = HostedEngine::new("es", dst.clone(), None, collected.clone());
+            let hosted = HostedEngine::new("es", dst.clone(), None, false, collected.clone());
             hosted.partial(" Hola ", "");
             hosted.partial("", ""); // empty: ignored
             hosted.partial("Hola  mundo", "Hello world");
@@ -151,7 +175,7 @@ mod tests {
     fn pending_sources_do_not_block_new_speech_and_stop_preserves_untranslated_lines() {
         let dir = temp_dir("pending");
         let collected = Arc::new(Collect::default());
-        let hosted = HostedEngine::new("es", Some("en".into()), Some(dir.clone()), collected.clone());
+        let hosted = HostedEngine::new("es", Some("en".into()), Some(dir.clone()), false, collected.clone());
         hosted.partial("Uno", "A");
         hosted.translation_pending("Uno", 100, 700);
         hosted.partial("Dos", "");
@@ -180,7 +204,7 @@ mod tests {
     #[test]
     fn history_rows_carry_the_given_times_and_load_in_start_order() {
         let dir = temp_dir("times");
-        let hosted = HostedEngine::new("es", Some("en".into()), Some(dir.clone()), Arc::new(Collect::default()));
+        let hosted = HostedEngine::new("es", Some("en".into()), Some(dir.clone()), false, Arc::new(Collect::default()));
         hosted.partial("Hola", "Hello");
         hosted.add_cue("[applause]", 61_500);
         hosted.finish("Hola.", "Hello.", 61_000, 63_250);
@@ -194,9 +218,59 @@ mod tests {
     }
 
     #[test]
+    fn hosted_speakers_share_the_audio_clock_and_flush_on_failure_or_stop() {
+        for failure in [true, false] {
+            let collected = Arc::new(Collect::default());
+            let dir = temp_dir(if failure { "failure" } else { "stop" });
+            let engine = HostedEngine::new("es", Some("en".into()), Some(dir.clone()), true, collected.clone());
+            engine.finish("¿Listo? Sí.", "Ready? Yes.", 50_000, 51_200);
+            engine.add_speaker(2, 51_000, 51_200);
+            engine.add_speaker(1, 50_000, 51_000);
+            engine.speakers_covered(51_200);
+            engine.finish("Dos", "Two", 52_000, 53_000);
+            engine.add_speaker(1, 52_000, 53_000);
+            engine.add_speaker(2, 52_200, 52_500);
+            if failure {
+                engine.speaker_detection_stopped();
+                engine.finish("Tres", "Three", 53_000, 54_000);
+                assert!(matches!(collected.0.lock().unwrap().last(), Some(CaptionEvent::Translation { segment: 3, .. })));
+            }
+            engine.stop();
+            let saved = history::load(&dir, &history::list(&dir, "").unwrap()[0].id).unwrap().segments;
+            let events = collected.0.lock().unwrap();
+            let shown: Vec<_> = events.iter().filter_map(|e| match e {
+                CaptionEvent::SpeakerLayout { parts, .. } => Some(parts.as_slice()),
+                _ => None,
+            }).flatten().cloned().collect();
+            assert_eq!(shown, saved[..3]);
+            assert_eq!(saved.len(), if failure { 4 } else { 3 });
+            assert_eq!(saved[0].source, "¿Listo?");
+            assert_eq!(saved[1].text, "Yes.");
+            assert_eq!(saved[1].speaker, Some(2));
+            assert!(saved[2].overlapping && saved[2].speaker.is_none());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_jump_in_file_time_cannot_expire_an_earlier_line() {
+        let events = Arc::new(Collect::default());
+        let engine = HostedEngine::new("en", None, None, true, events.clone());
+        engine.finish("First", "", 12_000, 12_150);
+        engine.finish("Second", "", 23_000, 23_150);
+        engine.add_speaker(1, 12_000, 12_150);
+        engine.speakers_covered(12_150);
+        assert!(matches!(events.0.lock().unwrap().last(), Some(CaptionEvent::Speaker { segment: 1, speaker: 1 })));
+        tokio::time::advance(std::time::Duration::from_millis(crate::captions::SPEAKER_WAIT_MS)).await;
+        engine.finish("Third", "", 23_500, 23_700);
+        assert!(matches!(events.0.lock().unwrap().last(), Some(CaptionEvent::SpeakerLayout { segment: 2, .. })));
+        engine.stop();
+    }
+
+    #[test]
     fn calls_after_stop_are_ignored() {
         let collected = Arc::new(Collect::default());
-        let hosted = HostedEngine::new("en", None, None, collected.clone());
+        let hosted = HostedEngine::new("en", None, None, false, collected.clone());
         hosted.partial("Hi", "");
         hosted.stop();
         hosted.partial("Hi there", "");
@@ -231,7 +305,7 @@ mod tests {
     #[test]
     fn a_listener_may_call_back_and_stop_inside_on_event() {
         let listener = Arc::new(Reentrant { engine: Mutex::new(Weak::new()), seen: Mutex::new(Vec::new()) });
-        let hosted = Arc::new(HostedEngine::new("en", None, None, listener.clone()));
+        let hosted = Arc::new(HostedEngine::new("en", None, None, false, listener.clone()));
         *listener.engine.lock().unwrap() = Arc::downgrade(&hosted);
         hosted.partial("Hi", "");
         hosted.finish("Hi there.", "", 0, 1);
