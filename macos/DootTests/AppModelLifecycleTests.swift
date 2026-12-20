@@ -1,5 +1,6 @@
 import AudioToolbox
 import DootCore
+import SwiftUI
 import XCTest
 
 @testable import Doot
@@ -21,6 +22,36 @@ final class AppModelLifecycleTests: XCTestCase {
       try journal.checkCancellation()
       Thread.sleep(forTimeInterval: 0.005)
     }
+  }
+
+  func testVisibleOverlayRecordsOneFrameForEachCaptionAndKeepsTimingsAfterStop() async throws {
+    try XCTSkipIf(NSScreen.screens.isEmpty, "A visible display is required for the frame callback")
+    let seen = JournalBox()
+    let model = AppModel(runner: { _, journal, ready, _ in
+      seen.journal = journal
+      try ready()
+      try Self.waitForCancel(journal)
+    }, defaults: try throwawayDefaults())
+    let window = NSWindow(contentRect: NSRect(x: 60, y: 60, width: 720, height: 180),
+      styleMask: .borderless, backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.contentView = NSHostingView(rootView: CaptionOverlayView(model: model))
+    window.orderFront(nil)
+    defer { window.close(); model.stop() }
+    model.start()
+    try await until("capture") { model.snapshot.phase == .capturing }
+    let journal = try XCTUnwrap(seen.journal)
+    let now = AudioConvertHostTimeToNanos(AudioGetCurrentHostTime())
+    journal.recordCapturedAudio([0.5], nanoseconds: now - 150_000_000, sampleRate: 16_000)
+    journal.onEvent(event: .sourcePartial(segment: 1, committed: "", tentative: "Hello"))
+    try await until("first frame") { journal.timingDiagnostics.cold.onsetToFirstOverlay.count == 1 }
+    journal.onEvent(event: .sourceFinal(segment: 1, text: "Hello."))
+    journal.onEvent(event: .sourcePartial(segment: 2, committed: "", tentative: "Next"))
+    try await until("second frame") { journal.timingDiagnostics.ongoing.eventToFirstOverlay.count == 1 }
+    model.stop()
+    try await until("idle") { model.snapshot.phase == .idle }
+    XCTAssertEqual(model.timingDiagnostics.overall.eventToFirstOverlay.count, 2)
+    XCTAssertGreaterThanOrEqual(try XCTUnwrap(model.timingDiagnostics.cold.onsetToFirstOverlay.p50Milliseconds), 150)
   }
 
   func testStopWhileStartingEndsIdleWithoutFailure() async throws {

@@ -55,6 +55,98 @@ final class EventJournalTests: XCTestCase {
     try journal.verify()
   }
 
+  func testUnavailableTranslationPassesAfterSourceFinalAndSealsSegment() throws {
+    let clock = FakeClock(now: 1_000_000_000)
+    let journal = EventJournal(clock: { clock.now }) { _ in }
+    journal.onEvent(event: .sourcePartial(segment: 1, committed: "", tentative: "hello"))
+    clock.now = 1_400_000_000
+    journal.onEvent(event: .sourceFinal(segment: 1, text: "hello"))
+    clock.now = 1_650_000_000
+    journal.onEvent(
+      event: .translation(segment: 1, committed: "", tentative: "", status: .unavailable, revision: 1))
+    try journal.verify()
+    XCTAssertEqual(journal.timingDiagnostics.overall.firstSourceToFirstTranslation.count, 0)
+    XCTAssertEqual(journal.timingDiagnostics.overall.sourceFinalToFinalTranslation.count, 0)
+
+    // Any translation after unavailable violates the sealed segment invariant.
+    journal.onEvent(
+      event: .translation(segment: 1, committed: "Hallo", tentative: "", status: .final, revision: 2))
+    XCTAssertThrowsError(try journal.verify())
+  }
+
+  func testUnavailableTranslationRejectsMissingSourceFinalAndNonEmptyText() {
+    let beforeFinal = EventJournal { _ in }
+    beforeFinal.onEvent(
+      event: .translation(segment: 1, committed: "", tentative: "", status: .unavailable, revision: 1))
+    XCTAssertThrowsError(try beforeFinal.verify())
+
+    let nonEmpty = EventJournal { _ in }
+    nonEmpty.onEvent(event: .sourceFinal(segment: 1, text: "hello"))
+    nonEmpty.onEvent(
+      event: .translation(segment: 1, committed: "x", tentative: "", status: .unavailable, revision: 1))
+    XCTAssertThrowsError(try nonEmpty.verify())
+  }
+
+  func testJournalTimingDiagnosticsIntegratesCaptureToWorkerOverlayAndSendDelays() throws {
+    let clock = FakeClock(now: 1_060_000_000)
+    let journal = EventJournal(clock: { clock.now }) { _ in }
+    journal.attach(EngineControl(setPaused: { _ in }, sentSeconds: { 4 }, sendDelaysMs: { [42, 68, 95] }))
+
+    // Silent chunk measures capture-to-worker without opening a speech onset.
+    journal.recordCapturedAudio([0, 0.001], nanoseconds: 1_000_000_000, sampleRate: 48_000)
+    // Paused chunk measures neither capture-to-worker nor onset.
+    journal.setPaused(true)
+    clock.now = 1_580_000_000
+    journal.recordCapturedAudio([0.5], nanoseconds: 1_500_000_000, sampleRate: 48_000)
+    journal.setPaused(false)
+
+    // Resumed audible chunk starts cold onset and records capture-to-worker (80 ms).
+    clock.now = 2_080_000_000
+    journal.recordCapturedAudio([0.5], nanoseconds: 2_000_000_000, sampleRate: 48_000)
+
+    // Sound cue does not consume the cold speech onset.
+    clock.now = 2_400_000_000
+    journal.expectCue("[music]")
+    journal.onEvent(event: .sourceFinal(segment: 1, text: ""))
+    journal.onEvent(
+      event: .translation(segment: 1, committed: "[music]", tentative: "", status: .final, revision: 1))
+    journal.recordOverlayPresented(segments: [1], at: 2_420_000_000)
+
+    // Segment 2 claims the cold onset and completes milestones + overlay presentation.
+    clock.now = 2_700_000_000
+    journal.onEvent(event: .sourcePartial(segment: 2, committed: "", tentative: "hello"))
+    journal.recordOverlayPresented(segments: [2], at: 2_725_000_000)
+    clock.now = 2_950_000_000
+    journal.onEvent(event: .sourcePartial(segment: 2, committed: "hello", tentative: " world"))
+    clock.now = 3_050_000_000
+    journal.onEvent(event: .translation(segment: 2, committed: "", tentative: "Hallo", status: .tentative, revision: 1))
+    clock.now = 3_300_000_000
+    journal.onEvent(event: .sourceFinal(segment: 2, text: "hello world"))
+    clock.now = 3_500_000_000
+    journal.onEvent(event: .translation(segment: 2, committed: "Hallo Welt", tentative: "", status: .final, revision: 2))
+    clock.now = 4_800_000_000
+    journal.onEvent(event: .speaker(segment: 2, speaker: 1))
+    journal.detach()
+
+    let diag = journal.timingDiagnostics
+    XCTAssertEqual(diag.captureToWorker.count, 2)
+    XCTAssertEqual(diag.captureToWorker.p50Milliseconds, 60)
+    XCTAssertEqual(diag.captureToWorker.p95Milliseconds, 80)
+    XCTAssertEqual(diag.captureToSend.count, 3)
+    XCTAssertEqual(diag.captureToSend.p50Milliseconds, 68)
+    XCTAssertEqual(diag.captureToSend.p95Milliseconds, 95)
+    XCTAssertEqual(diag.cold.segmentCount, 1)
+    XCTAssertEqual(diag.cold.onsetToFirstSource.p50Milliseconds, 700)
+    XCTAssertEqual(diag.cold.onsetToFirstOverlay.p50Milliseconds, 725)
+    XCTAssertEqual(diag.cold.eventToFirstOverlay.p50Milliseconds, 25)
+    XCTAssertEqual(diag.cold.firstSourceToStable.p50Milliseconds, 250)
+    XCTAssertEqual(diag.cold.firstSourceToFirstTranslation.p50Milliseconds, 350)
+    XCTAssertEqual(diag.cold.sourceFinalToFinalTranslation.p50Milliseconds, 200)
+    XCTAssertEqual(diag.cold.sourceFinalToSpeaker.p50Milliseconds, 1_500)
+    XCTAssertEqual(journal.captionLag.count, 1)
+    try journal.verify()
+  }
+
   func testOnlyErrorsTheCoreCannotRecoverFromEndAFileImport() {
     let journal = EventJournal { _ in }
     journal.onEvent(event: .error(message: "connection failed: dns; retrying in 1 s"))
@@ -164,5 +256,17 @@ final class EventJournalBoundsTests: XCTestCase {
       XCTAssertEqual(text.components(separatedBy: "; ").count, EventJournal.maxProblems + 1)
       XCTAssertTrue(text.hasSuffix("and 80 more"))
     }
+  }
+}
+
+private final class FakeClock: @unchecked Sendable {
+  private let lock = NSLock()
+  private var current: UInt64
+
+  init(now: UInt64) { current = now }
+
+  var now: UInt64 {
+    get { lock.withLock { current } }
+    set { lock.withLock { current = newValue } }
   }
 }

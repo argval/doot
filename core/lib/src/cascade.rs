@@ -1,7 +1,8 @@
 //! Text translation behind a transcription provider: speech is transcribed live (Gemini
 //! Transcribe Live), then the text goes to a text model. This avoids speech generation
 //! for captions, but slow text requests or service quotas can still delay translation.
-//! The open line gets a draft translation; each finished line is translated once, in order.
+//! Finished lines emit `TranslationPending` immediately so later partials and drafts never
+//! wait; `TranslationReady` resolves pending lines in FIFO order.
 
 use crate::context::{TextError, TextModel, strip_fence};
 use crate::provider::{ProviderConnection, ProviderError, ProviderEvent, SpeechProvider};
@@ -20,6 +21,8 @@ const TRANSLATE_TIMEOUT: Duration = Duration::from_secs(3);
 const CONTEXT_LINES: usize = 2;
 /// How long drafts stop after a rate limit without `Retry-After`.
 const DRAFT_PAUSE: Duration = Duration::from_secs(5);
+/// Bound concurrent final translation requests if a provider emits unusually many finals.
+const MAX_TRANSLATIONS: usize = 32;
 
 /// A transcription provider whose lines are translated by a text model.
 pub struct Cascade<P, M> {
@@ -46,6 +49,10 @@ impl<P: SpeechProvider, M: TextModel> SpeechProvider for Cascade<P, M> {
         let (tx, events) = mpsc::channel(32);
         tokio::spawn(run(inner.events, tx, self.translator.clone()));
         Ok(ProviderConnection { audio: inner.audio, events })
+    }
+
+    fn send_delays(&self) -> crate::provider::SendDelays {
+        self.inner.send_delays()
     }
 
     fn sent_samples(&self) -> Arc<AtomicU64> {
@@ -133,69 +140,109 @@ fn parse(reply: &str) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-enum Queued {
-    Ready(ProviderEvent),
-    Final { source: String, start: Instant, end: Instant, task: JoinHandle<Result<String, TextError>> },
+struct TranslationTask {
+    source: String,
+    task: JoinHandle<Result<String, TextError>>,
 }
 
-/// Translates one connection's events. Events leave in the order they came: a finished line
-/// waits for its translation, and later events wait behind it, so caption segments stay correct.
+impl Drop for TranslationTask {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Live open-utterance state. Resetting to `Default` aborts any in-flight draft and clears
+/// shown text so stale drafts cannot leak into a later utterance or terminal flush.
+#[derive(Default)]
+struct OpenLine {
+    source: String,
+    drafted: String,
+    shown: String,
+    in_flight: Option<TranslationTask>,
+}
+
+impl OpenLine {
+    /// Awaits the in-flight draft task. Call only when `in_flight.is_some()`.
+    async fn finish_draft(&mut self) -> Result<String, TextError> {
+        let Some(draft) = self.in_flight.as_mut() else { return std::future::pending().await };
+        (&mut draft.task).await.unwrap_or_else(|e| Err(TextError::Failed(e.to_string())))
+    }
+}
+
+/// Lifecycle of the inner event stream. Pending translations always flush before exit.
+enum InputState {
+    Open,
+    Closed,
+    Ending(ProviderEvent),
+}
+
+/// Translates one connection's events. Finals emit `TranslationPending` immediately and resolve
+/// as `TranslationReady` in FIFO order, so later partials and drafts never block on slow finals.
 /// Only one draft request runs at a time, for the newest text of the open line.
 async fn run<M: TextModel>(mut input: mpsc::Receiver<ProviderEvent>, out: mpsc::Sender<ProviderEvent>, translator: Translator<M>) {
-    let mut queue: VecDeque<Queued> = VecDeque::new();
-    // The open line: its newest text, the text being drafted (with its request), and the last draft.
-    let mut open = String::new();
-    let mut draft: Option<(String, JoinHandle<Result<String, TextError>>)> = None;
-    let (mut drafted, mut shown) = (String::new(), String::new());
+    let mut pending: VecDeque<TranslationTask> = VecDeque::new();
+    let mut open = OpenLine::default();
     let mut drafts_paused = None::<Instant>;
     let mut warned = false;
-    let mut input_open = true;
+    let mut input_state = InputState::Open;
     loop {
         let mut ready = Vec::new();
         tokio::select! {
-            event = input.recv(), if input_open => match event {
+            event = input.recv(), if matches!(input_state, InputState::Open) => match event {
                 Some(ProviderEvent::Partial { source, .. }) => {
-                    if queue.is_empty() && source != open {
-                        ready.push(ProviderEvent::Partial { source: source.clone(), translation: shown.clone() });
+                    if source.is_empty() {
+                        open = OpenLine::default();
+                    } else if source != open.source {
+                        open.source = source;
+                        ready.push(ProviderEvent::Partial { source: open.source.clone(), translation: open.shown.clone() });
                     }
-                    open = source;
                 }
                 Some(ProviderEvent::Final { source, start, end, .. }) => {
-                    if let Some((_, task)) = draft.take() {
-                        task.abort();
+                    open = OpenLine::default();
+                    if pending.len() >= MAX_TRANSLATIONS {
+                        ready.push(ProviderEvent::Final { source, translation: String::new(), start, end });
+                        ready.push(ProviderEvent::Warning("Translation backlog is full; showing original speech".into()));
+                    } else {
+                        let task = translator.spawn(&source);
+                        ready.push(ProviderEvent::TranslationPending { source: source.clone(), start, end });
+                        pending.push_back(TranslationTask { source, task });
                     }
-                    (open, drafted, shown) = Default::default();
-                    let task = translator.spawn(&source);
-                    queue.push_back(Queued::Final { source, start, end, task });
                 }
-                Some(other) => queue.push_back(Queued::Ready(other)),
-                None => input_open = false,
+                Some(event @ (ProviderEvent::Reconnect | ProviderEvent::Closed(_) | ProviderEvent::Failed(_))) => {
+                    open = OpenLine::default();
+                    input_state = InputState::Ending(event);
+                }
+                Some(other) => ready.push(other),
+                None => {
+                    open = OpenLine::default();
+                    input_state = InputState::Closed;
+                }
             },
-            result = finished(&mut queue), if matches!(queue.front(), Some(Queued::Final { .. })) => {
-                let Some(Queued::Final { source, start, end, .. }) = queue.pop_front() else { unreachable!() };
+            result = finished(&mut pending), if !pending.is_empty() => {
+                let item = pending.pop_front().expect("guarded");
+                let mut failure_warning = None;
                 let translation = result.unwrap_or_else(|e| {
                     tracing::warn!("caption translation failed: {e}");
                     if !std::mem::replace(&mut warned, true) {
-                        ready.push(ProviderEvent::Warning(format!("Translation failed ({e}); showing original speech")));
+                        failure_warning = Some(ProviderEvent::Warning(format!("Translation failed ({e}); showing original speech")));
                     }
                     String::new()
                 });
                 if !translation.is_empty() {
-                    translator.remember(&source, &translation);
+                    translator.remember(&item.source, &translation);
                 }
-                ready.insert(0, ProviderEvent::Final { source, translation, start, end });
-                // The open line waited behind this one; show it now.
-                if queue.is_empty() && !open.is_empty() {
-                    ready.push(ProviderEvent::Partial { source: open.clone(), translation: shown.clone() });
+                ready.push(ProviderEvent::TranslationReady { translation });
+                if let Some(warning) = failure_warning {
+                    ready.push(warning);
                 }
             }
-            result = async { (&mut draft.as_mut().expect("guarded").1).await }, if draft.is_some() => {
-                let (text, _) = draft.take().expect("guarded");
-                match result.unwrap_or_else(|e| Err(TextError::Failed(e.to_string()))) {
+            result = open.finish_draft(), if matches!(input_state, InputState::Open) && open.in_flight.is_some() => {
+                let draft = open.in_flight.take().expect("guarded");
+                match result {
                     Ok(translation) => {
-                        shown = translation;
-                        if queue.is_empty() && !open.is_empty() {
-                            ready.push(ProviderEvent::Partial { source: open.clone(), translation: shown.clone() });
+                        if draft.source == open.source && !open.source.is_empty() && translation != open.shown {
+                            open.shown = translation;
+                            ready.push(ProviderEvent::Partial { source: open.source.clone(), translation: open.shown.clone() });
                         }
                     }
                     Err(TextError::RateLimited { retry_after }) => {
@@ -203,79 +250,75 @@ async fn run<M: TextModel>(mut input: mpsc::Receiver<ProviderEvent>, out: mpsc::
                         drafts_paused = Some(Instant::now() + retry_after.unwrap_or(DRAFT_PAUSE));
                     }
                     // ponytail: a failed draft is only logged; the finished line reports failures.
-                    Err(e) => tracing::debug!(draft = %text, "draft translation failed: {e}"),
+                    Err(e) => tracing::debug!("draft translation failed: {e}"),
                 }
             }
-        }
-        while let Some(Queued::Ready(_)) = queue.front() {
-            let Some(Queued::Ready(event)) = queue.pop_front() else { unreachable!() };
-            ready.push(event);
+            _ = out.closed() => return,
         }
         for event in ready {
-            let terminal = matches!(event, ProviderEvent::Reconnect | ProviderEvent::Closed(_) | ProviderEvent::Failed(_));
-            if out.send(event).await.is_err() || terminal {
-                return abort_all(queue, draft);
+            if out.send(event).await.is_err() {
+                return;
             }
         }
-        let paused = drafts_paused.is_some_and(|until| Instant::now() < until);
-        if draft.is_none() && queue.is_empty() && !paused && !open.is_empty() && open != drafted {
-            drafted = open.clone();
-            draft = Some((open.clone(), translator.spawn(&open)));
+        if matches!(input_state, InputState::Open) {
+            let paused = drafts_paused.is_some_and(|until| Instant::now() < until);
+            if open.in_flight.is_none() && !paused && !open.source.is_empty() && open.source != open.drafted {
+                open.drafted = open.source.clone();
+                open.in_flight = Some(TranslationTask { source: open.source.clone(), task: translator.spawn(&open.source) });
+            }
         }
-        if !input_open && queue.is_empty() {
-            return abort_all(queue, draft);
+        if !matches!(input_state, InputState::Open) && pending.is_empty() {
+            if let InputState::Ending(event) = input_state {
+                let _ = out.send(event).await;
+            }
+            return;
         }
     }
 }
 
-/// The result of the translation at the front of the queue (a `Final`).
-async fn finished(queue: &mut VecDeque<Queued>) -> Result<String, TextError> {
-    let Some(Queued::Final { task, .. }) = queue.front_mut() else { return std::future::pending().await };
-    task.await.unwrap_or_else(|e| Err(TextError::Failed(e.to_string())))
-}
-
-fn abort_all(queue: VecDeque<Queued>, draft: Option<(String, JoinHandle<Result<String, TextError>>)>) {
-    for item in queue {
-        if let Queued::Final { task, .. } = item {
-            task.abort();
-        }
-    }
-    if let Some((_, task)) = draft {
-        task.abort();
-    }
+/// The result of the oldest pending final translation.
+async fn finished(pending: &mut VecDeque<TranslationTask>) -> Result<String, TextError> {
+    let Some(item) = pending.front_mut() else { return std::future::pending().await };
+    (&mut item.task).await.unwrap_or_else(|e| Err(TextError::Failed(e.to_string())))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::oneshot;
 
-    /// Translates "Text:\n<x>" to "<X>" (upper case) after the next delay in its list.
-    #[derive(Clone, Default)]
-    struct Upper {
-        delays: Arc<Mutex<VecDeque<Duration>>>,
-        prompts: Arc<Mutex<Vec<String>>>,
-        fail: bool,
+    struct ModelCall {
+        prompt: String,
+        reply: oneshot::Sender<Result<String, TextError>>,
     }
 
-    impl TextModel for Upper {
+    /// Test model that hands each request to the test so completion order is explicit.
+    #[derive(Clone)]
+    struct Controlled {
+        calls: mpsc::Sender<ModelCall>,
+    }
+
+    impl TextModel for Controlled {
         async fn generate(&self, _system: &str, prompt: &str, _search: bool) -> Result<String, TextError> {
-            lock(&self.prompts).push(prompt.to_owned());
-            let delay = lock(&self.delays).pop_front().unwrap_or_default();
-            tokio::time::sleep(delay).await;
-            if self.fail {
-                return Err(TextError::Failed("down".into()));
-            }
-            let text = prompt.rsplit("Text:\n").next().unwrap_or_default();
-            Ok(serde_json::json!({ "translation": text.to_uppercase() }).to_string())
+            let (reply, rx) = oneshot::channel();
+            self.calls.send(ModelCall { prompt: prompt.to_owned(), reply }).await.map_err(|_| TextError::Failed("closed".into()))?;
+            let text = rx.await.map_err(|_| TextError::Failed("dropped".into()))??;
+            Ok(serde_json::json!({ "translation": text }).to_string())
         }
     }
 
-    fn start(model: Upper) -> (mpsc::Sender<ProviderEvent>, mpsc::Receiver<ProviderEvent>) {
+    fn start<M: TextModel>(model: M) -> (mpsc::Sender<ProviderEvent>, mpsc::Receiver<ProviderEvent>) {
         let translator = Translator { model: Arc::new(model), system: system_prompt("es", "en"), prompt: Arc::default(), recent: Arc::default() };
-        let (input, rx) = mpsc::channel(32);
-        let (tx, out) = mpsc::channel(32);
+        let (input, rx) = mpsc::channel(64);
+        let (tx, out) = mpsc::channel(64);
         tokio::spawn(run(rx, tx, translator));
         (input, out)
+    }
+
+    fn controlled() -> (mpsc::Sender<ProviderEvent>, mpsc::Receiver<ProviderEvent>, mpsc::Receiver<ModelCall>) {
+        let (calls_tx, calls_rx) = mpsc::channel(64);
+        let (input, out) = start(Controlled { calls: calls_tx });
+        (input, out, calls_rx)
     }
 
     fn partial(source: &str) -> ProviderEvent {
@@ -287,59 +330,143 @@ mod tests {
         ProviderEvent::Final { source: source.into(), translation: String::new(), start: now, end: now }
     }
 
-    async fn collect(mut out: mpsc::Receiver<ProviderEvent>) -> Vec<(String, String, bool)> {
-        let mut seen = Vec::new();
-        while let Some(event) = out.recv().await {
-            match event {
-                ProviderEvent::Partial { source, translation } => seen.push((source, translation, false)),
-                ProviderEvent::Final { source, translation, .. } => seen.push((source, translation, true)),
-                ProviderEvent::Warning(message) => seen.push((message, String::new(), false)),
-                other => seen.push((format!("{other:?}"), String::new(), false)),
-            }
-        }
-        seen
+    async fn next_event(out: &mut mpsc::Receiver<ProviderEvent>) -> ProviderEvent {
+        timeout(Duration::from_secs(2), out.recv()).await.expect("event deadline").expect("event stream closed")
+    }
+
+    async fn next_call(calls: &mut mpsc::Receiver<ModelCall>) -> ModelCall {
+        timeout(Duration::from_secs(2), calls.recv()).await.expect("model call deadline").expect("model calls closed")
     }
 
     #[tokio::test]
-    async fn finished_lines_keep_their_order_when_a_later_translation_returns_first() {
-        let model = Upper { delays: Arc::new(Mutex::new([Duration::from_millis(80), Duration::ZERO].into())), ..Upper::default() };
-        let (input, out) = start(model.clone());
+    async fn finished_lines_emit_pending_at_once_and_keep_fifo_when_later_returns_first() {
+        let (input, mut out, mut calls) = controlled();
         input.send(final_("uno")).await.unwrap();
+        assert!(matches!(next_event(&mut out).await, ProviderEvent::TranslationPending { source, .. } if source == "uno"));
+        let first = next_call(&mut calls).await;
         input.send(final_("dos")).await.unwrap();
-        drop(input);
-        let seen = collect(out).await;
-        assert_eq!(seen, [("uno".into(), "UNO".into(), true), ("dos".into(), "DOS".into(), true)]);
+        assert!(matches!(next_event(&mut out).await, ProviderEvent::TranslationPending { source, .. } if source == "dos"));
+        let second = next_call(&mut calls).await;
         // Both requests started before either answered, so the second had no context yet.
-        assert!(!lock(&model.prompts)[1].contains("Earlier lines"));
-    }
-
-    #[tokio::test]
-    async fn the_open_line_shows_at_once_then_gets_a_draft_and_waits_behind_a_finished_line() {
-        let model = Upper { delays: Arc::new(Mutex::new([Duration::from_millis(50)].into())), ..Upper::default() };
-        let (input, out) = start(model.clone());
-        input.send(final_("hola")).await.unwrap();
-        input.send(partial("qué tal")).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!second.prompt.contains("Earlier lines"));
+        second.reply.send(Ok("DOS".into())).unwrap();
+        tokio::task::yield_now().await;
+        assert!(out.try_recv().is_err(), "later translation must wait for earlier pending source");
+        first.reply.send(Ok("UNO".into())).unwrap();
+        assert_eq!(next_event(&mut out).await, ProviderEvent::TranslationReady { translation: "UNO".into() });
+        assert_eq!(next_event(&mut out).await, ProviderEvent::TranslationReady { translation: "DOS".into() });
         drop(input);
-        let seen = collect(out).await;
-        assert_eq!(seen[0], ("hola".into(), "HOLA".into(), true));
-        assert_eq!(seen[1], ("qué tal".into(), String::new(), false));
-        assert_eq!(seen[2], ("qué tal".into(), "QUÉ TAL".into(), false));
-        assert!(lock(&model.prompts)[1].contains("Earlier lines:\nhola => HOLA"));
+        assert_eq!(out.recv().await, None);
     }
 
     #[tokio::test]
-    async fn a_failed_translation_shows_the_source_and_warns_once() {
-        let (input, out) = start(Upper { fail: true, ..Upper::default() });
+    async fn slow_final_translation_never_blocks_new_partials_or_drafts() {
+        let (input, mut out, mut calls) = controlled();
+        input.send(final_("hola")).await.unwrap();
+        assert!(matches!(next_event(&mut out).await, ProviderEvent::TranslationPending { source, .. } if source == "hola"));
+        let first_final = next_call(&mut calls).await;
+
+        // While the earlier final is still in flight, new partials and drafts flow immediately.
+        input.send(partial("qué tal")).await.unwrap();
+        assert_eq!(next_event(&mut out).await, ProviderEvent::Partial { source: "qué tal".into(), translation: String::new() });
+        let draft_call = next_call(&mut calls).await;
+        assert!(draft_call.prompt.ends_with("Text:\nqué tal"));
+        draft_call.reply.send(Ok("QUÉ TAL".into())).unwrap();
+        assert_eq!(next_event(&mut out).await, ProviderEvent::Partial { source: "qué tal".into(), translation: "QUÉ TAL".into() });
+
+        // Now complete the earlier final and confirm subsequent requests see it as context.
+        first_final.reply.send(Ok("HOLA".into())).unwrap();
+        assert_eq!(next_event(&mut out).await, ProviderEvent::TranslationReady { translation: "HOLA".into() });
+        input.send(final_("qué tal?")).await.unwrap();
+        assert!(matches!(next_event(&mut out).await, ProviderEvent::TranslationPending { source, .. } if source == "qué tal?"));
+        let second_final = next_call(&mut calls).await;
+        assert!(second_final.prompt.contains("Earlier lines:\nhola => HOLA"));
+        second_final.reply.send(Ok("QUÉ TAL?".into())).unwrap();
+        assert_eq!(next_event(&mut out).await, ProviderEvent::TranslationReady { translation: "QUÉ TAL?".into() });
+        drop(input);
+        assert_eq!(out.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn stale_drafts_are_discarded_or_aborted_and_terminal_flushes_pending_first() {
+        let (input, mut out, mut calls) = controlled();
+        // A draft whose source changed in flight is discarded and replaced by the latest source.
+        input.send(partial("viejo")).await.unwrap();
+        assert_eq!(next_event(&mut out).await, ProviderEvent::Partial { source: "viejo".into(), translation: String::new() });
+        let superseded = next_call(&mut calls).await;
+        input.send(partial("viejo cambiado")).await.unwrap();
+        assert_eq!(next_event(&mut out).await, ProviderEvent::Partial { source: "viejo cambiado".into(), translation: String::new() });
+        superseded.reply.send(Ok("OLD".into())).unwrap();
+        let fresh = next_call(&mut calls).await;
+        assert!(fresh.prompt.ends_with("Text:\nviejo cambiado"));
+        assert!(out.try_recv().is_err(), "stale draft for superseded partial must not be emitted");
+
+        // Finalizing aborts the in-flight draft and clears shown state; terminal flushes pending first.
+        input.send(final_("viejo cambiado.")).await.unwrap();
+        assert!(matches!(next_event(&mut out).await, ProviderEvent::TranslationPending { source, .. } if source == "viejo cambiado."));
+        let pending_final = next_call(&mut calls).await;
+        assert!(fresh.reply.send(Ok("STALE FINAL".into())).is_err(), "in-flight draft must be aborted on Final");
+
+        input.send(partial("nuevo")).await.unwrap();
+        assert_eq!(next_event(&mut out).await, ProviderEvent::Partial { source: "nuevo".into(), translation: String::new() });
+        let ending_draft = next_call(&mut calls).await;
+        input.send(ProviderEvent::Reconnect).await.unwrap();
+        tokio::task::yield_now().await;
+        assert!(out.try_recv().is_err(), "Reconnect must wait for pending translations to flush");
+        assert!(ending_draft.reply.send(Ok("STALE END".into())).is_err(), "draft must be aborted on terminal event");
+
+        pending_final.reply.send(Ok("OLD CHANGED.".into())).unwrap();
+        assert_eq!(next_event(&mut out).await, ProviderEvent::TranslationReady { translation: "OLD CHANGED.".into() });
+        assert_eq!(next_event(&mut out).await, ProviderEvent::Reconnect);
+        assert_eq!(out.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn a_failed_translation_signals_empty_ready_warns_once_and_flushes_before_closed() {
+        let (input, mut out, mut calls) = controlled();
         input.send(final_("uno")).await.unwrap();
+        assert!(matches!(next_event(&mut out).await, ProviderEvent::TranslationPending { source, .. } if source == "uno"));
+        let first = next_call(&mut calls).await;
         input.send(final_("dos")).await.unwrap();
+        assert!(matches!(next_event(&mut out).await, ProviderEvent::TranslationPending { source, .. } if source == "dos"));
+        let second = next_call(&mut calls).await;
         input.send(ProviderEvent::Closed(Some("bye".into()))).await.unwrap();
-        let seen = collect(out).await;
-        assert_eq!(seen.len(), 4, "{seen:?}");
-        assert_eq!((seen[0].1.as_str(), seen[0].2), ("", true));
-        assert!(seen[1].0.starts_with("Translation failed"));
-        assert_eq!((seen[2].0.as_str(), seen[2].2), ("dos", true));
-        assert!(seen[3].0.starts_with("Closed"));
+
+        first.reply.send(Err(TextError::Failed("down".into()))).unwrap();
+        second.reply.send(Err(TextError::Failed("down".into()))).unwrap();
+        assert_eq!(next_event(&mut out).await, ProviderEvent::TranslationReady { translation: String::new() });
+        assert!(matches!(next_event(&mut out).await, ProviderEvent::Warning(w) if w.starts_with("Translation failed")));
+        assert_eq!(next_event(&mut out).await, ProviderEvent::TranslationReady { translation: String::new() });
+        assert_eq!(next_event(&mut out).await, ProviderEvent::Closed(Some("bye".into())));
+        assert_eq!(out.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn backlog_cap_emits_untranslated_final_without_breaking_fifo() {
+        let (input, mut out, mut calls) = controlled();
+        let mut held = Vec::with_capacity(MAX_TRANSLATIONS);
+        for i in 0..MAX_TRANSLATIONS {
+            let text = format!("line-{i}");
+            input.send(final_(&text)).await.unwrap();
+            assert!(matches!(next_event(&mut out).await, ProviderEvent::TranslationPending { source, .. } if source == text));
+            held.push(next_call(&mut calls).await);
+        }
+
+        // The next final exceeds MAX_TRANSLATIONS: it finishes untranslated without touching FIFO.
+        input.send(final_("overflow")).await.unwrap();
+        assert!(matches!(next_event(&mut out).await, ProviderEvent::Final { source, translation, .. } if source == "overflow" && translation.is_empty()));
+        assert!(matches!(next_event(&mut out).await, ProviderEvent::Warning(w) if w.contains("backlog is full")));
+        assert!(calls.try_recv().is_err(), "overflow must not spawn a new translation task");
+
+        // Complete held translations in reverse order; outputs still arrive in FIFO order.
+        for (i, call) in held.into_iter().enumerate().rev() {
+            call.reply.send(Ok(format!("LINE-{i}"))).unwrap();
+        }
+        for i in 0..MAX_TRANSLATIONS {
+            assert_eq!(next_event(&mut out).await, ProviderEvent::TranslationReady { translation: format!("LINE-{i}") });
+        }
+        drop(input);
+        assert_eq!(out.recv().await, None);
     }
 
     #[test]

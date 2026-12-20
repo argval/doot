@@ -37,7 +37,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .general: "overlay show hide click-through position size reset"
         case .captions: "appearance preview transparency opacity font text size original speech sound cues applause laughter music experimental speaker colours colors voices download model remove"
         case .history: "saved sessions transcript captions save keep retention days delete old search rename copy export txt srt vtt webvtt json import file audio video subtitles cancel"
-        case .connection: "Core Audio capture status failure notice delay latency lag p50 p95 median events log usage sent minutes pause after limit session silence gate"
+        case .connection: "Core Audio capture status failure notice delay latency lag p50 p95 median events log usage sent minutes pause after limit session silence gate timing diagnostics cold post-pause ongoing source stable translation speaker overlay frame worker send"
         case .about: "Doot version SwiftUI AppKit Rust"
         }
         return query.split(whereSeparator: { $0.isWhitespace }).allSatisfy {
@@ -54,6 +54,7 @@ struct DootSettingsView: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @State private var page: SettingsPage? = .setup
     @State private var search = ""
+    @State private var timingRegime: SpeechRegime? = nil
 
     init(model: AppModel, page: SettingsPage = .setup) {
         self.model = model
@@ -267,6 +268,7 @@ struct DootSettingsView: View {
                 Button(model.captureLabel, action: model.toggleCapture)
                     .disabled(model.snapshot.phase == .stopping || model.quitting)
             }
+            timingDiagnosticsSection
             Section {
                 LabeledContent("Sent this session", value: UsageFormat.duration(model.onDevice ? 0 : model.sessionSentSeconds))
                 if model.onDevice {
@@ -315,6 +317,43 @@ struct DootSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .onAppear { model.setDiagnosticsVisible(true) }
+        .onDisappear { model.setDiagnosticsVisible(false) }
+    }
+
+    /// Shows bounded, metadata-only timing percentiles and counts across pipeline stages and speech states.
+    private var timingDiagnosticsSection: some View {
+        let diagnostics = model.timingDiagnostics
+        let scope = diagnostics.summary(for: timingRegime)
+        return Section("Timing diagnostics") {
+            LabeledContent("Capture → worker", value: diagnostics.captureToWorker.text)
+            LabeledContent("Capture → network send", value: diagnostics.captureToSend.count == 0 && model.onDevice ? "On device" : diagnostics.captureToSend.text)
+            Picker("Speech state", selection: $timingRegime) {
+                Text("All").tag(SpeechRegime?.none)
+                ForEach(SpeechRegime.allCases, id: \.self) { regime in
+                    Text(regime.label).tag(SpeechRegime?.some(regime))
+                }
+            }
+            .pickerStyle(.segmented)
+            .accessibilityLabel("Timing diagnostics speech state filter")
+            LabeledContent("Speech segments", value: "\(scope.segmentCount)")
+            if timingRegime == .ongoing {
+                Text("Continuous speech has no new sound onset. Timing starts with the first text.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                LabeledContent("Onset → first source", value: scope.onsetToFirstSource.text)
+                LabeledContent("Onset → first translation", value: scope.onsetToFirstTranslation.text)
+                LabeledContent("Onset → overlay frame", value: scope.onsetToFirstOverlay.text)
+            }
+            LabeledContent("First source → stable words", value: scope.firstSourceToStable.text)
+            LabeledContent("First source → first translation", value: scope.firstSourceToFirstTranslation.text)
+            LabeledContent("Source final → final translation", value: scope.sourceFinalToFinalTranslation.text)
+            LabeledContent("Source final → speaker", value: scope.sourceFinalToSpeaker.text)
+            LabeledContent("First text → overlay frame", value: scope.eventToFirstOverlay.text)
+            Text("p50 is the median. p95 is the time within which 95% of samples finish. Doot uses the last 40 samples per stage and 256 for network sends. The first display refresh callback estimates when a caption appears. Timing data contains no text or audio.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .monospacedDigit()
     }
 
     /// Routes edits through the model so preferences can be normalized and saved.

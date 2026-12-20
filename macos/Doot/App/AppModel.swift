@@ -1,4 +1,5 @@
 import AppKit
+import AudioToolbox
 import AuthenticationServices
 import DootCore
 import SwiftUI
@@ -51,6 +52,7 @@ final class AppModel: ObservableObject {
   @Published private(set) var quitting = false
   @Published private(set) var eventLog: [String] = []
   @Published private(set) var captionLag = CaptionLagSummary()
+  @Published private(set) var timingDiagnostics = DiagnosticTimingSummary()
   /// Seconds of audio sent to the service in the current or last capture.
   @Published private(set) var sessionSentSeconds = 0.0
   /// Bumped when a History prune finishes, so the History page reloads its list.
@@ -66,7 +68,8 @@ final class AppModel: ObservableObject {
   private let preview: Bool
   private var store = CaptionStore()
   private var journal: EventJournal?
-  private var sessionID = UUID()
+  private(set) var sessionID = UUID()
+  private var diagnosticsVisible = false
   private var overlay: OverlayPanelController?
   private var settingsWindow: NSWindow?
   private var expiryTimer: Timer?
@@ -412,6 +415,7 @@ final class AppModel: ObservableObject {
     if importURL != nil { message = nil }
     eventLog = []
     captionLag = CaptionLagSummary()
+    timingDiagnostics = DiagnosticTimingSummary()
     sessionSentSeconds = 0
     limit = SessionLimit()
     let options = preferences
@@ -587,6 +591,7 @@ final class AppModel: ObservableObject {
         if let completedFailure { self.snapshot.failure = completedFailure }
         // The engine has stopped, so this last read counts everything that was sent.
         self.pollUsage()
+        self.refreshDiagnostics()
         self.journal = nil
         self.historyRevision += 1
         self.accountPollTask?.cancel()
@@ -629,15 +634,34 @@ final class AppModel: ObservableObject {
     }
   }
 
-  /// Reads the sent audio and enforces the session limit.
+  /// Reads the sent audio, refreshes diagnostics when open, and enforces the session limit.
   private func pollUsage() {
     guard let journal else { return }
+    if diagnosticsVisible { refreshDiagnostics() }
     guard sessionRoute.isCloud else { sessionSentSeconds = 0; return }
     let sent = journal.sentSeconds
     if sent != sessionSentSeconds { sessionSentSeconds = sent }
     if (snapshot.phase == .capturing || snapshot.phase == .importing), limit.reached(sent: sent, minutes: limitMinutes) {
       pause(reason: "Session limit reached (\(limitMinutes) min). Resume to continue.")
     }
+  }
+
+  /// Tracks whether the Connection diagnostics view is open so polling avoids excess publishing.
+  func setDiagnosticsVisible(_ visible: Bool) {
+    diagnosticsVisible = visible
+    if visible { refreshDiagnostics() }
+  }
+
+  /// Pulls the latest metadata-only timing summary from the active journal if values changed.
+  func refreshDiagnostics() {
+    guard let next = journal?.timingDiagnostics, next != timingDiagnostics else { return }
+    timingDiagnostics = next
+  }
+
+  /// The first refresh callback after drawing estimates the time a caption appears.
+  func recordOverlayPresented(segments: [UInt64]) {
+    guard !preview, !segments.isEmpty, let journal else { return }
+    journal.recordOverlayPresented(segments: segments, at: AudioConvertHostTimeToNanos(AudioGetCurrentHostTime()))
   }
 
   /// The picker and drop target enter through the same local-file and activity checks.
@@ -975,6 +999,7 @@ final class AppModel: ObservableObject {
   func showSettings(page: SettingsPage) {
     settingsPage = page
     refreshAccount()
+    if page == .connection { refreshDiagnostics() }
     if settingsWindow == nil {
       let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 860, height: 620),
         styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)

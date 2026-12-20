@@ -196,6 +196,69 @@ fn ends_with_abbreviation(sentence: &str) -> bool {
     matches!(word, "Mr" | "Mrs" | "Ms" | "Dr" | "Prof" | "Sr" | "Jr") || (word.len() == 1 && word.as_bytes()[0].is_ascii_uppercase())
 }
 
+/// True when `text` ends with sentence-ending punctuation and not an abbreviation or ellipsis.
+pub fn ends_sentence(text: &str) -> bool {
+    let trimmed = text.trim().trim_end_matches(['"', '\'', '”', '’', ')', ']', '»']);
+    let Some(last) = trimmed.chars().last() else { return false };
+    if !trimmed.chars().any(char::is_alphanumeric) {
+        return false;
+    }
+    match last {
+        '。' | '！' | '？' | '!' | '?' | '।' | '॥' => true,
+        '.' => !trimmed.ends_with("..") && !ends_with_abbreviation(trimmed),
+        _ => false,
+    }
+}
+
+/// Splits `text` at the last finished sentence boundary into `(finished, tail)`.
+/// A sentence at the end of `text` counts as finished when `ends_sentence` is true.
+pub fn split_finished_prefix(text: &str) -> (String, String) {
+    let text = normalize(text);
+    if text.is_empty() {
+        return (String::new(), String::new());
+    }
+    let mut finished = String::new();
+    let mut rest = text;
+    while let Some((done, after)) = split_sentence(&rest) {
+        finished = append_committed(&finished, &done);
+        rest = after;
+    }
+    if ends_sentence(&rest) {
+        finished = append_committed(&finished, &rest);
+        rest.clear();
+    }
+    (finished, rest)
+}
+
+/// Joins a carried-over fragment with the next activity's text.
+pub fn join_continuation(carry: &str, next: &str) -> String {
+    join_continuation_with_offset(carry, next).0
+}
+
+/// Joins a carried-over fragment with the next activity's text, returning the normalized
+/// combined text and the byte offset where `next` starts inside it.
+pub fn join_continuation_with_offset(carry: &str, next: &str) -> (String, usize) {
+    let (carry, next) = (normalize(carry), normalize(next));
+    if carry.is_empty() {
+        return (next, 0);
+    }
+    if next.is_empty() {
+        let end = carry.len();
+        return (carry, end);
+    }
+    let attach = next.chars().next().is_some_and(|c| {
+        matches!(c, '.' | ',' | '!' | '?' | ';' | ':' | '…' | '।' | '॥' | '。' | '！' | '？' | '、' | '，' | ')' | ']' | '”' | '’' | '»')
+            || (spaceless(c) && carry.chars().last().is_some_and(spaceless))
+    });
+    if attach {
+        let offset = carry.len();
+        (format!("{carry}{next}"), offset)
+    } else {
+        let offset = carry.len() + 1;
+        (format!("{carry} {next}"), offset)
+    }
+}
+
 /// Removes text that an earlier split already finished, for a provider that
 /// sends the whole utterance again. Only letters and digits are compared: the
 /// service sends the same text again with a space dropped ("andwelcome") or
@@ -421,6 +484,33 @@ mod tests {
         assert_eq!(split("It costs 3.5 dollars, approx. the same"), None);
         assert_eq!(split("これは文です。次の").as_deref(), Some("これは文です。|次の"));
         assert_eq!(split("\"Stop!\" he said").as_deref(), Some("\"Stop!\"|he said"));
+    }
+
+    #[test]
+    fn splits_finished_prefix_and_keeps_incomplete_tail() {
+        assert_eq!(split_finished_prefix(""), ("".into(), "".into()));
+        assert_eq!(split_finished_prefix("..."), ("".into(), "...".into()));
+        assert_eq!(split_finished_prefix("Hello world"), ("".into(), "Hello world".into()));
+        assert_eq!(split_finished_prefix("Hello world."), ("Hello world.".into(), "".into()));
+        assert_eq!(split_finished_prefix("\"Stop!\""), ("\"Stop!\"".into(), "".into()));
+        assert_eq!(split_finished_prefix("First sentence. Second starts"), ("First sentence.".into(), "Second starts".into()));
+        assert_eq!(split_finished_prefix("First sentence. Second sentence."), ("First sentence. Second sentence.".into(), "".into()));
+        assert_eq!(split_finished_prefix("He met Dr."), ("".into(), "He met Dr.".into()));
+        assert_eq!(split_finished_prefix("First. He met U.S."), ("First.".into(), "He met U.S.".into()));
+        assert_eq!(split_finished_prefix("I was going..."), ("".into(), "I was going...".into()));
+        assert_eq!(split_finished_prefix("これは文です。次の"), ("これは文です。".into(), "次の".into()));
+        assert_eq!(split_finished_prefix("これは文です。"), ("これは文です。".into(), "".into()));
+    }
+
+    #[test]
+    fn joins_continuations_with_exact_next_offset() {
+        assert_eq!(join_continuation_with_offset("", "Next"), ("Next".into(), 0));
+        assert_eq!(join_continuation_with_offset("Carry", ""), ("Carry".into(), 5));
+        assert_eq!(join_continuation_with_offset("He dribbles", "past two."), ("He dribbles past two.".into(), 12));
+        assert_eq!(join_continuation_with_offset("He dribbles", ". Next"), ("He dribbles. Next".into(), 11));
+        assert_eq!(join_continuation_with_offset("He dribbles", ", then passes"), ("He dribbles, then passes".into(), 11));
+        assert_eq!(join_continuation_with_offset("今日は", "天気です。"), ("今日は天気です。".into(), "今日は".len()));
+        assert_eq!(join_continuation("He dribbles", "past two."), "He dribbles past two.");
     }
 
     #[test]

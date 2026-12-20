@@ -1,5 +1,6 @@
-import SwiftUI
 import AppKit
+import QuartzCore
+import SwiftUI
 
 enum DootStyle {
     static let accent = Color(red: 216 / 255, green: 228 / 255, blue: 142 / 255)
@@ -169,6 +170,10 @@ struct CaptionOverlayView: View {
                 viewport: Double(geo.size.height),
                 spacing: Self.captionSpacing,
                 lineHeight: captionLineHeight)
+            let presentedIDs = placements.compactMap { placement -> UInt64? in
+                let line = lines[placement.index]
+                return (!line.faded && !line.text.isEmpty) ? line.id : nil
+            }
             VStack(alignment: .leading, spacing: Self.captionSpacing) {
                 ForEach(placements, id: \.index) { placement in
                     clippedCaption(
@@ -180,6 +185,14 @@ struct CaptionOverlayView: View {
             }
             .frame(width: geo.size.width, height: geo.size.height, alignment: .bottomLeading)
             .clipped()
+            .background {
+                OverlayPresentationProbe(segments: presentedIDs) { [id = model.sessionID] segments in
+                    guard id == model.sessionID else { return }
+                    model.recordOverlayPresented(segments: segments)
+                }
+                .id(model.sessionID)
+                .allowsHitTesting(false)
+            }
         }
         .environment(\.layoutDirection, isRTL ? .rightToLeft : .leftToRight)
     }
@@ -211,9 +224,6 @@ struct CaptionOverlayView: View {
         case .full:
             height = measuredHeight
             alignment = latest ? .bottomLeading : .topLeading
-        case .leading(let maxLines):
-            height = min(measuredHeight, Double(maxLines) * captionLineHeight)
-            alignment = .topLeading
         case .latestTail(let maxHeight):
             // The newest words of both lines stay in view, so the source line does not
             // vanish once a caption grows taller than the bar.
@@ -225,8 +235,7 @@ struct CaptionOverlayView: View {
             height = split.translation + (split.source > 0 ? 2 + split.source : 0)
             alignment = .bottomLeading
         }
-        // An older caption cut to its opening lines has no room for its source line.
-        let showSource = tail.map { $0.source > 0 } ?? (clip == .full && showsOriginal(line))
+        let showSource = tail.map { $0.source > 0 } ?? showsOriginal(line)
         return Color.clear
             .frame(maxWidth: .infinity)
             .frame(height: max(1, CGFloat(height)))
@@ -750,6 +759,56 @@ struct OverlayGlass: NSViewRepresentable {
         }
         private static func charcoal(alpha: Double) -> NSColor {
             NSColor(calibratedRed: 25 / 255, green: 26 / 255, blue: 23 / 255, alpha: CGFloat(alpha))
+        }
+    }
+}
+
+/// A display callback after the overlay draws approximates when the text becomes visible.
+private struct OverlayPresentationProbe: NSViewRepresentable {
+    let segments: [UInt64]
+    let onPresent: ([UInt64]) -> Void
+
+    func makeNSView(context: Context) -> ProbeView { ProbeView() }
+
+    func updateNSView(_ view: ProbeView, context: Context) {
+        view.onPresent = onPresent
+        if view.segments != segments {
+            view.segments = segments
+            view.needsDisplay = true
+        }
+    }
+
+    final class ProbeView: NSView {
+        var segments: [UInt64] = []
+        var onPresent: (([UInt64]) -> Void)?
+        private var link: CADisplayLink?
+        private var drawn: [UInt64] = []
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func draw(_ dirtyRect: NSRect) {
+            guard !segments.isEmpty, drawn != segments else { return }
+            drawn = segments
+            guard link == nil else { return }
+            let next = displayLink(target: self, selector: #selector(tick(_:)))
+            next.add(to: .main, forMode: .common)
+            link = next
+        }
+
+        @objc private func tick(_ sender: CADisplayLink) {
+            sender.invalidate()
+            guard sender === link else { return }
+            link = nil
+            guard window?.isVisible == true else { return }
+            // If the stack changed before refresh, count only captions still on screen.
+            onPresent?(drawn.filter(segments.contains))
+        }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            link?.invalidate()
+            link = nil
+            drawn = []
+            super.viewWillMove(toWindow: newWindow)
         }
     }
 }

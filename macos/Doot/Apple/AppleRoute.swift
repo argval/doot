@@ -51,7 +51,7 @@ final class AppleRouteConsumer: CaptureConsumer, @unchecked Sendable {
 
   /// Speech events in speech order, plus barriers that `drain` waits for.
   private enum Forward: Sendable {
-    case partial(String)
+    case partial(String, range: SpeechTimeRange?)
     case final(String, startMs: UInt64, endMs: UInt64)
     case barrier(@Sendable () -> Void)
   }
@@ -105,7 +105,7 @@ final class AppleRouteConsumer: CaptureConsumer, @unchecked Sendable {
     Task {
       for await item in stream {
         switch item {
-        case .partial(let text): await pipeline.speechPartial(text)
+        case .partial(let text, let range): await pipeline.speechPartial(text, range: range)
         case .final(let text, let start, let end): await pipeline.speechFinal(text, startMs: start, endMs: end)
         case .barrier(let done): done()
         }
@@ -257,7 +257,7 @@ final class AppleRouteConsumer: CaptureConsumer, @unchecked Sendable {
     let input = try await makeSpeech(rate, { [weak self] event in
       output.perform { offset in
         let item: Forward = switch event {
-        case .speechPartial(let text): .partial(text)
+        case .speechPartial(let text, let range): .partial(text, range: range?.offset(by: offset))
         case .speechFinal(let text, let start, let end): .final(text, startMs: start + offset, endMs: end + offset)
         }
         if case .dropped = forward.yield(item) { self?.fail("Apple captions fell behind. Start again.") }
@@ -354,10 +354,21 @@ private final class SpeechGate: @unchecked Sendable {
 /// Passes captions to the hosted engine and keeps the open one, so a pause or stop can finish a
 /// caption that never got a final result. The hosted engine needs `finish` before `stop`.
 private final class OpenCaption: CaptionSink, @unchecked Sendable {
+  private enum Timing {
+    case audio(SpeechTimeRange)
+    case clock(startMs: UInt64)
+  }
+
+  private struct Draft {
+    var source: String
+    var translation: String
+    var timing: Timing
+  }
+
   private let lock = NSLock()
   private let hosted: any HostedCaptions
   private let clock: @Sendable () -> UInt64
-  private var open: (source: String, translation: String, startMs: UInt64)?
+  private var open: Draft?
   private var lastEnd: UInt64 = 0
 
   init(hosted: any HostedCaptions, clock: @escaping @Sendable () -> UInt64) {
@@ -368,11 +379,23 @@ private final class OpenCaption: CaptionSink, @unchecked Sendable {
   /// The end of the latest finished caption. A new speech session starts after it.
   var lastEndMs: UInt64 { lock.withLock { lastEnd } }
 
-  func partial(source: String, translation: String) {
+  func partial(source: String, translation: String, range: SpeechTimeRange?) {
     lock.withLock {
-      open = (source, translation, open?.startMs ?? max(clock(), lastEnd))
+      let timing: Timing
+      if let range {
+        timing = .audio(range)
+      } else if let existing = open?.timing {
+        timing = existing
+      } else {
+        timing = .clock(startMs: max(clock(), lastEnd))
+      }
+      open = Draft(source: source, translation: translation, timing: timing)
       hosted.partial(source: source, translation: translation)
     }
+  }
+
+  func partial(source: String, translation: String) {
+    partial(source: source, translation: translation, range: nil)
   }
 
   func finish(source: String, translation: String, startMs: UInt64, endMs: UInt64) {
@@ -383,13 +406,36 @@ private final class OpenCaption: CaptionSink, @unchecked Sendable {
     }
   }
 
+  func translationPending(source: String, startMs: UInt64, endMs: UInt64) {
+    lock.withLock {
+      open = nil
+      lastEnd = max(lastEnd, endMs)
+      hosted.translationPending(source: source, startMs: startMs, endMs: endMs)
+    }
+  }
+
+  func translationReady(translation: String) {
+    lock.withLock {
+      hosted.translationReady(translation: translation)
+    }
+  }
+
   func finishOpen() {
     lock.withLock {
       guard let caption = open else { return }
       open = nil
-      let end = max(clock(), caption.startMs)
-      lastEnd = max(lastEnd, end)
-      hosted.finish(source: caption.source, translation: caption.translation, startMs: caption.startMs, endMs: end)
+      let startMs: UInt64
+      let endMs: UInt64
+      switch caption.timing {
+      case .audio(let range):
+        startMs = range.startMs
+        endMs = max(range.startMs, range.endMs)
+      case .clock(let start):
+        startMs = start
+        endMs = max(clock(), start)
+      }
+      lastEnd = max(lastEnd, endMs)
+      hosted.finish(source: caption.source, translation: caption.translation, startMs: startMs, endMs: endMs)
     }
   }
 }

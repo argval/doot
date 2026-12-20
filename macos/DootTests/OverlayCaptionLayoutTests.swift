@@ -31,6 +31,35 @@ final class OverlayCaptionLayoutTests: XCTestCase {
     XCTAssertEqual(tail, OverlayCaptionTail(translation: 90, source: 0))
   }
 
+  func testPreviousLongCaptionKeepsItsEndingVisibleWhenNextCaptionAppears() {
+    let placements = OverlayCaptionLayout.placements(
+      heights: [120, 30], viewport: 100, spacing: 8, lineHeight: 30)
+    XCTAssertEqual(placements, [
+      OverlayCaptionPlacement(index: 0, clip: .latestTail(maxHeight: 62)),
+      OverlayCaptionPlacement(index: 1, clip: .full),
+    ])
+
+    let bothOverflow = OverlayCaptionLayout.placements(
+      heights: [120, 90], viewport: 100, spacing: 8, lineHeight: 30)
+    XCTAssertEqual(bothOverflow, [
+      OverlayCaptionPlacement(index: 0, clip: .latestTail(maxHeight: 32)),
+      OverlayCaptionPlacement(index: 1, clip: .latestTail(maxHeight: 60)),
+    ])
+
+    let bothFit = OverlayCaptionLayout.placements(
+      heights: [30, 30], viewport: 100, spacing: 8, lineHeight: 30)
+    XCTAssertEqual(bothFit, [
+      OverlayCaptionPlacement(index: 0, clip: .full),
+      OverlayCaptionPlacement(index: 1, clip: .full),
+    ])
+
+    let tooShortForTwo = OverlayCaptionLayout.placements(
+      heights: [120, 30], viewport: 60, spacing: 8, lineHeight: 30)
+    XCTAssertEqual(tooShortForTwo, [
+      OverlayCaptionPlacement(index: 1, clip: .full),
+    ])
+  }
+
   func testFinishedBarColourFollowsTheSpeaker() {
     let bar = CaptionOverlayView.finishedBarColor
     XCTAssertEqual(bar(1), DootStyle.accent)

@@ -16,6 +16,7 @@ pub const SAMPLE_RATE: u32 = 16_000;
 
 /// One `push_audio` call.
 pub struct Chunk {
+    pub captured: Instant,
     pub samples: Vec<f32>,
     pub sample_rate: u32,
 }
@@ -171,8 +172,15 @@ pub async fn run_audio(ingest: Arc<DropOldest<Chunk>>, out: Arc<DropOldest<Timed
     let (mut last_report, mut reported) = (Instant::now(), 0u64);
     while let Some(chunk) = ingest.recv().await {
         let paused = paused.load(Ordering::Relaxed);
+        // A resampler output can start with the previous chunk's unconsumed samples.
+        let buffered = if resampler.rate == chunk.sample_rate && chunk.sample_rate > 0 {
+            Duration::from_secs_f64(resampler.pending.len() as f64 / f64::from(chunk.sample_rate))
+        } else {
+            Duration::ZERO
+        };
         let samples = if paused { Vec::new() } else { resampler.process(&chunk.samples, chunk.sample_rate) };
-        for frame in gate.push(paused, (Instant::now(), samples)) {
+        let captured = chunk.captured.checked_sub(buffered).unwrap_or(chunk.captured);
+        for frame in gate.push(paused, (captured, samples)) {
             out.push(frame);
         }
         let now_closed = gate.is_closed();
@@ -192,6 +200,32 @@ pub async fn run_audio(ingest: Arc<DropOldest<Chunk>>, out: Arc<DropOldest<Timed
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn resampling_keeps_the_first_sample_time_even_if_ingest_is_late() {
+        let input = Arc::new(DropOldest::new(2));
+        let output = Arc::new(DropOldest::new(2));
+        let captured = Instant::now() - Duration::from_secs(1);
+        for ms in [0, 10] {
+            input.push(Chunk { captured: captured + Duration::from_millis(ms), samples: vec![0.1; 480], sample_rate: 48_000 });
+        }
+        input.push(Chunk { captured: captured + Duration::from_millis(20), samples: vec![0.1; 960], sample_rate: 48_000 });
+        input.close();
+        run_audio(input, output.clone(), false, Arc::default(), watch::channel(false).0).await;
+        assert_eq!(output.pop().unwrap().0, captured + Duration::from_millis(10), "the first chunk was evicted");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn send_delay_window_preserves_queued_time_and_drops_old_samples() {
+        let delays = crate::provider::SendDelays::default();
+        let now = Instant::now();
+        for i in 0..300 {
+            delays.record(now - Duration::from_millis(i));
+        }
+        let samples = delays.snapshot();
+        assert_eq!(samples.len(), 256);
+        assert_eq!((samples[0], samples[255]), (44, 299));
+    }
 
     #[test]
     fn resamples_48k_to_about_16k() {

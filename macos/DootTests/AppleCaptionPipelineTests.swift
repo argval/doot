@@ -15,7 +15,12 @@ final class AppleCaptionPipelineTests: XCTestCase {
     await translator.succeed(0, "LATE")
     await translator.succeed(1, "CURRENT")
     await pipeline.flush()
-    XCTAssertEqual(sink.calls, [.final("before pause", "", 0, 100), .final("after resume", "CURRENT", 200, 300)])
+    XCTAssertEqual(sink.calls, [
+      .pending("before pause", 0, 100),
+      .ready(""),
+      .pending("after resume", 200, 300),
+      .ready("CURRENT"),
+    ])
   }
 
   func testSlowTranslationHasABoundedBacklogAndSavesOriginalLines() async {
@@ -26,7 +31,11 @@ final class AppleCaptionPipelineTests: XCTestCase {
     for index in 1...AppleCaptionPipeline.maximumFinals {
       await pipeline.speechFinal("\(index)", startMs: UInt64(index), endMs: UInt64(index + 1))
     }
-    XCTAssertEqual(sink.calls.count, AppleCaptionPipeline.maximumFinals + 1)
+    let pendingCount = sink.calls.filter { if case .pending = $0 { return true }; return false }.count
+    let readyCount = sink.calls.filter { $0 == .ready("") }.count
+    XCTAssertEqual(pendingCount, AppleCaptionPipeline.maximumFinals)
+    XCTAssertEqual(readyCount, AppleCaptionPipeline.maximumFinals)
+    XCTAssertEqual(sink.calls.last, .final("32", "", 32, 33))
     XCTAssertEqual(errors.count, 1)
     await translator.succeed(0, "STALE")
     await pipeline.flush()
@@ -34,12 +43,14 @@ final class AppleCaptionPipelineTests: XCTestCase {
     await pipeline.speechFinal("continues", startMs: 33, endMs: 34)
     XCTAssertEqual(sink.calls.last, .final("continues", "", 33, 34))
   }
+
   func testFileImportWaitsForTheTranslatorAndKeepsTranslation() async {
     let sink = PipelineSink(), translator = ScriptedTranslator(), errors = PipelineErrors()
     let pipeline = AppleCaptionPipeline(sink: sink, translator: { try await translator.translate($0) }, onError: { errors.add($0) })
     let lines = AppleCaptionPipeline.maximumFinals / 2
     for index in 0..<lines { await pipeline.speechFinal("\(index)", startMs: UInt64(index), endMs: UInt64(index + 1)) }
-    XCTAssertEqual(sink.calls.count, 0)
+    XCTAssertEqual(sink.calls.count, lines)
+    XCTAssertEqual(sink.readyTranslations.count, 0)
     let resolver = Task {
       for index in 0..<lines {
         _ = await translator.call(index)
@@ -48,11 +59,10 @@ final class AppleCaptionPipelineTests: XCTestCase {
     }
     // The backlog is full, so this returns only after at least one line was translated.
     await pipeline.waitForCapacity()
-    XCTAssertGreaterThan(sink.calls.count, 0)
+    XCTAssertGreaterThan(sink.readyTranslations.count, 0)
     await resolver.value
     await pipeline.flush()
-    XCTAssertEqual(sink.calls.count, lines)
-    XCTAssertEqual(sink.calls.last, .final("\(lines - 1)", "T\(lines - 1)", UInt64(lines - 1), UInt64(lines)))
+    XCTAssertEqual(sink.readyTranslations, (0..<lines).map { "T\($0)" })
     XCTAssertEqual(errors.count, 0)
   }
 
@@ -64,7 +74,7 @@ final class AppleCaptionPipelineTests: XCTestCase {
     XCTAssertEqual(sink.calls, [.partial("hello", ""), .final("hello world", "", 20, 900)])
   }
 
-  func testNextUtteranceIsHeldUntilPreviousFinalAndOnlyLatestIsReleased() async {
+  func testNextUtteranceEmitsSourceImmediatelyWhilePreviousFinalTranslatesAndTranslatesOnlyLatestDraft() async {
     let sink = PipelineSink(), translator = ScriptedTranslator()
     let pipeline = AppleCaptionPipeline(sink: sink, translator: { try await translator.translate($0) }, onError: { _ in XCTFail() })
     await pipeline.speechFinal("first", startMs: 0, endMs: 100)
@@ -72,11 +82,18 @@ final class AppleCaptionPipelineTests: XCTestCase {
     XCTAssertEqual(first, "first")
     await pipeline.speechPartial("next")
     await pipeline.speechPartial("next words")
-    XCTAssertTrue(sink.calls.isEmpty)
+    XCTAssertEqual(sink.calls, [.pending("first", 0, 100), .partial("next", ""), .partial("next words", "")])
+    let countWhileFinalInFlight = await translator.count
+    XCTAssertEqual(countWhileFinalInFlight, 1)
     await translator.succeed(0, "FIRST")
     let next = await translator.call(1)
     XCTAssertEqual(next, "next words")
-    XCTAssertEqual(sink.calls, [.final("first", "FIRST", 0, 100), .partial("next words", "")])
+    XCTAssertEqual(sink.calls, [
+      .pending("first", 0, 100),
+      .partial("next", ""),
+      .partial("next words", ""),
+      .ready("FIRST"),
+    ])
     await translator.succeed(1, "NEXT WORDS")
     await pipeline.flush()
     XCTAssertEqual(sink.calls.last, .partial("next words", "NEXT WORDS"))
@@ -109,7 +126,30 @@ final class AppleCaptionPipelineTests: XCTestCase {
     await translator.succeed(0, "OLD")
     await translator.succeed(1, "FINAL")
     await pipeline.flush()
-    XCTAssertEqual(sink.calls, [.partial("same", ""), .final("same", "FINAL", 0, 100)])
+    XCTAssertEqual(sink.calls, [.partial("same", ""), .pending("same", 0, 100), .ready("FINAL")])
+  }
+
+  func testStalePartialResolvingAfterFinalDoesNotOverwriteNextUtteranceDraft() async {
+    let sink = PipelineSink(), translator = ScriptedTranslator()
+    let pipeline = AppleCaptionPipeline(sink: sink, translator: { try await translator.translate($0) }, onError: { _ in XCTFail() })
+    await pipeline.speechPartial("first")
+    _ = await translator.call(0)
+    await pipeline.speechFinal("first", startMs: 0, endMs: 100)
+    _ = await translator.call(1)
+    await pipeline.speechPartial("second")
+    await translator.succeed(1, "FIRST")
+    await translator.succeed(0, "STALE")
+    let next = await translator.call(2)
+    XCTAssertEqual(next, "second")
+    await translator.succeed(2, "SECOND")
+    await pipeline.flush()
+    XCTAssertEqual(sink.calls, [
+      .partial("first", ""),
+      .pending("first", 0, 100),
+      .partial("second", ""),
+      .ready("FIRST"),
+      .partial("second", "SECOND"),
+    ])
   }
 
   func testSeveralFinalsStayInSpeechOrderWhileNewSpeechContinues() async {
@@ -120,16 +160,29 @@ final class AppleCaptionPipelineTests: XCTestCase {
     await pipeline.speechPartial("two")
     await pipeline.speechFinal("two", startMs: 100, endMs: 200)
     await pipeline.speechPartial("three")
+    XCTAssertEqual(sink.calls, [
+      .pending("one", 0, 100),
+      .partial("two", ""),
+      .pending("two", 100, 200),
+      .partial("three", ""),
+    ])
     await translator.succeed(0, "ONE")
     let second = await translator.call(1)
     XCTAssertEqual(second, "two")
-    XCTAssertEqual(sink.calls, [.final("one", "ONE", 0, 100)])
     await translator.succeed(1, "TWO")
-    _ = await translator.call(2)
+    let third = await translator.call(2)
+    XCTAssertEqual(third, "three")
     await translator.succeed(2, "THREE")
     await pipeline.flush()
-    XCTAssertEqual(sink.calls, [.final("one", "ONE", 0, 100), .final("two", "TWO", 100, 200),
-                               .partial("three", ""), .partial("three", "THREE")])
+    XCTAssertEqual(sink.calls, [
+      .pending("one", 0, 100),
+      .partial("two", ""),
+      .pending("two", 100, 200),
+      .partial("three", ""),
+      .ready("ONE"),
+      .ready("TWO"),
+      .partial("three", "THREE"),
+    ])
   }
 
   func testFailedFinalClosesCaptionReportsOnceAndContinues() async {
@@ -138,12 +191,18 @@ final class AppleCaptionPipelineTests: XCTestCase {
     await pipeline.speechFinal("failed", startMs: 0, endMs: 100)
     _ = await translator.call(0)
     await pipeline.speechPartial("recover")
+    XCTAssertEqual(sink.calls, [.pending("failed", 0, 100), .partial("recover", "")])
     await translator.fail(0)
     _ = await translator.call(1)
     await translator.succeed(1, "RECOVER")
     await pipeline.flush()
     XCTAssertEqual(errors.count, 1)
-    XCTAssertEqual(sink.calls, [.final("failed", "", 0, 100), .partial("recover", ""), .partial("recover", "RECOVER")])
+    XCTAssertEqual(sink.calls, [
+      .pending("failed", 0, 100),
+      .partial("recover", ""),
+      .ready(""),
+      .partial("recover", "RECOVER"),
+    ])
   }
 
   func testStopSuppressesLateTranslationsErrorsAndSpeech() async {
@@ -159,19 +218,60 @@ final class AppleCaptionPipelineTests: XCTestCase {
     await pipeline.speechPartial("ignored")
     await pipeline.speechFinal("ignored", startMs: 100, endMs: 200)
     await pipeline.flush()
-    XCTAssertEqual(sink.calls, [.partial("draft", "")])
+    XCTAssertEqual(sink.calls, [.partial("draft", ""), .pending("final", 0, 100)])
     XCTAssertEqual(errors.count, 0)
+  }
+
+  func testPartialForwardsProgressiveAudioRangeAndPreservesNilOnTranslationUpdate() async {
+    let sink = PipelineSink(), translator = ScriptedTranslator()
+    let pipeline = AppleCaptionPipeline(sink: sink, translator: { try await translator.translate($0) }, onError: { _ in XCTFail() })
+    let range = SpeechTimeRange(startMs: 200, endMs: 650)
+    await pipeline.speechPartial("hello", range: range)
+    _ = await translator.call(0)
+    await translator.succeed(0, "hallo")
+    await pipeline.flush()
+    XCTAssertEqual(sink.calls, [.partial("hello", ""), .partial("hello", "hallo")])
+    XCTAssertEqual(sink.partialRanges, [range, nil])
   }
 }
 
 private final class PipelineSink: CaptionSink, @unchecked Sendable {
-  enum Call: Equatable { case partial(String, String), final(String, String, UInt64, UInt64) }
+  enum Call: Equatable {
+    case partial(String, String)
+    case final(String, String, UInt64, UInt64)
+    case pending(String, UInt64, UInt64)
+    case ready(String)
+  }
   private let lock = NSLock()
   private var stored: [Call] = []
+  private var storedRanges: [SpeechTimeRange?] = []
   var calls: [Call] { lock.withLock { stored } }
-  func partial(source: String, translation: String) { lock.withLock { stored.append(.partial(source, translation)) } }
+  var partialRanges: [SpeechTimeRange?] { lock.withLock { storedRanges } }
+  var readyTranslations: [String] {
+    lock.withLock {
+      stored.compactMap { call in
+        if case .ready(let text) = call { return text }
+        return nil
+      }
+    }
+  }
+  func partial(source: String, translation: String, range: SpeechTimeRange?) {
+    lock.withLock {
+      stored.append(.partial(source, translation))
+      storedRanges.append(range)
+    }
+  }
+  func partial(source: String, translation: String) {
+    partial(source: source, translation: translation, range: nil)
+  }
   func finish(source: String, translation: String, startMs: UInt64, endMs: UInt64) {
     lock.withLock { stored.append(.final(source, translation, startMs, endMs)) }
+  }
+  func translationPending(source: String, startMs: UInt64, endMs: UInt64) {
+    lock.withLock { stored.append(.pending(source, startMs, endMs)) }
+  }
+  func translationReady(translation: String) {
+    lock.withLock { stored.append(.ready(translation)) }
   }
 }
 

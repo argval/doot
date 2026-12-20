@@ -5,6 +5,17 @@ import XCTest
 @testable import Doot
 
 final class CaptureDeliveryTests: XCTestCase {
+  func testLiveCapturePreservesAudioAgeAndLastSendMeasurements() throws {
+    let journal = EventJournal { _ in }, engine = EngineProbe()
+    let delivery = CaptureDelivery(consumer: GeminiConsumer(engine: engine, journal: journal), journal: journal)
+    journal.attach(EngineControl(setPaused: { _ in }, sentSeconds: { 0 }, sendDelaysMs: { delivery.sendDelaysMs() }))
+    try delivery.pushCaptured([0.25], sampleRate: 48_000, ageNs: 59_000_000)
+    XCTAssertEqual(engine.ages, [59_000_000])
+    delivery.stop()
+    journal.detach()
+    XCTAssertEqual(journal.sendDelaysMs, [59])
+  }
+
   func testStopDrainsFinalFileCuesBeforeClosingTheEngineAndIsIdempotent() throws {
     let journal = EventJournal { _ in }, engine = EngineProbe(), cues = CueHarness()
     let consumer = GeminiConsumer(engine: engine, journal: journal)
@@ -94,6 +105,30 @@ final class CaptureDeliveryTests: XCTestCase {
     XCTAssertEqual(engine.stops, 1)
   }
 
+  func testStopAfterJournalCancelDrainsFinalSpeakerLabelsThenRejectsLateReports() throws {
+    let journal = EventJournal { _ in }, engine = EngineProbe(), speakers = SpeakerHarness()
+    let delivery = CaptureDelivery(consumer: GeminiConsumer(engine: engine, journal: journal), journal: journal,
+      makeSpeakers: { report, error in speakers.make(report, error) })
+    let input = speakers.inputs[0]
+    try delivery.push([0.1], sampleRate: 16_000)
+    journal.cancel()
+    input.report(.turn(speaker: 1, startAgoMs: 800, endAgoMs: 400))
+    input.afterFinish = { [report = input.report] in
+      report(.turn(speaker: 2, startAgoMs: 300, endAgoMs: 0))
+      report(.covered(agoMs: 0))
+    }
+    input.afterStop = { XCTAssertEqual(engine.stops, 0, "final speaker labels must arrive before the engine stops") }
+    delivery.stop()
+    input.report(.turn(speaker: 3, startAgoMs: 50, endAgoMs: 0))
+    input.report(.covered(agoMs: 0))
+    XCTAssertEqual(engine.speakers, [
+      .turn(speaker: 1, startAgoMs: 800, endAgoMs: 400),
+      .turn(speaker: 2, startAgoMs: 300, endAgoMs: 0),
+      .covered(agoMs: 0),
+    ], "speaker labels drain after journal cancel through finishing, and late reports after stop are rejected")
+    XCTAssertEqual(engine.stops, 1)
+  }
+
   func testAFailedSpeakerModelIsReportedOnceAndCaptionsContinue() throws {
     let logs = CaptureLogs(), journal = EventJournal { logs.add($0) }, engine = EngineProbe()
     let speakers = SpeakerHarness()
@@ -103,6 +138,8 @@ final class CaptureDeliveryTests: XCTestCase {
     try delivery.push([0.1], sampleRate: 16_000)
     input.error(SpeakerError.audioFormat)
     input.error(SpeakerError.audioFormat)
+    input.report(.covered(agoMs: 0))
+    XCTAssertTrue(engine.speakers.isEmpty)
     try delivery.push([0.2], sampleRate: 16_000)
     XCTAssertEqual(engine.chunks, [[0.1], [0.2]])
     XCTAssertEqual(input.chunks.count, 1)
@@ -257,6 +294,12 @@ private final class EngineProbe: EngineProtocol, @unchecked Sendable {
   var speakers: [SpeakerReport] = []
   var stops = 0
   func pushAudio(samples: [Float], sampleRate: UInt32) throws { chunks.append(samples) }
+  func pushCapturedAudio(samples: [Float], sampleRate: UInt32, ageNs: UInt64) throws {
+    ages.append(ageNs)
+    try pushAudio(samples: samples, sampleRate: sampleRate)
+  }
+  var ages: [UInt64] = []
+  func sendDelaysMs() -> [UInt64] { ages.map { $0 / 1_000_000 } }
   func setPaused(paused: Bool) {}
   func sentAudioSeconds() -> Double { 0 }
   func addCue(text: String) { cues.append(text) }
@@ -344,6 +387,8 @@ private final class CueHost: HostedCaptions, @unchecked Sendable {
   var cues: [(String, UInt64)] { lock.withLock { stored } }
   var finals: Int { lock.withLock { count } }
   func partial(source: String, translation: String) {}
+  func translationPending(source: String, startMs: UInt64, endMs: UInt64) { XCTFail("Unexpected translation") }
+  func translationReady(translation: String) { XCTFail("Unexpected translation") }
   func finish(source: String, translation: String, startMs: UInt64, endMs: UInt64) { lock.withLock { count += 1 } }
   func addCue(text: String, atMs: UInt64) { lock.withLock { stored.append((text, atMs)) } }
   func stop() {}

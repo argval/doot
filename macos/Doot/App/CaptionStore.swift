@@ -32,24 +32,126 @@ struct CaptionFailure: Equatable {
 }
 
 /// Keeps source and translation tracks separate so a source final cannot seal a translation early.
-/// Each track has a committed (stable) part that only grows and a tentative tail.
+/// Source committed text only grows until final; a tentative translation can change in full until
+/// it settles as final or unavailable.
 struct CaptionLine: Identifiable, Equatable {
+  enum SourceState: Equatable {
+    case live(committed: String, tentative: String)
+    case final(String)
+  }
+
+  enum TranslationState: Equatable {
+    case none
+    case tentative(committed: String, tentative: String, revision: UInt32)
+    case final(text: String, revision: UInt32)
+    case unavailable(revision: UInt32)
+
+    var revision: UInt32? {
+      switch self {
+      case .none: nil
+      case .tentative(_, _, let revision), .final(_, let revision), .unavailable(let revision): revision
+      }
+    }
+
+    var isSettled: Bool {
+      switch self {
+      case .final, .unavailable: true
+      case .none, .tentative: false
+      }
+    }
+  }
+
   let id: UInt64
-  var sourceCommitted = ""
-  var sourceTentative = ""
-  var committed = ""
-  var tentative = ""
-  var sourceFinal = false
-  var translationFinal = false
-  var revision: UInt32?
+  var source: SourceState = .live(committed: "", tentative: "")
+  var translation: TranslationState = .none
   var updatedAt = Date()
   var faded = false
   /// Who spoke a finished line, counted from 1. `nil` until the core labels it.
   var speaker: UInt8?
+
+  var sourceCommitted: String {
+    switch source {
+    case .live(let committed, _): committed
+    case .final(let text): text
+    }
+  }
+
+  var sourceTentative: String {
+    switch source {
+    case .live(_, let tentative): tentative
+    case .final: ""
+    }
+  }
+
+  var committed: String {
+    switch translation {
+    case .tentative(let committed, _, _): committed
+    case .final(let text, _): text
+    case .none, .unavailable: ""
+    }
+  }
+
+  var tentative: String {
+    switch translation {
+    case .tentative(_, let tentative, _): tentative
+    case .none, .final, .unavailable: ""
+    }
+  }
+
+  var sourceFinal: Bool {
+    if case .final = source { true } else { false }
+  }
+
+  var translationFinal: Bool {
+    if case .final = translation { true } else { false }
+  }
+
+  var revision: UInt32? { translation.revision }
   var sourceText: String { sourceCommitted + sourceTentative }
   var hasTranslation: Bool { !committed.isEmpty || !tentative.isEmpty }
   var text: String { hasTranslation ? committed + tentative : sourceText }
-  var isLive: Bool { !(translationFinal || (sourceFinal && !hasTranslation)) }
+  var isLive: Bool { !(translation.isSettled || (sourceFinal && !hasTranslation)) }
+
+  /// True when the line is done waiting for further text updates and can expire on the normal timer.
+  func isSettled(translating: Bool, running: Bool) -> Bool {
+    translation.isSettled || (sourceFinal && !translating) || !running
+  }
+
+  /// Applies one text event for this segment and rejects invalid or stale transitions.
+  mutating func apply(_ event: DootCore.CaptionEvent) -> Bool {
+    switch event {
+    case .sourcePartial(_, let committed, let tentative):
+      guard case .live(let currentCommitted, _) = source,
+        !translation.isSettled,
+        !committed.isEmpty || !tentative.isEmpty,
+        committed.hasPrefix(currentCommitted)
+      else { return false }
+      source = .live(committed: committed, tentative: tentative)
+      return true
+    case .sourceFinal(_, let text):
+      guard case .live = source, !translation.isSettled else { return false }
+      source = .final(text.isEmpty ? sourceText : text)
+      return true
+    case .translation(_, let committed, let tentative, let status, let revision):
+      guard !translation.isSettled,
+        translation.revision.map({ revision > $0 }) ?? true
+      else { return false }
+      switch status {
+      case .tentative:
+        guard !committed.isEmpty || !tentative.isEmpty else { return false }
+        translation = .tentative(committed: committed, tentative: tentative, revision: revision)
+      case .final:
+        let text = committed + tentative
+        guard !text.isEmpty else { return false }
+        translation = .final(text: text, revision: revision)
+      case .unavailable:
+        translation = .unavailable(revision: revision)
+      }
+      return true
+    default:
+      return false
+    }
+  }
 }
 
 struct SessionSnapshot {
@@ -102,54 +204,38 @@ struct CaptionStore {
       return true
     default: return false
     }
-    var index = lines.firstIndex { $0.id == segment }
-    if index == nil {
-      // An empty source final has nothing to show. A translation final may still follow it.
-      if case .sourceFinal(_, "") = event { return false }
-      // Evicted or expired segments must never reappear after a late callback.
-      if let newestSegment, segment <= newestSegment { return false }
-      newestSegment = segment
-      lines.append(CaptionLine(id: segment))
-      if lines.count > 3 { lines.removeFirst(lines.count - 3) }
-      index = lines.count - 1
+    if let index = lines.firstIndex(where: { $0.id == segment }) {
+      guard lines[index].apply(event) else { return false }
+      if lines[index].text.isEmpty {
+        lines.remove(at: index)
+        return true
+      }
+      lines[index].updatedAt = Date()
+      lines[index].faded = false
+      return true
     }
-    guard let index else { return false }
-    switch event {
-    case .sourcePartial(_, let committed, let tentative):
-      guard !lines[index].sourceFinal, !lines[index].translationFinal,
-        committed.hasPrefix(lines[index].sourceCommitted) else { return false }
-      lines[index].sourceCommitted = committed
-      lines[index].sourceTentative = tentative
-    case .sourceFinal(_, let text):
-      guard !lines[index].sourceFinal, !lines[index].translationFinal else { return false }
-      lines[index].sourceCommitted = text.isEmpty ? lines[index].sourceText : text
-      lines[index].sourceTentative = ""
-      lines[index].sourceFinal = true
-    case .translation(_, let committed, let tentative, let status, let revision):
-      guard !lines[index].translationFinal,
-        lines[index].revision.map({ revision > $0 }) ?? true else { return false }
-      guard status == .final || committed.hasPrefix(lines[index].committed) else { return false }
-      lines[index].committed = committed
-      lines[index].tentative = tentative
-      lines[index].translationFinal = status == .final
-      lines[index].revision = revision
-    default: return false
-    }
-    lines[index].updatedAt = Date()
-    lines[index].faded = false
+    // Evicted or expired segments must never reappear after a late callback.
+    if let newestSegment, segment <= newestSegment { return false }
+    // An empty source final, unavailable translation, or empty draft has nothing to show.
+    var line = CaptionLine(id: segment)
+    guard line.apply(event), !line.text.isEmpty else { return false }
+    newestSegment = segment
+    line.updatedAt = Date()
+    line.faded = false
+    lines.append(line)
+    if lines.count > 3 { lines.removeFirst(lines.count - 3) }
     return true
   }
 
   /// Leaves pending translations visible for the engine's timeout, then retires stale text.
   mutating func expire(now: Date, translating: Bool, running: Bool) {
     for index in lines.indices {
-      let settled = lines[index].translationFinal || (lines[index].sourceFinal && !translating) || !running
-      let hold = settled ? 10.0 : 30.0
+      let hold = lines[index].isSettled(translating: translating, running: running) ? 10.0 : 30.0
       lines[index].faded = now.timeIntervalSince(lines[index].updatedAt) >= hold
     }
     lines.removeAll {
-      let settled = $0.translationFinal || ($0.sourceFinal && !translating) || !running
-      return now.timeIntervalSince($0.updatedAt) >= (settled ? 11 : 31)
+      let remove = $0.isSettled(translating: translating, running: running) ? 11.0 : 31.0
+      return now.timeIntervalSince($0.updatedAt) >= remove
     }
   }
 }

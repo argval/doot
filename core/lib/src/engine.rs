@@ -13,7 +13,7 @@ use crate::config::{EngineConfig, Service};
 use crate::context::{self, ContextHandle, GeminiText, Learned};
 use crate::event::{CaptionEvent, CaptionListener};
 use crate::gemini::{FLUSH_CAP, GeminiLive};
-use crate::provider::{ProviderConnection, ProviderError, ProviderEvent, SpeechProvider, Timed};
+use crate::provider::{ProviderConnection, ProviderError, ProviderEvent, SendDelays, SpeechProvider, Timed};
 use crate::openai::OpenAiRealtime;
 use crate::sarvam::SarvamRealtime;
 use crate::queue::DropOldest;
@@ -36,6 +36,7 @@ pub struct Engine {
     paused: Arc<AtomicBool>,
     /// The provider's count of 16 kHz samples sent.
     sent: Arc<AtomicU64>,
+    send_delays: SendDelays,
     /// Sound cues and speaker turns from the host, with their times.
     notes: mpsc::Sender<HostNote>,
     /// The runtime and the dispatcher task, which ends after the last event.
@@ -91,6 +92,7 @@ impl Engine {
         let paused = Arc::new(AtomicBool::new(false));
         let (closed_tx, closed_rx) = watch::channel(false);
         let sent = provider.sent_samples();
+        let send_delays = provider.send_delays();
         let provider = Arc::new(provider);
         let stopping = Arc::new(OnceLock::new());
         let learner = config.context_key.clone().map(|key| {
@@ -110,15 +112,26 @@ impl Engine {
         runtime.spawn(run_provider(provider.clone(), audio, closed_rx, out_tx));
         let dispatcher = runtime.spawn(run_dispatcher(out_rx, note_rx, Captions::new(&config), listener, learner, provider));
 
-        Ok(Self { ingest, paused, sent, notes, runtime: Mutex::new(Some((runtime, dispatcher))), stopping })
+        Ok(Self { ingest, paused, sent, send_delays, notes, runtime: Mutex::new(Some((runtime, dispatcher))), stopping })
     }
 
     /// Mono f32 samples at the real device rate. Never blocks, safe from any thread.
     /// Down-mix stereo on the caller side. Dropped while paused.
     pub fn push_audio(&self, samples: Vec<f32>, sample_rate: u32) {
+        self.push_captured_audio(samples, sample_rate, Duration::ZERO);
+    }
+
+    /// Preserve the first sample's age across resampling, queuing and reconnection.
+    pub fn push_captured_audio(&self, samples: Vec<f32>, sample_rate: u32, age: Duration) {
         if !self.paused.load(Ordering::Relaxed) {
-            self.ingest.push(Chunk { samples, sample_rate });
+            let now = Instant::now();
+            let captured = now.checked_sub(age).unwrap_or(now);
+            self.ingest.push(Chunk { captured, samples, sample_rate });
         }
+    }
+
+    pub fn send_delays_ms(&self) -> Vec<u64> {
+        self.send_delays.snapshot()
     }
 
     /// On pause the open caption gets its last words and is finished and saved,
@@ -128,7 +141,7 @@ impl Engine {
         self.paused.store(paused, Ordering::Relaxed);
         if paused {
             // Wakes the audio stage, so the pause takes effect without more audio.
-            self.ingest.push(Chunk { samples: Vec::new(), sample_rate: SAMPLE_RATE });
+            self.ingest.push(Chunk { captured: Instant::now(), samples: Vec::new(), sample_rate: SAMPLE_RATE });
         }
     }
 
@@ -196,6 +209,7 @@ impl Drop for Engine {
 #[derive(Debug)]
 enum Out {
     Shown(CaptionEvent),
+    Connected,
     Provider(ProviderEvent),
 }
 
@@ -264,6 +278,12 @@ impl Learner {
         let learned = &self.current;
         match event {
             ProviderEvent::Partial { source, translation } => ProviderEvent::Partial { source: learned.apply(&source), translation: learned.apply(&translation) },
+            ProviderEvent::TranslationPending { source, start, end } => {
+                let source = learned.apply(&source);
+                self.handle.note_final(&source, &source);
+                ProviderEvent::TranslationPending { source, start, end }
+            }
+            ProviderEvent::TranslationReady { translation } => ProviderEvent::TranslationReady { translation: learned.apply(&translation) },
             ProviderEvent::Final { source, translation, start, end } => {
                 let (source, translation) = (learned.apply(&source), learned.apply(&translation));
                 self.handle.note_final(&source, if translation.is_empty() { &source } else { &translation });
@@ -305,6 +325,11 @@ async fn run_dispatcher<P: SpeechProvider>(
         let deadline = captions.next_deadline();
         let shown = tokio::select! {
             out = rx.recv() => match out {
+                Some(Out::Connected) => {
+                    let mut fallback = captions.finish_pending();
+                    fallback.push(CaptionEvent::Status { message: CONNECTED.into() });
+                    fallback
+                }
                 Some(Out::Shown(event)) => vec![event],
                 Some(Out::Provider(event)) => {
                     // The speaker turns that are already here count for a line this event finishes.
@@ -334,9 +359,10 @@ async fn run_dispatcher<P: SpeechProvider>(
     while let Ok(item) = notes.try_recv() {
         late.extend(note(&mut captions, item));
     }
+    late.extend(captions.finish_pending());
     let open = captions.finish_open();
     let rest = captions.settle_all();
-    open.into_iter().chain(late).chain(rest).for_each(|event| listener.on_event(event));
+    late.into_iter().chain(open).chain(rest).for_each(|event| listener.on_event(event));
     // Every line is saved now; the last name check can only correct them.
     if let Some(learner) = &mut learner {
         learner.finish(&mut captions, &*provider).await.into_iter().for_each(|event| listener.on_event(event));
@@ -404,7 +430,7 @@ async fn run_provider<P: SpeechProvider>(provider: Arc<P>, audio: Arc<DropOldest
                 }
             }
             Ok(connection) => {
-                let _ = out.send(Out::Shown(CaptionEvent::Status { message: CONNECTED.into() })).await;
+                let _ = out.send(Out::Connected).await;
                 let started = Instant::now();
                 let end = pump(connection, &audio, &out).await;
                 let healthy = started.elapsed() > HEALTHY_SESSION;
@@ -566,7 +592,7 @@ mod tests {
         std::iter::from_fn(|| rx.try_recv().ok())
             .map(|e| match e {
                 Out::Shown(CaptionEvent::Error { message }) => format!("E {message}"),
-                Out::Shown(CaptionEvent::Status { message }) => format!("S {message}"),
+                Out::Connected => format!("S {CONNECTED}"),
                 other => format!("{other:?}"),
             })
             .collect()
@@ -604,7 +630,7 @@ mod tests {
             server.close(Some(CloseFrame { code: CloseCode::from(code), reason: "x".into() })).await.unwrap();
             timeout(Duration::from_secs(5), task).await.expect("the provider task ends").unwrap();
             let shown: Vec<Out> = std::iter::from_fn(|| out_rx.try_recv().ok()).collect();
-            assert!(matches!(shown.as_slice(), [Out::Shown(CaptionEvent::Status { .. }), Out::Shown(CaptionEvent::Account { problem: p })] if *p == problem), "{service:?}: {shown:?}");
+            assert!(matches!(shown.as_slice(), [Out::Connected, Out::Shown(CaptionEvent::Account { problem: p })] if *p == problem), "{service:?}: {shown:?}");
             assert!(sockets.try_recv().is_err(), "{service:?}: no reconnect");
         }
     }
@@ -725,6 +751,28 @@ mod tests {
         assert!(matches!(end, Ok(SessionEnd::Stopped)), "the pump waits for a stuck provider forever");
         assert!(t.elapsed() > FLUSH_CAP, "the provider gets its full flush time");
         assert!(t.elapsed() < FLUSH_CAP + Duration::from_millis(500), "the dispatcher still has time before Engine::stop gives up");
+    }
+
+    #[tokio::test]
+    async fn reconnect_cannot_assign_a_translation_to_the_previous_connection() {
+        let (tx, rx) = mpsc::channel(8);
+        let (_notes, notes) = mpsc::channel(1);
+        let collected = Arc::new(Collect(Mutex::new(Vec::new())));
+        let pending = |text: &str| Out::Provider(ProviderEvent::TranslationPending {
+            source: text.into(), start: Instant::now(), end: Instant::now(),
+        });
+        tx.send(pending("¿Cómo?")).await.unwrap();
+        tx.send(Out::Connected).await.unwrap();
+        tx.send(pending("Bien.")).await.unwrap();
+        tx.send(Out::Provider(ProviderEvent::TranslationReady { translation: "Fine.".into() })).await.unwrap();
+        drop(tx);
+        run_dispatcher(rx, notes, Captions::new(&config()), collected.clone(), None, Arc::new(Prompts::default())).await;
+        let events = collected.0.lock().unwrap();
+        let translations: Vec<_> = events.iter().filter_map(|e| match e {
+            CaptionEvent::Translation { segment, status, committed, .. } => Some((*segment, *status, committed.as_str())),
+            _ => None,
+        }).collect();
+        assert_eq!(translations, [(1, TranslationStatus::Unavailable, ""), (2, TranslationStatus::Final, "Fine.")]);
     }
 
     #[tokio::test]
