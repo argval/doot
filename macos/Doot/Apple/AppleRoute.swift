@@ -6,6 +6,9 @@ import os
 /// The hosted engine as the Apple route uses it. Tests pass a fake.
 protocol HostedCaptions: CaptionSink {
   func addCue(text: String, atMs: UInt64)
+  func addSpeaker(speaker: UInt8, startMs: UInt64, endMs: UInt64)
+  func speakersCovered(throughMs: UInt64)
+  func speakerDetectionStopped()
   func stop()
 }
 
@@ -47,6 +50,8 @@ final class AppleRouteConsumer: CaptureConsumer, @unchecked Sendable {
     let rate: UInt32
     let generation: UInt64
     let output: SpeechGate
+    let offsetMs: UInt64
+    var pushedFrames: UInt64 = 0
   }
 
   /// Speech events in speech order, plus barriers that `drain` waits for.
@@ -131,7 +136,18 @@ final class AppleRouteConsumer: CaptureConsumer, @unchecked Sendable {
   }
 
   func push(_ samples: [Float], sampleRate: UInt32) throws {
-    let target: (any SpeechInput)? = try lock.withLock {
+    _ = try pushWithPosition(samples, sampleRate: sampleRate)
+  }
+
+  func pushCapturedForSpeakers(_ samples: [Float], sampleRate: UInt32, ageNs: UInt64) throws -> SpeakerAudioDelivery {
+    guard let positionMs = try pushWithPosition(samples, sampleRate: sampleRate) else { return .skip }
+    return .timed(positionMs: positionMs)
+  }
+
+  /// Pushes live audio to the active speech session and returns its start position on the Apple
+  /// speech timeline, or `nil` when audio was dropped during a pause or session restart.
+  private func pushWithPosition(_ samples: [Float], sampleRate: UInt32) throws -> UInt64? {
+    let accepted: (input: any SpeechInput, positionMs: UInt64)? = try lock.withLock {
       switch goal {
       case .fail(let message): throw SessionError.failed(message)
       case .listen(let rate) where rate != sampleRate:
@@ -142,13 +158,32 @@ final class AppleRouteConsumer: CaptureConsumer, @unchecked Sendable {
       case .pause(let rate) where rate != sampleRate: goal = .pause(sampleRate)
       default: break
       }
-      return accepting?.rate == sampleRate ? accepting?.input : nil
+      guard var active = accepting, active.rate == sampleRate else { return nil }
+      let positionMs = active.offsetMs + UInt64((Double(active.pushedFrames) * 1_000 / Double(sampleRate)).rounded())
+      active.pushedFrames += UInt64(samples.count)
+      accepting = active
+      return (active.input, positionMs)
     }
-    target?.push(samples)
+    guard let accepted else { return nil }
+    accepted.input.push(samples)
+    return accepted.positionMs
   }
 
   func addCue(_ text: String) { hosted.addCue(text: text, atMs: elapsedMs) }
   func addCue(_ text: String, atMs: UInt64) { hosted.addCue(text: text, atMs: atMs) }
+
+  func addSpeaker(_ report: SpeakerReport) {
+    switch report {
+    case .timedTurn(let speaker, let startMs, let endMs):
+      hosted.addSpeaker(speaker: speaker, startMs: startMs, endMs: endMs)
+    case .timedCovered(let throughMs):
+      hosted.speakersCovered(throughMs: throughMs)
+    case .turn, .covered:
+      break
+    }
+  }
+
+  func speakerDetectionStopped() { hosted.speakerDetectionStopped() }
 
   /// File input waits for capacity. The speech session keeps the file clock across pauses.
   func feed(_ chunk: MediaFileReader.Chunk) async throws {
@@ -263,10 +298,11 @@ final class AppleRouteConsumer: CaptureConsumer, @unchecked Sendable {
         if case .dropped = forward.yield(item) { self?.fail("Apple captions fell behind. Start again.") }
       }
     }, { [weak self] error in output.perform { _ in self?.fail("Apple speech stopped. \(error.localizedDescription)") } })
-    output.align(at: fileTime == nil ? max(elapsedMs, captions.lastEndMs) : 0)
+    let alignedOffset = fileTime == nil ? max(elapsedMs, captions.lastEndMs) : 0
+    output.align(at: alignedOffset)
     let kept = lock.withLock {
       guard goal != .stop else { return false }
-      current = Session(input: input, rate: rate, generation: generation, output: output)
+      current = Session(input: input, rate: rate, generation: generation, output: output, offsetMs: alignedOffset)
       if goal == .listen(rate), self.generation == generation { accepting = current }
       return true
     }

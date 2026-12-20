@@ -22,6 +22,22 @@ final class EventJournalTests: XCTestCase {
       try journal.verify()
     }
   }
+  func testSpeakerLayoutRecordsOneDelayPerIdentifiedSegment() throws {
+    let clock = FakeClock(now: 1_000_000_000)
+    let journal = EventJournal(clock: { clock.now }) { _ in }
+    let first = HistorySegment(source: "", text: "Ready?", startMs: 0, endMs: 800, speaker: 1, overlapping: false)
+    let reply = HistorySegment(source: "", text: "Yes.", startMs: 800, endMs: 1_000, speaker: 2, overlapping: false)
+    journal.onEvent(event: .sourceFinal(segment: 1, text: "Ready? Yes."))
+    clock.now += 300_000_000
+    journal.onEvent(event: .speakerLayout(segment: 1, parts: [first, reply]))
+    journal.onEvent(event: .sourceFinal(segment: 2, text: "Later."))
+    let unknown = HistorySegment(source: "", text: "Later.", startMs: 1_500, endMs: 2_000, speaker: nil, overlapping: false)
+    journal.onEvent(event: .speakerLayout(segment: 2, parts: [unknown]))
+    try journal.verify()
+    XCTAssertEqual(journal.timingDiagnostics.overall.sourceFinalToSpeaker.count, 1)
+    XCTAssertEqual(journal.timingDiagnostics.overall.sourceFinalToSpeaker.p50Milliseconds, 300)
+  }
+
   func testRejectsFinalTranslationBeforeSourceFinal() {
     let journal = EventJournal { _ in }
     journal.onEvent(

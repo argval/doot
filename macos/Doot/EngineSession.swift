@@ -674,6 +674,11 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
       }
       description =
         "Translation #\(segment) r\(revision) \(status)  \(head)\(tail.isEmpty ? "" : " ⟨\(tail)⟩")\(note)"
+    case .speakerLayout(let segment, let parts):
+      if parts.contains(where: { $0.speaker != nil || $0.overlapping }) {
+        diagnostics.recordSpeaker(segment: segment, at: clock())
+      }
+      description = "SpeakerLayout #\(segment)  \(parts.count) parts"
     case .speaker(let segment, let speaker):
       diagnostics.recordSpeaker(segment: segment, at: clock())
       description = "Speaker #\(segment)  \(speaker)"

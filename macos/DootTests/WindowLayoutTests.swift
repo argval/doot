@@ -1,4 +1,5 @@
 import AppKit
+import DootCore
 import SwiftUI
 import XCTest
 
@@ -13,6 +14,16 @@ final class WindowLayoutTests: XCTestCase {
     defer { defaults.removePersistentDomain(forName: name) }
     let model = AppModel(defaults: defaults, importRunner: { _, _, _, journal, ready, progress, _ in
       try ready()
+      let settings = HostedSettings(srcLang: "en", dstLang: nil, historyDir: nil, speakerLabels: true)
+      let hosted = try HostedEngine(settings: settings, listener: journal)
+      hosted.finish(source: "Are you ready? Yes.", translation: "", startMs: 0, endMs: 1_500)
+      hosted.addSpeaker(speaker: 1, startMs: 0, endMs: 1_100)
+      hosted.addSpeaker(speaker: 8, startMs: 1_100, endMs: 1_500)
+      hosted.speakersCovered(throughMs: 1_500)
+      hosted.finish(source: "Let's go.", translation: "", startMs: 1_600, endMs: 2_000)
+      hosted.addSpeaker(speaker: 1, startMs: 1_600, endMs: 2_000)
+      hosted.addSpeaker(speaker: 8, startMs: 1_750, endMs: 2_000)
+      hosted.stop()
       progress(ImportProgress(name: "Lecture with a long file name.mov", position: 123, duration: 300))
       while true { try journal.checkCancellation(); Thread.sleep(forTimeInterval: 0.005) }
     }, offersImportExport: false,
@@ -20,10 +31,13 @@ final class WindowLayoutTests: XCTestCase {
     model.beginMediaImport(URL(fileURLWithPath: "/lecture.mov"))
     defer { model.stop() }
     let end = Date().addingTimeInterval(3)
-    while model.snapshot.fileImport?.position != 123 {
-      guard Date() < end else { return XCTFail("The fake import did not become ready.") }
+    while model.snapshot.fileImport?.position != 123 || model.snapshot.lines.count != 3 {
+      guard Date() < end else { return XCTFail("Expected import progress, two separate speakers and one overlapping line.") }
       try await Task.sleep(for: .milliseconds(5))
     }
+    XCTAssertEqual(model.snapshot.lines.map(\.speaker), [1, 8, nil])
+    XCTAssertEqual(model.snapshot.lines.map(\.text), ["Are you ready?", "Yes.", "Let's go."])
+    XCTAssertEqual(model.snapshot.lines.last?.speakerIdentity, .overlapping)
     model.pause()
     for (label, appearance, scheme) in [
       ("light", NSAppearance.Name.aqua, ColorScheme.light),

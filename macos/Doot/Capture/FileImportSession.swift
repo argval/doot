@@ -67,15 +67,19 @@ enum FileImportSession {
     let before = Set(try historyList(dir: directory, query: "").map(\.id))
     let started = milliseconds()
     let consumer: any CaptureConsumer
+    let makeAppleSpeakers: CaptureDelivery.SpeakerFactory?
     if route == .apple {
       guard #available(macOS 26, *) else { throw SessionError.settings("Apple captions need macOS 26 or later.") }
-      let hosted = HostedSettings(srcLang: settings.srcLang, dstLang: settings.dstLang, historyDir: directory)
+      let hosted = HostedSettings(srcLang: settings.srcLang, dstLang: settings.dstLang,
+        historyDir: directory, speakerLabels: speakerModel != nil)
       consumer = try AppleRoute.prepare(hosted, journal: journal, file: true,
         progress: { journal.captureStatus($0) })(16_000)
+      makeAppleSpeakers = CaptureDelivery.speakerDetector(model: speakerModel, capacity: 16)
     } else {
       consumer = CaptureDelivery(consumer: try GeminiConsumer(settings: settings, journal: journal),
         journal: journal, makeCue: soundCues ? CaptureDelivery.soundDetector : nil,
         makeSpeakers: CaptureDelivery.speakerDetector(model: speakerModel))
+      makeAppleSpeakers = nil
     }
     var cues: SoundCueDetector?
     if soundCues, let apple = consumer as? AppleRouteConsumer {
@@ -88,7 +92,7 @@ enum FileImportSession {
       } catch { journal.captureStatus("Sound cues stopped. Captions continue. \(error.localizedDescription)") }
     }
     try consume(reader: reader, consumer: consumer, realtime: route.isCloud, journal: journal,
-      cues: cues,
+      cues: cues, makeSpeakers: makeAppleSpeakers,
       onReady: onReady, progress: { position in
         progress(ImportProgress(name: url.lastPathComponent, position: position, duration: reader.duration))
       }, finishing: finishing)
@@ -102,10 +106,13 @@ enum FileImportSession {
   /// Pacing starts again after each chunk, so a pause or slow read never causes a catch-up burst.
   static func consume(
     reader: any ImportAudioReader, consumer: any CaptureConsumer, realtime: Bool, journal: EventJournal,
-    cues: SoundCueDetector? = nil,
+    cues: SoundCueDetector? = nil, makeSpeakers: CaptureDelivery.SpeakerFactory? = nil,
+    speakerFinishTimeout: TimeInterval = 5,
     clock: Clock = .continuous, onReady: @Sendable () throws -> Void = {},
     progress: @Sendable (Double) -> Void = { _ in }, finishing: @Sendable () -> Void = {}
   ) throws {
+    let speakers = makeSpeakers.map { SpeakerDelivery(consumer: consumer, journal: journal, make: $0) }
+    var reachedEOF = false
     defer {
       reader.cancel()
       if let cues {
@@ -119,6 +126,7 @@ enum FileImportSession {
           } catch { journal.captureStatus("Sound cue cleanup failed. \(error.localizedDescription)") }
         }
       }
+      speakers?.finish(drain: reachedEOF && !journal.isCancelled, timeout: speakerFinishTimeout, cancel: journal)
       consumer.stop()
       journal.detach()
     }
@@ -149,6 +157,9 @@ enum FileImportSession {
         try consumer.push(chunk.samples, sampleRate: 16_000)
       }
       if let cues { try wait(journal) { try await cues.feed(chunk.samples, positionMs: chunk.positionMs) } }
+      if let speakers {
+        try wait(journal) { try await speakers.feed(chunk.samples, sampleRate: 16_000, positionMs: chunk.positionMs) }
+      }
       let position = Double(chunk.positionMs) / 1_000 + Double(chunk.samples.count) / 16_000
       previousEnd = position
       progress(position)
@@ -157,6 +168,7 @@ enum FileImportSession {
       }
     }
     try check(journal)
+    reachedEOF = true
     finishing()
   }
 

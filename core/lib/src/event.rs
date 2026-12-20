@@ -1,5 +1,7 @@
 //! The only data that crosses the FFI boundary toward the UI.
 
+use crate::history::HistorySegment;
+
 /// `Tentative` text may still change. `Final` replaces everything for the segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TranslationStatus {
@@ -54,6 +56,8 @@ pub enum CaptionEvent {
     /// Who spoke a finished segment: 1 is the first voice heard in the session, 2 the next.
     /// Sent after the segment's final events, and only when the host's speaker model knows.
     Speaker { segment: u64, speaker: u8 },
+    /// Replace one finished caption in place. The same parts are saved in History.
+    SpeakerLayout { segment: u64, parts: Vec<HistorySegment> },
     /// What name learning knows: the program it guessed (or the hint) and how many names it
     /// holds (heard and likely). Sent when either changes.
     Context { title: String, names: u32 },

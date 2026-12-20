@@ -1,4 +1,5 @@
 import DootCore
+import os
 import XCTest
 
 @testable import Doot
@@ -271,6 +272,138 @@ final class AppleRouteTests: XCTestCase {
     route.stop()
     XCTAssertEqual(host.finals.last, HostedProbe.Final(source: "file draft", translation: "", start: 12_100, end: 13_400))
   }
+
+  func testAppleLiveSpeakerAlignmentAcrossPauseAndRateRestartWritesSpeakersToHistory() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("doot-apple-speakers-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let journal = EventJournal { _ in }, speech = SpeechHarness()
+    let hosted = try HostedEngine(settings: HostedSettings(srcLang: "en", dstLang: nil,
+      historyDir: directory.path, speakerLabels: true), listener: journal)
+    let route = AppleRouteConsumer(rate: 16_000, hosted: hosted, translator: nil,
+      status: { journal.captureStatus($0) }, stepTimeout: 0.5,
+      makeSpeech: { rate, event, error in speech.make(rate, event, error) })
+    try await route.begin()
+
+    let diarizer = ScriptedDiarizer(speakers: 3) { sampleIndex in
+      // First 200 ms (3200 samples) -> speaker 1; next 200 ms -> speaker 2; 48 kHz segment -> speaker 3.
+      if sampleIndex < 3_200 { return 1 }
+      return sampleIndex < 6_400 ? 2 : 3
+    }
+    let delivery = CaptureDelivery(consumer: route, journal: journal, makeSpeakers: { report, error in
+      SpeakerDetector(capacity: 32, load: { diarizer }, onReport: report, onError: error)
+    })
+
+    // 200 ms before pause at 16 kHz (4 chunks of 50 ms).
+    for _ in 0..<4 { try delivery.push([Float](repeating: 0.1, count: 800), sampleRate: 16_000) }
+    speech.inputs[0].emit(.speechFinal("before pause", startMs: 0, endMs: 200))
+
+    // Pause longer than the 200 ms of audio so the resumed Apple speech session jumps forward.
+    delivery.setPaused(true)
+    try delivery.push([Float](repeating: 0.9, count: 800), sampleRate: 16_000)
+    try await Task.sleep(for: .milliseconds(260))
+    delivery.setPaused(false)
+    try await until { speech.inputs.count == 2 && (try? route.ready()) == true }
+
+    // 200 ms after pause at 16 kHz.
+    for _ in 0..<4 { try delivery.push([Float](repeating: 0.2, count: 800), sampleRate: 16_000) }
+    speech.inputs[1].emit(.speechFinal("after pause", startMs: 0, endMs: 200))
+
+    // Sample-rate restart to 48 kHz; first chunk triggers restart and is dropped before session 3 opens.
+    try delivery.push([Float](repeating: 0.3, count: 2_400), sampleRate: 48_000)
+    try await until { speech.inputs.count == 3 && (try? route.ready()) == true }
+    for _ in 0..<4 { try delivery.push([Float](repeating: 0.3, count: 2_400), sampleRate: 48_000) }
+    speech.inputs[2].emit(.speechFinal("after rate change", startMs: 0, endMs: 200))
+
+    delivery.stop()
+
+    let sessions = try historyList(dir: directory.path, query: "")
+    let saved = try historyLoad(dir: directory.path, id: XCTUnwrap(sessions.first?.id))
+    XCTAssertEqual(saved.segments.map(\.text), ["before pause", "after pause", "after rate change"])
+    XCTAssertEqual(saved.segments.map(\.speaker), [1, 2, 3])
+    XCTAssertGreaterThan(saved.segments[1].startMs, saved.segments[0].endMs + 20)
+    try journal.verify()
+  }
+
+  func testFailedAppleSpeakerDetectorReleasesWaitingLinesAndCaptionsContinue() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("doot-apple-fail-spk-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let logs = CaptureLogs()
+    let journal = EventJournal { logs.add($0) }
+    let speech = SpeechHarness()
+    let hosted = try HostedEngine(settings: HostedSettings(srcLang: "en", dstLang: nil,
+      historyDir: directory.path, speakerLabels: true), listener: journal)
+    let route = AppleRouteConsumer(rate: 16_000, hosted: hosted, translator: nil,
+      status: { journal.captureStatus($0) }, stepTimeout: 0.5,
+      makeSpeech: { rate, event, error in speech.make(rate, event, error) })
+    try await route.begin()
+
+    let created = OSAllocatedUnfairLock<FailingSpeakerInput?>(initialState: nil)
+    let delivery = CaptureDelivery(consumer: route, journal: journal, makeSpeakers: { _, error in
+      let input = FailingSpeakerInput(onError: error)
+      created.withLock { $0 = input }
+      return input
+    })
+    let speakerInput = try XCTUnwrap(created.withLock { $0 })
+
+    try delivery.push([Float](repeating: 0.1, count: 800), sampleRate: 16_000)
+    speech.inputs[0].emit(.speechFinal("waiting line", startMs: 0, endMs: 50))
+    try await until { journal.hasFinishedCaption }
+
+    // Failure notifies hosted.speakerDetectionStopped() so waiting lines release immediately.
+    speakerInput.fail(SessionError.failed("Speaker model crashed."))
+    speakerInput.fail(SessionError.failed("Duplicate failure."))
+    XCTAssertEqual(logs.lines.filter { $0.contains("Speaker colours stopped") }.count, 1)
+
+    // Captions continue normally after speaker detection stops.
+    try delivery.push([Float](repeating: 0.2, count: 800), sampleRate: 16_000)
+    speech.inputs[0].emit(.speechFinal("after failure", startMs: 50, endMs: 100))
+    delivery.stop()
+
+    let sessions = try historyList(dir: directory.path, query: "")
+    let saved = try historyLoad(dir: directory.path, id: XCTUnwrap(sessions.first?.id))
+    XCTAssertEqual(saved.segments.map(\.text), ["waiting line", "after failure"])
+    XCTAssertEqual(saved.segments.map(\.speaker), [nil, nil])
+    try journal.verify()
+  }
+
+  func testAppleSynchronousSpeakerErrorsInInitAndPushNeverDeadlockAndStopSpeakerWaiting() async throws {
+    let journal = EventJournal { _ in }
+    // Case 1: synchronous error fired inside makeSpeakers during CaptureDelivery.init.
+    do {
+      let speech = SpeechHarness(), host = HostedProbe()
+      let route = route(speech, host)
+      try await route.begin()
+      let delivery = CaptureDelivery(consumer: route, journal: journal, makeSpeakers: { _, error in
+        let input = FailingSpeakerInput(onError: error)
+        error(SessionError.failed("Init failure."))
+        return input
+      })
+      XCTAssertEqual(host.speakerStops, 1)
+      try delivery.push([0.1], sampleRate: 16_000)
+      delivery.stop()
+      XCTAssertEqual(host.stops, 1)
+    }
+
+    // Case 2: synchronous error fired inside push during CaptureDelivery.push.
+    do {
+      let speech = SpeechHarness(), host = HostedProbe()
+      let route = route(speech, host)
+      try await route.begin()
+      let input = OSAllocatedUnfairLock<FailingSpeakerInput?>(initialState: nil)
+      let delivery = CaptureDelivery(consumer: route, journal: journal, makeSpeakers: { _, error in
+        let made = FailingSpeakerInput(onError: error)
+        made.failOnPush = SessionError.failed("Push failure.")
+        input.withLock { $0 = made }
+        return made
+      })
+      try delivery.push([0.1], sampleRate: 16_000)
+      XCTAssertEqual(host.speakerStops, 1)
+      XCTAssertEqual(input.withLock { $0?.cancelled }, true)
+      try delivery.push([0.2], sampleRate: 16_000)
+      delivery.stop()
+      XCTAssertEqual(host.stops, 1)
+    }
+  }
 }
 
 private actor QueueTranslator {
@@ -363,6 +496,8 @@ private final class HostedProbe: HostedCaptions, @unchecked Sendable {
   private var segments: [Segment] = []
   private var unexpectedReady = 0
   private var stopCount = 0
+  private var speakerReports: [SpeakerReport] = []
+  private var speakerStopCount = 0
   private var statuses: [String] = []
   var partials: [String] { lock.withLock { drafts } }
   var finals: [Final] {
@@ -383,6 +518,8 @@ private final class HostedProbe: HostedCaptions, @unchecked Sendable {
   }
   var unexpectedReadyCount: Int { lock.withLock { unexpectedReady } }
   var stops: Int { lock.withLock { stopCount } }
+  var speakers: [SpeakerReport] { lock.withLock { speakerReports } }
+  var speakerStops: Int { lock.withLock { speakerStopCount } }
   var messages: [String] { lock.withLock { statuses } }
   func status(_ message: String) { lock.withLock { statuses.append(message) } }
   func partial(source: String, translation: String) { lock.withLock { drafts.append(source) } }
@@ -404,5 +541,72 @@ private final class HostedProbe: HostedCaptions, @unchecked Sendable {
     }
   }
   func addCue(text: String, atMs: UInt64) {}
+  func addSpeaker(speaker: UInt8, startMs: UInt64, endMs: UInt64) {
+    lock.withLock { speakerReports.append(.timedTurn(speaker: speaker, startMs: startMs, endMs: endMs)) }
+  }
+  func speakersCovered(throughMs: UInt64) {
+    lock.withLock { speakerReports.append(.timedCovered(throughMs: throughMs)) }
+  }
+  func speakerDetectionStopped() { lock.withLock { speakerStopCount += 1 } }
   func stop() { lock.withLock { stopCount += 1 } }
+}
+
+private final class FailingSpeakerInput: SpeakerInput, @unchecked Sendable {
+  private let lock = NSLock()
+  private let onError: @Sendable (any Error) -> Void
+  private var didCancel = false
+  var failOnPush: (any Error)?
+  var cancelled: Bool { lock.withLock { didCancel } }
+  init(onError: @escaping @Sendable (any Error) -> Void) { self.onError = onError }
+  func fail(_ error: any Error) { onError(error) }
+  func push(_ samples: [Float], sampleRate: UInt32) {
+    if let error = failOnPush { onError(error) }
+  }
+  func push(_ samples: [Float], sampleRate: UInt32, positionMs: UInt64) {
+    if let error = failOnPush { onError(error) }
+  }
+  func finish() async {}
+  func cancel() { lock.withLock { didCancel = true } }
+}
+
+/// Offline diarizer that emits 10 ms frames in 100 ms chunks and flushes the remainder on finish.
+private final class ScriptedDiarizer: SpeakerDiarizer, @unchecked Sendable {
+  private let speakers: Int
+  private let speakerForSample: @Sendable (Int) -> UInt8
+  private var totalSamples = 0
+  private var emittedFrames = 0
+
+  init(speakers: Int, speakerForSample: @escaping @Sendable (Int) -> UInt8) {
+    self.speakers = speakers
+    self.speakerForSample = speakerForSample
+  }
+
+  func appendAudio(_ samples: [Float]) { totalSamples += samples.count }
+
+  func processBuffered() throws -> [SpeakerChunkOutput] {
+    let availableFrames = totalSamples / 160
+    let ready = availableFrames - emittedFrames
+    guard ready >= 10 else { return [] }
+    return [emit(frames: ready)]
+  }
+
+  func finish() throws -> [SpeakerChunkOutput] {
+    let availableFrames = totalSamples / 160
+    let remaining = availableFrames - emittedFrames
+    guard remaining > 0 else { return [] }
+    return [emit(frames: remaining)]
+  }
+
+  private func emit(frames: Int) -> SpeakerChunkOutput {
+    var probs = [Float](repeating: 0.1, count: frames * speakers)
+    for frame in 0..<frames {
+      let sample = (emittedFrames + frame) * 160
+      let speaker = Int(speakerForSample(sample)) - 1
+      if (0..<speakers).contains(speaker) {
+        probs[frame * speakers + speaker] = 0.9
+      }
+    }
+    emittedFrames += frames
+    return SpeakerChunkOutput(probabilities: probs, speakers: speakers, frameCount: frames)
+  }
 }

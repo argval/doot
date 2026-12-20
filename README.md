@@ -38,8 +38,9 @@ items are recorded in the [development log](docs/DEVLOG.md#known-limits-and-unve
 - **Name learning and glossary:** Doot learns proper names from the captions
   (e.g. fixing "Kilian Embappe" to "Kylian Mbappé") and applies your own
   list of names and terms from the first connection.
-- **Speaker colours (optional):** a downloadable on-device speaker model
-  colours finished lines by speaker.
+- **Speaker labels (optional)** use a downloadable on-device model. Captions appear
+  immediately. When speaker data arrives, Doot can separate replies, mark overlapping
+  voices and show speaker numbers in the overlay and History.
 - **Sound cues:** optional `[applause]`, `[laughter]`, and `[music]`
   captions, detected on the Mac.
 - **History:** sessions are saved locally, searchable, and exportable as

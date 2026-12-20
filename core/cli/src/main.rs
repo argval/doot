@@ -224,6 +224,7 @@ impl CaptionListener for Printer {
                 }
                 format!("[{t:7.3}s] Translation   #{segment} r{revision} {status:?}  {committed}{tentative}")
             }
+            CaptionEvent::SpeakerLayout { segment, parts } => format!("[{t:7.3}s] SpeakerLayout #{segment}  {} parts", parts.len()),
             CaptionEvent::Speaker { segment, speaker } => format!("[{t:7.3}s] Speaker       #{segment}  {speaker}"),
             CaptionEvent::Context { title, names } => format!("[{t:7.3}s] Context       {title}  ({names} names)"),
             CaptionEvent::Status { message } => {

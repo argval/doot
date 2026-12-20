@@ -24,6 +24,8 @@ pub struct HistorySegment {
     /// Who spoke, counted from 1 in the order the voices were first heard. `None` = not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speaker: Option<u8>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overlapping: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -319,7 +321,7 @@ mod tests {
     }
 
     fn segment(source: &str, text: &str, start_ms: u64, end_ms: u64) -> HistorySegment {
-        HistorySegment { source: source.into(), text: text.into(), start_ms, end_ms, speaker: None }
+        HistorySegment { source: source.into(), text: text.into(), start_ms, end_ms, speaker: None, overlapping: false }
     }
 
     #[test]

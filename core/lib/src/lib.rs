@@ -19,6 +19,7 @@ pub mod provider;
 pub mod queue;
 pub mod relay;
 pub mod sarvam;
+mod speakers;
 pub mod text;
 
 pub use config::{EngineConfig, Secret};

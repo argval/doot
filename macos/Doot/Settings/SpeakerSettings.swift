@@ -13,7 +13,7 @@ struct SpeakerSettings: View {
     case .missing:
       Button("Download Speaker Model (\(size))", action: model.downloadSpeakerModel)
         .frame(minHeight: 44)
-      note("Colours each caption line by who speaks. Doot downloads the model once from Hugging Face. After that it runs on this Mac.")
+      note("Labels and colours finished captions for up to 8 speakers and marks overlapping speech. Doot downloads the 8-bit model once from Hugging Face. After that, it runs on this Mac.")
     case .downloading(let progress):
       ProgressView(value: progress.fraction ?? 0) { Text(progress.text).monospacedDigit() }
         .accessibilityLabel("Downloading the speaker model")
@@ -27,11 +27,11 @@ struct SpeakerSettings: View {
       Button("Try Again", action: model.downloadSpeakerModel)
         .frame(minHeight: 44)
     case .ready:
-      Toggle("Colour captions by speaker", isOn: Binding(
+      Toggle("Label and colour captions by speaker", isOn: Binding(
         get: { model.preferences.speakerColours },
         set: { value in model.updatePreferences { $0.speakerColours = value } }))
         .frame(minHeight: 44)
-      note("Runs on this Mac. Works with Gemini, Sarvam, and OpenAI captions, not Apple on-device. Applies to the next session.")
+      note("Runs on this Mac with all speech routes, including Apple on-device. Identifies up to 8 speakers and marks overlapping speech. Labels appear up to 3 seconds after a line finishes and can stay unknown on short or mixed audio. Applies to the next session.")
       Button("Remove Speaker Model…", role: .destructive) { confirmingRemove = true }
         .frame(minHeight: 44)
         .disabled(model.snapshot.phase.isRunning)
@@ -40,7 +40,7 @@ struct SpeakerSettings: View {
           Button("Remove Speaker Model", role: .destructive, action: model.removeSpeakerModel)
           Button("Cancel", role: .cancel) {}
         } message: {
-          Text("Speaker colours stop until you download it again (\(size)).")
+          Text("Speaker labels and colours stop until you download the model again (\(size)).")
         }
     }
   }
