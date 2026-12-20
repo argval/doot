@@ -302,7 +302,8 @@ enum LiveSession {
       makeSpeakers: makeSpeakers)
     activeConsumer = consumer
     journal.attach(EngineControl(
-      setPaused: { consumer.setPaused($0) }, sentSeconds: { consumer.sentSeconds() }))
+      setPaused: { consumer.setPaused($0) }, sentSeconds: { consumer.sentSeconds() },
+      sendDelaysMs: { consumer.sendDelaysMs() }))
     var scratch = [Float](repeating: 0, count: Int(DOOT_CAPTURE_CHUNK_FRAMES))
     let connectionDeadline = Date().addingTimeInterval(15)
     while try !consumer.ready() {
@@ -393,7 +394,8 @@ enum LiveSession {
             progress(source.listeningText)
           }
           if !hadAudible && activity.receivedAudible && warnedQuiet { progress(source.listeningText) }
-          try consumer.push(chunk, sampleRate: capture.sampleRate)
+          let now = AudioConvertHostTimeToNanos(AudioGetCurrentHostTime())
+          try consumer.pushCaptured(chunk, sampleRate: capture.sampleRate, ageNs: now > pendingStart ? now - pendingStart : 0)
           pending.removeFirst(chunkSize)
           pendingStart += UInt64(Double(chunkSize) / Double(capture.sampleRate) * 1_000_000_000)
         }

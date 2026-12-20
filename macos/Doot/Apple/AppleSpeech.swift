@@ -94,9 +94,25 @@ enum AppleLanguages {
   }
 }
 
+/// Audio time bounds in milliseconds relative to one speech session.
+struct SpeechTimeRange: Equatable, Sendable {
+  let startMs: UInt64
+  let endMs: UInt64
+
+  init(startMs: UInt64, endMs: UInt64) {
+    self.startMs = startMs
+    self.endMs = max(startMs, endMs)
+  }
+
+  /// Shifts both bounds by `offsetMs` to place them on the session timeline.
+  func offset(by offsetMs: UInt64) -> Self {
+    Self(startMs: startMs + offsetMs, endMs: endMs + offsetMs)
+  }
+}
+
 /// Plain values, so it needs no availability check. Tests use it without Apple speech.
 enum AppleSpeechEvent: Equatable, Sendable {
-  case speechPartial(String)
+  case speechPartial(String, range: SpeechTimeRange? = nil)
   case speechFinal(String, startMs: UInt64, endMs: UInt64)
 }
 
@@ -106,6 +122,20 @@ enum AppleSpeechTime {
     let value = time.seconds * 1_000
     guard value.isFinite, value > 0 else { return 0 }
     return UInt64(min(value.rounded(), Double(UInt64.max).nextDown))
+  }
+
+  /// Converts a progressive result range to milliseconds when Apple reports valid audio bounds.
+  static func rangeMilliseconds(_ range: CMTimeRange) -> SpeechTimeRange? {
+    guard range.isValid, !range.isIndefinite,
+      range.start.isNumeric, range.duration.isNumeric,
+      CMTimeCompare(range.duration, .zero) >= 0
+    else { return nil }
+    let end = CMTimeRangeGetEnd(range)
+    guard end.isNumeric else { return nil }
+    let startMs = milliseconds(range.start)
+    let endMs = max(startMs, milliseconds(end))
+    guard endMs > 0 || CMTimeCompare(range.duration, .zero) > 0 else { return nil }
+    return SpeechTimeRange(startMs: startMs, endMs: endMs)
   }
 }
 
@@ -152,7 +182,9 @@ actor AppleSpeechSession {
             let start = AppleSpeechTime.milliseconds(result.range.start)
             let end = max(start, AppleSpeechTime.milliseconds(CMTimeRangeGetEnd(result.range)))
             output.emit(.speechFinal(text, startMs: start, endMs: end))
-          } else { output.emit(.speechPartial(text)) }
+          } else {
+            output.emit(.speechPartial(text, range: AppleSpeechTime.rangeMilliseconds(result.range)))
+          }
         }
       } catch {
         if !Task.isCancelled { output.fail(error) }

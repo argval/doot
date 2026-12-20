@@ -5,6 +5,8 @@
 pub enum TranslationStatus {
     Tentative,
     Final,
+    /// Clear any draft and keep the final source.
+    Unavailable,
 }
 
 /// Why the Doot relay will not caption for this account (relay mode only). Retrying the same
@@ -40,9 +42,8 @@ pub enum CaptionEvent {
     /// The source text of a finished segment. It can be empty when the
     /// provider returned a translation without a transcript.
     SourceFinal { segment: u64, text: String },
-    /// `committed` + `tentative` is the whole translation so far. Before the Final,
-    /// `committed` holds the words two updates in a row agreed on and only grows. The UI
-    /// draws `tentative` lighter. `revision` grows by one for every Translation event of a segment.
+    /// A draft can change in full. Final commits the result, Unavailable clears the draft.
+    /// Each segment has its own increasing revision.
     Translation {
         segment: u64,
         committed: String,

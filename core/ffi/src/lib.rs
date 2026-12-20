@@ -17,6 +17,7 @@ uniffi::setup_scaffolding!();
 pub enum TranslationStatus {
     Tentative,
     Final,
+    Unavailable,
 }
 
 /// Why the Doot relay stopped captions for this account. The app asks the user to act.
@@ -295,14 +296,23 @@ impl Engine {
     /// Mono f32 samples at the device rate. Never blocks. Rejects NaN/inf
     /// samples and rates outside 1..=384000 Hz instead of passing them on.
     pub fn push_audio(&self, samples: Vec<f32>, sample_rate: u32) -> Result<(), EngineError> {
+        self.push_captured_audio(samples, sample_rate, 0)
+    }
+
+    /// For live capture the host knows the age of the first sample, in nanoseconds.
+    pub fn push_captured_audio(&self, samples: Vec<f32>, sample_rate: u32, age_ns: u64) -> Result<(), EngineError> {
         if sample_rate == 0 || sample_rate > MAX_SAMPLE_RATE {
             return Err(EngineError::InvalidAudio { message: format!("sample rate {sample_rate} Hz is out of range") });
         }
         if !samples.iter().all(|s| s.is_finite()) {
             return Err(EngineError::InvalidAudio { message: "samples must be finite".into() });
         }
-        self.inner.push_audio(samples, sample_rate);
+        self.inner.push_captured_audio(samples, sample_rate, std::time::Duration::from_nanos(age_ns));
         Ok(())
+    }
+
+    pub fn send_delays_ms(&self) -> Vec<u64> {
+        self.inner.send_delays_ms()
     }
 
     /// Pauses or resumes sending audio. On pause the open caption gets its last words
@@ -403,6 +413,16 @@ impl HostedEngine {
     /// Finishes the open caption. Times are audio positions in ms from the session start.
     pub fn finish(&self, source: String, translation: String, start_ms: u64, end_ms: u64) {
         self.inner.finish(&source, &translation, start_ms, end_ms);
+    }
+
+    /// Closes the source while its translation runs.
+    pub fn translation_pending(&self, source: String, start_ms: u64, end_ms: u64) {
+        self.inner.translation_pending(&source, start_ms, end_ms);
+    }
+
+    /// Resolves the oldest pending source. An empty result clears its draft.
+    pub fn translation_ready(&self, translation: String) {
+        self.inner.translation_ready(&translation);
     }
 
     /// A sound cue such as "[applause]" at an audio position.

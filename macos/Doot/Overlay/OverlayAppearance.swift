@@ -32,10 +32,8 @@ enum OverlayMetrics {
 enum OverlayCaptionClip: Equatable, Sendable {
     /// The whole caption fits in the bar.
     case full
-    /// Newest words of the latest caption. `maxHeight` is the visible tail.
+    /// Newest words of an overflowing caption. `maxHeight` is the visible tail.
     case latestTail(maxHeight: Double)
-    /// Opening lines of an older caption, so the bar does not start mid-sentence.
-    case leading(maxLines: Int)
 }
 
 /// Visible heights of the translation and source parts of an overflowing caption. 0 source = hidden.
@@ -50,8 +48,8 @@ struct OverlayCaptionPlacement: Equatable, Sendable {
 }
 
 /// Bottom-aligned caption stack for the overlay.
-/// The latest line keeps the words just spoken. The caption above it stays
-/// visible from its first line, including while the first lines of a session arrive.
+/// Overflowing captions keep their newest lines so a previous caption's ending
+/// stays visible when the next one starts.
 enum OverlayCaptionLayout {
     static func placements(
         heights: [Double],
@@ -87,16 +85,15 @@ enum OverlayCaptionLayout {
         while index >= 0 {
             let available = remaining - spacing
             let height = heights[index]
-            if height <= available {
+            if height <= available + 0.001 {
                 older.append(OverlayCaptionPlacement(index: index, clip: .full))
                 remaining = available - height
                 allowPartial = false
                 index -= 1
                 continue
             }
-            if allowPartial, available >= lineHeight {
-                let lines = max(1, Int(floor(available / lineHeight + 0.001)))
-                older.append(OverlayCaptionPlacement(index: index, clip: .leading(maxLines: lines)))
+            if allowPartial, available + 0.001 >= lineHeight {
+                older.append(OverlayCaptionPlacement(index: index, clip: .latestTail(maxHeight: available)))
             }
             break
         }

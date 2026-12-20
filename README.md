@@ -29,8 +29,12 @@ items are recorded in the [development log](docs/DEVLOG.md#known-limits-and-unve
     the machine.
 - **Choice of audio source:** all system audio, a single app's audio, or
   the microphone for speech in the room.
-- **Stable live text:** words stop changing once two updates agree on them,
-  so captions don't flicker; only the final line can revise them.
+- **Live text** keeps source words stable once two updates agree. A translation
+  draft can change in full as the speaker adds context. New speech can appear
+  while Doot finishes translating an earlier line.
+- **Settings → Connection** shows [timing diagnostics](docs/DEVLOG.md#reading-the-timing-diagnostics)
+  for audio capture, network sends, speech recognition, translation, speaker
+  labels and the overlay.
 - **Name learning and glossary:** Doot learns proper names from the captions
   (e.g. fixing "Kilian Embappe" to "Kylian Mbappé") and applies your own
   list of names and terms from the first connection.

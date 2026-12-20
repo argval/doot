@@ -28,6 +28,27 @@ final class AppleSpeechTests: XCTestCase {
     XCTAssertEqual(AppleSpeechTime.milliseconds(.indefinite), 0)
   }
 
+  func testProgressiveRangeMillisecondsHandlesValidZeroAndInvalidRanges() throws {
+    guard #available(macOS 26, *) else { throw XCTSkip("Apple speech requires macOS 26 or later.") }
+    XCTAssertEqual(
+      AppleSpeechTime.rangeMilliseconds(CMTimeRange(start: CMTime(value: 1, timescale: 1), duration: CMTime(value: 25, timescale: 10))),
+      SpeechTimeRange(startMs: 1_000, endMs: 3_500)
+    )
+    XCTAssertEqual(
+      AppleSpeechTime.rangeMilliseconds(CMTimeRange(start: .zero, duration: CMTime(value: 5, timescale: 10))),
+      SpeechTimeRange(startMs: 0, endMs: 500)
+    )
+    XCTAssertEqual(
+      AppleSpeechTime.rangeMilliseconds(CMTimeRange(start: CMTime(value: 12, timescale: 1), duration: .zero)),
+      SpeechTimeRange(startMs: 12_000, endMs: 12_000)
+    )
+    XCTAssertNil(AppleSpeechTime.rangeMilliseconds(.zero))
+    XCTAssertNil(AppleSpeechTime.rangeMilliseconds(.invalid))
+    XCTAssertNil(AppleSpeechTime.rangeMilliseconds(CMTimeRange(start: .indefinite, duration: CMTime(value: 1, timescale: 1))))
+    XCTAssertNil(AppleSpeechTime.rangeMilliseconds(CMTimeRange(start: .zero, duration: .indefinite)))
+    XCTAssertNil(AppleSpeechTime.rangeMilliseconds(CMTimeRange(start: CMTime(value: 2, timescale: 1), duration: CMTime(value: -1, timescale: 1))))
+  }
+
   func testEnglishSpeechRecognizesFixtureWithInstalledAssets() async throws {
     guard #available(macOS 26, *) else { throw XCTSkip("Apple speech requires macOS 26 or later.") }
     let installed = await SpeechTranscriber.installedLocales.map(\.identifier).sorted()

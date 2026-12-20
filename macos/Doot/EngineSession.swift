@@ -74,15 +74,15 @@ struct CaptionLagWindow: Equatable, Sendable {
   private(set) var samples: [Double] = []
   private(set) var firstSampleMilliseconds: Double?
   private var lastAudible: UInt64?
-  private var onset: UInt64?
+  private(set) var onset: UInt64?
   private var newestSegment: UInt64?
 
   var summary: CaptionLagSummary {
     let recent = Array(samples.suffix(CaptionLagSummary.recentSamples))
     return CaptionLagSummary(
-      p50Milliseconds: Self.percentile(0.5, of: samples), p95Milliseconds: Self.percentile(0.95, of: samples),
+      p50Milliseconds: TimingSummary.percentile(0.5, of: samples), p95Milliseconds: TimingSummary.percentile(0.95, of: samples),
       count: samples.count,
-      recentMedianMilliseconds: recent.count >= CaptionLagSummary.minimumSamples ? Self.percentile(0.5, of: recent) : nil)
+      recentMedianMilliseconds: recent.count >= CaptionLagSummary.minimumSamples ? TimingSummary.percentile(0.5, of: recent) : nil)
   }
 
   /// Notes the first and last audible time of one captured chunk. A newer onset replaces an unused one.
@@ -114,13 +114,430 @@ struct CaptionLagWindow: Equatable, Sendable {
     onset = nil
     lastAudible = nil
   }
+}
+
+/// Percentiles and counts for one bounded, metadata-only timing series.
+struct TimingSummary: Equatable, Sendable {
+  var p50Milliseconds: Double?
+  var p95Milliseconds: Double?
+  /// Samples inside the rolling window (at most `TimingWindow.capacity`, or provider window size).
+  var windowCount = 0
+  /// Total valid samples observed in this session.
+  var count = 0
+
+  /// Builds percentiles and counts directly from a snapshot of millisecond samples.
+  static func from(milliseconds: [Double]) -> TimingSummary {
+    let valid = milliseconds.filter { $0.isFinite && $0 >= 0 }
+    return TimingSummary(
+      p50Milliseconds: percentile(0.5, of: valid),
+      p95Milliseconds: percentile(0.95, of: valid),
+      windowCount: valid.count,
+      count: valid.count
+    )
+  }
 
   /// Nearest-rank percentile: the value at rank `ceil(fraction * count)`.
-  private static func percentile(_ fraction: Double, of samples: [Double]) -> Double? {
+  static func percentile(_ fraction: Double, of samples: [Double]) -> Double? {
     guard !samples.isEmpty else { return nil }
     let sorted = samples.sorted()
     let rank = Int((fraction * Double(sorted.count)).rounded(.up))
     return sorted[min(max(rank, 1), sorted.count) - 1]
+  }
+
+  /// Formats milliseconds: whole ms below 1 s, two-decimal seconds at or above 1 s.
+  static func format(_ milliseconds: Double) -> String {
+    if milliseconds < 1_000 { return "\(Int(milliseconds.rounded())) ms" }
+    return String(format: "%.2f s", milliseconds / 1_000)
+  }
+
+  var text: String {
+    guard count > 0, let p50 = p50Milliseconds, let p95 = p95Milliseconds else {
+      return "No samples"
+    }
+    let countNote = count == windowCount ? "\(count)" : "\(windowCount)/\(count)"
+    return "p50 \(Self.format(p50)) · p95 \(Self.format(p95)) · n=\(countNote)"
+  }
+}
+
+/// Bounded circular window of duration samples in milliseconds. Stores only numbers, never text.
+struct TimingWindow: Equatable, Sendable {
+  static let capacity = 40
+
+  private(set) var samples: [Double] = []
+  private var nextIndex = 0
+  private(set) var count = 0
+
+  /// Appends one finite, non-negative duration sample in milliseconds.
+  mutating func record(_ milliseconds: Double) {
+    guard milliseconds.isFinite, milliseconds >= 0 else { return }
+    if samples.count < Self.capacity {
+      samples.append(milliseconds)
+    } else {
+      samples[nextIndex] = milliseconds
+      nextIndex = (nextIndex + 1) % Self.capacity
+    }
+    count += 1
+  }
+
+  var summary: TimingSummary {
+    TimingSummary(
+      p50Milliseconds: TimingSummary.percentile(0.5, of: samples),
+      p95Milliseconds: TimingSummary.percentile(0.95, of: samples),
+      windowCount: samples.count,
+      count: count
+    )
+  }
+}
+
+/// How a speech segment started relative to recent audio.
+enum SpeechRegime: String, CaseIterable, Equatable, Sendable {
+  case cold
+  case postPause
+  case ongoing
+
+  var label: String {
+    switch self {
+    case .cold: "Cold"
+    case .postPause: "Post-pause"
+    case .ongoing: "Ongoing"
+    }
+  }
+}
+
+/// Aggregated timing percentiles for one speech regime or all speech segments combined.
+struct SpeechRegimeSummary: Equatable, Sendable {
+  var segmentCount = 0
+  /// Audible onset to first source text. Empty for ongoing speech, which has no silence onset.
+  var onsetToFirstSource = TimingSummary()
+  var onsetToFirstTranslation = TimingSummary()
+  /// Audible onset to first display-link overlay frame proxy. Empty for ongoing speech.
+  var onsetToFirstOverlay = TimingSummary()
+  /// First source text to first committed source words.
+  var firstSourceToStable = TimingSummary()
+  /// First source text to first non-empty translation.
+  var firstSourceToFirstTranslation = TimingSummary()
+  /// Source final to final translation.
+  var sourceFinalToFinalTranslation = TimingSummary()
+  /// Source final to first speaker label.
+  var sourceFinalToSpeaker = TimingSummary()
+  /// First text event arrival at journal to first display-link overlay frame proxy.
+  var eventToFirstOverlay = TimingSummary()
+}
+
+/// Bounded metadata-only timing diagnostics for one capture session.
+struct DiagnosticTimingSummary: Equatable, Sendable {
+  var captureToWorker = TimingSummary()
+  var captureToSend = TimingSummary()
+  var overall = SpeechRegimeSummary()
+  var cold = SpeechRegimeSummary()
+  var postPause = SpeechRegimeSummary()
+  var ongoing = SpeechRegimeSummary()
+
+  /// Returns either the combined summary (`nil`) or the breakdown for one speech regime.
+  func summary(for regime: SpeechRegime?) -> SpeechRegimeSummary {
+    switch regime {
+    case nil: overall
+    case .cold: cold
+    case .postPause: postPause
+    case .ongoing: ongoing
+    }
+  }
+}
+
+/// Tracks metadata-only timing milestones per segment and speech regime without reading a clock.
+/// Callers pass monotonic host-time nanoseconds and boolean presence flags, never caption text.
+struct CaptionTimingTracker: Equatable, Sendable {
+  static let trackedSegments = EventJournal.trackedSegments
+  /// Longer onset-to-text intervals are treated as missed matches.
+  static let maxOnsetLagNanoseconds: UInt64 = CaptionLagWindow.maxLagNanoseconds
+  /// Caps capture-to-worker handoff samples so stale or synthetic far-past timestamps are ignored.
+  static let maxCaptureToWorkerNanoseconds: UInt64 = 2_000_000_000
+  /// Caps segment-internal stage intervals.
+  static let maxStageNanoseconds: UInt64 = 60_000_000_000
+  /// Caps event-to-overlay presentation proxy intervals.
+  static let maxOverlayNanoseconds: UInt64 = 15_000_000_000
+
+  /// Tracks source text progression on one segment so stable words are recorded at most once.
+  private enum SourceProgress: Equatable, Sendable {
+    case none
+    case tentativeOnly(firstSourceAt: UInt64)
+    case stabilized(firstSourceAt: UInt64)
+    case finalized(firstSourceAt: UInt64?, sourceFinalAt: UInt64)
+
+    var firstSourceAt: UInt64? {
+      switch self {
+      case .none: nil
+      case .tentativeOnly(let time), .stabilized(let time): time
+      case .finalized(let time, _): time
+      }
+    }
+
+    var sourceFinalAt: UInt64? {
+      switch self {
+      case .finalized(_, let time): time
+      case .none, .tentativeOnly, .stabilized: nil
+      }
+    }
+  }
+
+  /// Tracks translation progression on one segment: none → firstRecorded → closed.
+  private enum TranslationProgress: Equatable, Sendable {
+    case none
+    case firstRecorded
+    case closed
+  }
+
+  private struct SpeechSegment: Equatable, Sendable {
+    var regime: SpeechRegime?
+    var onsetAt: UInt64?
+    var firstTextAt: UInt64?
+    var source: SourceProgress = .none
+    var translation: TranslationProgress = .none
+    var speakerAt: UInt64?
+    var overlayPresentedAt: UInt64?
+  }
+
+  private enum SegmentTrack: Equatable, Sendable {
+    case cue
+    case speech(SpeechSegment)
+  }
+
+  private struct RegimeWindows: Equatable, Sendable {
+    var segmentCount = 0
+    var onsetToFirstSource = TimingWindow()
+    var onsetToFirstTranslation = TimingWindow()
+    var onsetToFirstOverlay = TimingWindow()
+    var firstSourceToStable = TimingWindow()
+    var firstSourceToFirstTranslation = TimingWindow()
+    var sourceFinalToFinalTranslation = TimingWindow()
+    var sourceFinalToSpeaker = TimingWindow()
+    var eventToFirstOverlay = TimingWindow()
+
+    var summary: SpeechRegimeSummary {
+      SpeechRegimeSummary(
+        segmentCount: segmentCount,
+        onsetToFirstSource: onsetToFirstSource.summary,
+        onsetToFirstTranslation: onsetToFirstTranslation.summary,
+        onsetToFirstOverlay: onsetToFirstOverlay.summary,
+        firstSourceToStable: firstSourceToStable.summary,
+        firstSourceToFirstTranslation: firstSourceToFirstTranslation.summary,
+        sourceFinalToFinalTranslation: sourceFinalToFinalTranslation.summary,
+        sourceFinalToSpeaker: sourceFinalToSpeaker.summary,
+        eventToFirstOverlay: eventToFirstOverlay.summary
+      )
+    }
+  }
+
+  private(set) var lag = CaptionLagWindow()
+  private var captureToWorker = TimingWindow()
+  private var overall = RegimeWindows()
+  private var cold = RegimeWindows()
+  private var postPause = RegimeWindows()
+  private var ongoing = RegimeWindows()
+  private var segments: [UInt64: SegmentTrack] = [:]
+  private var evictedThrough: UInt64 = 0
+
+  var trackedSegmentCount: Int { segments.count }
+
+  var summary: DiagnosticTimingSummary {
+    DiagnosticTimingSummary(
+      captureToWorker: captureToWorker.summary,
+      captureToSend: TimingSummary(),
+      overall: overall.summary,
+      cold: cold.summary,
+      postPause: postPause.summary,
+      ongoing: ongoing.summary
+    )
+  }
+
+  /// Measures elapsed time from the chunk capture clock to arrival on the capture worker.
+  mutating func recordCaptureToWorker(capturedAt: UInt64, receivedAt: UInt64) {
+    guard receivedAt >= capturedAt else { return }
+    let delta = receivedAt - capturedAt
+    guard delta <= Self.maxCaptureToWorkerNanoseconds else { return }
+    captureToWorker.record(Double(delta) / 1_000_000)
+  }
+
+  mutating func recordAudible(first: UInt64, last: UInt64) {
+    lag.recordAudible(first: first, last: last)
+  }
+
+  mutating func clearOnset() { lag.clearOnset() }
+
+  /// Marks a sound-cue segment so it cannot claim speech onsets or record speech timings.
+  mutating func markCue(segment id: UInt64) {
+    guard id > evictedThrough || segments[id] != nil else { return }
+    segments[id] = .cue
+    trimSegments()
+  }
+
+  @discardableResult
+  mutating func recordSourcePartial(
+    segment id: UInt64, hasCommitted: Bool, hasTentative: Bool, at now: UInt64
+  ) -> Double? {
+    guard hasCommitted || hasTentative else { return nil }
+    return updateSpeech(id) { tracker, speech in
+      tracker.recordSource(&speech, id: id, stable: hasCommitted, at: now)
+    }
+  }
+
+  /// The first stable word can arrive in either a partial or a final.
+  private mutating func recordSource(_ speech: inout SpeechSegment, id: UInt64, stable: Bool, at now: UInt64) {
+    let regime = ensureSpeechRegime(for: id, segment: &speech, at: now)
+    if speech.source == .none {
+      if let onset = speech.onsetAt {
+        recordDuration(from: onset, to: now, max: Self.maxOnsetLagNanoseconds, for: regime, into: \.onsetToFirstSource)
+      }
+      speech.source = .tentativeOnly(firstSourceAt: now)
+    }
+    if stable, case .tentativeOnly(let first) = speech.source {
+      speech.source = .stabilized(firstSourceAt: first)
+      recordDuration(from: first, to: now, max: Self.maxStageNanoseconds, for: regime, into: \.firstSourceToStable)
+    }
+  }
+
+  @discardableResult
+  mutating func recordSourceFinal(segment id: UInt64, hasText: Bool, at now: UInt64) -> Double? {
+    updateSpeech(id) { tracker, speech in
+      guard speech.source.sourceFinalAt == nil else { return }
+      if hasText { tracker.recordSource(&speech, id: id, stable: true, at: now) }
+      speech.source = .finalized(firstSourceAt: speech.source.firstSourceAt, sourceFinalAt: now)
+    }
+  }
+
+  @discardableResult
+  mutating func recordTranslation(
+    segment id: UInt64, hasText: Bool, status: TranslationStatus, at now: UInt64
+  ) -> Double? {
+    updateSpeech(id) { tracker, speech in
+      guard speech.translation != .closed else { return }
+      if status == .unavailable {
+        speech.translation = .closed
+        return
+      }
+      guard hasText else { return }
+      let regime = tracker.ensureSpeechRegime(for: id, segment: &speech, at: now)
+      if speech.translation == .none {
+        speech.translation = .firstRecorded
+        if let onset = speech.onsetAt {
+          tracker.recordDuration(from: onset, to: now, max: Self.maxOnsetLagNanoseconds, for: regime, into: \.onsetToFirstTranslation)
+        }
+        if let firstSourceAt = speech.source.firstSourceAt {
+          tracker.recordDuration(
+            from: firstSourceAt, to: now, max: Self.maxStageNanoseconds, for: regime,
+            into: \.firstSourceToFirstTranslation)
+        }
+      }
+      if status == .final {
+        speech.translation = .closed
+        if let sourceFinalAt = speech.source.sourceFinalAt {
+          tracker.recordDuration(
+            from: sourceFinalAt, to: now, max: Self.maxStageNanoseconds, for: regime,
+            into: \.sourceFinalToFinalTranslation)
+        }
+      }
+    }
+  }
+
+  /// Records speaker-label delay from source final for a tracked speech segment.
+  mutating func recordSpeaker(segment id: UInt64, at now: UInt64) {
+    guard case .speech(var speech) = segments[id], speech.speakerAt == nil else { return }
+    speech.speakerAt = now
+    if let regime = speech.regime, let sourceFinalAt = speech.source.sourceFinalAt {
+      recordDuration(
+        from: sourceFinalAt, to: now, max: Self.maxStageNanoseconds, for: regime,
+        into: \.sourceFinalToSpeaker)
+    }
+    segments[id] = .speech(speech)
+  }
+
+  /// Records the first actual overlay presentation proxy for a tracked speech segment.
+  mutating func recordOverlayPresented(segment id: UInt64, at now: UInt64) {
+    guard case .speech(var speech) = segments[id], speech.overlayPresentedAt == nil else { return }
+    speech.overlayPresentedAt = now
+    if let regime = speech.regime {
+      if let firstTextAt = speech.firstTextAt {
+        recordDuration(
+          from: firstTextAt, to: now, max: Self.maxOverlayNanoseconds, for: regime,
+          into: \.eventToFirstOverlay)
+      }
+      if let onsetAt = speech.onsetAt {
+        recordDuration(
+          from: onsetAt, to: now, max: Self.maxOnsetLagNanoseconds, for: regime,
+          into: \.onsetToFirstOverlay)
+      }
+    }
+    segments[id] = .speech(speech)
+  }
+
+  /// Assigns a segment's speech regime once and claims a valid onset without leaking stale matches.
+  private mutating func ensureSpeechRegime(
+    for id: UInt64, segment: inout SpeechSegment, at now: UInt64
+  ) -> SpeechRegime {
+    if let existing = segment.regime { return existing }
+    let onsetAt = lag.onset
+    let matched = lag.recordText(segment: id, at: now) != nil
+    let regime: SpeechRegime = matched ? (overall.segmentCount == 0 ? .cold : .postPause) : .ongoing
+    segment.regime = regime
+    segment.onsetAt = matched ? onsetAt : nil
+    segment.firstTextAt = now
+    overall.segmentCount += 1
+    switch regime {
+    case .cold: cold.segmentCount += 1
+    case .postPause: postPause.segmentCount += 1
+    case .ongoing: ongoing.segmentCount += 1
+    }
+    return regime
+  }
+
+  private mutating func updateSpeech(
+    _ id: UInt64, _ body: (inout CaptionTimingTracker, inout SpeechSegment) -> Void
+  ) -> Double? {
+    guard id > evictedThrough || segments[id] != nil else { return nil }
+    var speech: SpeechSegment
+    switch segments[id] {
+    case .cue:
+      return nil
+    case .speech(let existing):
+      speech = existing
+    case nil:
+      speech = SpeechSegment()
+    }
+    let wasEmpty = speech.firstTextAt == nil
+    body(&self, &speech)
+    segments[id] = .speech(speech)
+    trimSegments()
+    guard wasEmpty, let first = speech.firstTextAt, let onset = speech.onsetAt else { return nil }
+    return Double(first - onset) / 1_000_000
+  }
+
+  private mutating func trimSegments() {
+    while segments.count > Self.trackedSegments, let oldest = segments.keys.min() {
+      segments.removeValue(forKey: oldest)
+      evictedThrough = max(evictedThrough, oldest)
+    }
+  }
+
+  private mutating func recordDuration(
+    from start: UInt64, to end: UInt64, max limit: UInt64, for regime: SpeechRegime,
+    into keyPath: WritableKeyPath<RegimeWindows, TimingWindow>
+  ) {
+    guard end >= start else { return }
+    let delta = end - start
+    guard delta <= limit else { return }
+    recordMilliseconds(Double(delta) / 1_000_000, for: regime, into: keyPath)
+  }
+
+  private mutating func recordMilliseconds(
+    _ milliseconds: Double, for regime: SpeechRegime,
+    into keyPath: WritableKeyPath<RegimeWindows, TimingWindow>
+  ) {
+    overall[keyPath: keyPath].record(milliseconds)
+    switch regime {
+    case .cold: cold[keyPath: keyPath].record(milliseconds)
+    case .postPause: postPause[keyPath: keyPath].record(milliseconds)
+    case .ongoing: ongoing[keyPath: keyPath].record(milliseconds)
+    }
   }
 }
 
@@ -129,6 +546,7 @@ struct CaptionLagWindow: Equatable, Sendable {
 struct EngineControl: Sendable {
   var setPaused: @Sendable (Bool) -> Void
   var sentSeconds: @Sendable () -> Double
+  var sendDelaysMs: @Sendable () -> [UInt64] = { [] }
 }
 
 /// Tracks callback order on the Rust dispatcher thread before the UI receives events.
@@ -150,7 +568,7 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
 
   /// waiting → listening ⇄ paused → finished. Finished retains usage without the engine.
   private enum ControlState {
-    case waiting, listening(EngineControl), paused(EngineControl), finished(Double)
+    case waiting, listening(EngineControl), paused(EngineControl), finished(Double, [UInt64])
   }
 
   private let lock = NSLock()
@@ -168,18 +586,21 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
   private var lastError: String?
   private var stopped = false
   private var noSignalHandler: (@Sendable (Bool) -> Void)?
-  private var lag = CaptionLagWindow()
+  private var diagnostics = CaptionTimingTracker()
   private var control = ControlState.waiting
   private var pendingCues: [String] = []
   private var cueSegments: [UInt64] = []
   private let start = Date()
+  private let clock: @Sendable () -> UInt64
   private let receive: @Sendable (String) -> Void
   private let receiveEvent: (@Sendable (CaptionEvent) -> Void)?
 
   init(
     receiveEvent: (@Sendable (CaptionEvent) -> Void)? = nil,
+    clock: @escaping @Sendable () -> UInt64 = { AudioConvertHostTimeToNanos(AudioGetCurrentHostTime()) },
     receive: @escaping @Sendable (String) -> Void
   ) {
+    self.clock = clock
     self.receive = receive
     self.receiveEvent = receiveEvent
   }
@@ -193,22 +614,34 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
     let description: String
     switch event {
     case .sourcePartial(let segment, let head, let tail):
+      let now = clock()
       update(segment) { state in
         if state.sourceFinal { addProblem("Partial after source final for #\(segment)") }
         state.opened = true
       }
-      let note = lagNote(segment, hasText: !head.isEmpty || !tail.isEmpty)
+      let delay = diagnostics.recordSourcePartial(
+        segment: segment, hasCommitted: !head.isEmpty, hasTentative: !tail.isEmpty, at: now)
+      let note = lagNote(delay)
       description = "SourcePartial #\(segment)  \(head)\(tail.isEmpty ? "" : " ⟨\(tail)⟩")\(note)"
     case .sourceFinal(let segment, let text):
+      let now = clock()
       update(segment) { state in
         if state.sourceFinal { addProblem("Duplicate source final for #\(segment)") }
         state.opened = true
         state.sourceFinal = true
       }
       sawSourceFinal = true
-      let note = !text.isEmpty && takeCue(segment, text) ? "  [sound cue]" : lagNote(segment, hasText: !text.isEmpty)
+      let cue = !text.isEmpty && takeCue(segment, text)
+      let note: String
+      if cue {
+        diagnostics.markCue(segment: segment)
+        note = "  [sound cue]"
+      } else {
+        note = lagNote(diagnostics.recordSourceFinal(segment: segment, hasText: !text.isEmpty, at: now))
+      }
       description = "SourceFinal #\(segment)  \(text)\(note)"
     case .translation(let segment, let head, let tail, let status, let revision):
+      let now = clock()
       update(segment) { state in
         state.opened = true
         if state.translationFinal { addProblem("Translation after final for #\(segment)") }
@@ -216,18 +649,33 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
           addProblem("Translation revision out of order for #\(segment)")
         }
         state.revision = revision
-        if status == .final {
+        switch status {
+        case .tentative:
+          break
+        case .final:
           if !state.sourceFinal { addProblem("Translation before source final for #\(segment)") }
           if !tail.isEmpty || head.isEmpty { addProblem("Invalid final translation for #\(segment)") }
+          state.translationFinal = true
+        case .unavailable:
+          if !state.sourceFinal { addProblem("Translation before source final for #\(segment)") }
+          if !head.isEmpty || !tail.isEmpty { addProblem("Invalid unavailable translation for #\(segment)") }
           state.translationFinal = true
         }
       }
       // With translation on, a cue arrives as a first and final translation.
       let cue = status == .final && revision == 1 && takeCue(segment, head)
-      let note = cue ? "  [sound cue]" : lagNote(segment, hasText: !head.isEmpty || !tail.isEmpty)
+      let hasText = !head.isEmpty || !tail.isEmpty
+      let note: String
+      if cue {
+        diagnostics.markCue(segment: segment)
+        note = "  [sound cue]"
+      } else {
+        note = lagNote(diagnostics.recordTranslation(segment: segment, hasText: hasText, status: status, at: now))
+      }
       description =
         "Translation #\(segment) r\(revision) \(status)  \(head)\(tail.isEmpty ? "" : " ⟨\(tail)⟩")\(note)"
     case .speaker(let segment, let speaker):
+      diagnostics.recordSpeaker(segment: segment, at: clock())
       description = "Speaker #\(segment)  \(speaker)"
     case .context(let title, let names):
       description = "Context  \(title)  (\(names) names)"
@@ -267,12 +715,8 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
     if problems.count < Self.maxProblems { problems.append(text) } else { droppedProblems += 1 }
   }
 
-  /// Must hold `lock`. Feeds the first text of a new segment to the lag window.
-  /// Returns a log note when this text made a sample.
-  private func lagNote(_ segment: UInt64, hasText: Bool) -> String {
-    guard hasText else { return "" }
-    let now = AudioConvertHostTimeToNanos(AudioGetCurrentHostTime())
-    guard let milliseconds = lag.recordText(segment: segment, at: now) else { return "" }
+  private func lagNote(_ milliseconds: Double?) -> String {
+    guard let milliseconds else { return "" }
     return String(format: "  [caption lag %.0f ms from audible onset]", milliseconds)
   }
 
@@ -308,18 +752,36 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
     return segments.count
   }
 
-  /// Feeds audible onsets to the lag window. Audible means a sample at or above -40 dBFS.
+  /// Measures capture-to-worker delay and feeds audible onsets (-40 dBFS) to lag and diagnostics.
   /// This is an audible-onset proxy, not a speech detector.
   func recordCapturedAudio(_ samples: [Float], nanoseconds: UInt64, sampleRate: UInt32) {
-    guard sampleRate > 0, let first = samples.firstIndex(where: { abs($0) >= 0.01 }),
-      let last = samples.lastIndex(where: { abs($0) >= 0.01 })
-    else { return }
-    func time(_ index: Int) -> UInt64 { nanoseconds + UInt64(Double(index) / Double(sampleRate) * 1_000_000_000) }
+    guard sampleRate > 0, !samples.isEmpty else { return }
+    let receivedAt = clock()
+    let firstAudible = samples.firstIndex(where: { abs($0) >= 0.01 })
+    let lastAudible = firstAudible != nil ? samples.lastIndex(where: { abs($0) >= 0.01 }) : nil
+    func time(_ index: Int) -> UInt64 {
+      nanoseconds + UInt64(Double(index) / Double(sampleRate) * 1_000_000_000)
+    }
     lock.lock()
     defer { lock.unlock() }
-    // Audio heard while paused is not sent, so it must not start a lag sample.
+    // Audio heard while paused is not sent, so it must not start a lag or worker-delay sample.
     if case .paused = control { return }
-    lag.recordAudible(first: time(first), last: time(last))
+    diagnostics.recordCaptureToWorker(capturedAt: nanoseconds, receivedAt: receivedAt)
+    if let first = firstAudible, let last = lastAudible {
+      let firstTime = time(first)
+      let lastTime = time(last)
+      diagnostics.recordAudible(first: firstTime, last: lastTime)
+    }
+  }
+
+  /// Records the first post-commit display-link overlay presentation proxy for visible segments.
+  func recordOverlayPresented(segments: [UInt64], at nanoseconds: UInt64) {
+    guard !segments.isEmpty else { return }
+    lock.lock()
+    defer { lock.unlock() }
+    for segment in segments {
+      diagnostics.recordOverlayPresented(segment: segment, at: nanoseconds)
+    }
   }
 
   /// The worker calls this once the engine exists. Tests call it to fake an engine.
@@ -340,7 +802,9 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
       return
     }
     control = value ? .paused(active) : .listening(active)
-    if value { lag.clearOnset() }
+    if value {
+      diagnostics.clearOnset()
+    }
     lock.unlock()
     active.setPaused(value)
   }
@@ -359,29 +823,46 @@ final class EventJournal: CaptionListener, @unchecked Sendable {
     lock.unlock()
     switch control {
     case .listening(let engine), .paused(let engine): return engine.sentSeconds()
-    case .finished(let seconds): return seconds
+    case .finished(let seconds, _): return seconds
     case .waiting: return 0
     }
   }
 
-  /// Releases the stopped consumer and its listener cycle after retaining the last usage read.
+  /// Snapshot the provider outside the journal lock. Only live cloud sessions supply this data.
+  var sendDelaysMs: [UInt64] {
+    switch lock.withLock({ control }) {
+    case .listening(let engine), .paused(let engine): return engine.sendDelaysMs()
+    case .finished(_, let delays): return delays
+    case .waiting: return []
+    }
+  }
+
+  /// Releases the stopped consumer and its listener cycle after retaining the final measurements.
   func detach() {
-    let sent = sentSeconds
-    lock.withLock { control = .finished(sent) }
+    let sent = sentSeconds, delays = sendDelaysMs
+    lock.withLock { control = .finished(sent, delays) }
   }
 
   /// Percentiles of the latest lag samples.
   var captionLag: CaptionLagSummary {
     lock.lock()
     defer { lock.unlock() }
-    return lag.summary
+    return diagnostics.lag.summary
+  }
+
+  /// Bounded metadata-only timing diagnostics. Reads provider send delays outside the lock.
+  var timingDiagnostics: DiagnosticTimingSummary {
+    let sendDelays = sendDelaysMs
+    var summary = lock.withLock { diagnostics }.summary
+    summary.captureToSend = TimingSummary.from(milliseconds: sendDelays.map { Double($0) })
+    return summary
   }
 
   /// The first lag sample of this capture. The live and soak tests read it.
   var firstSourceDelayMilliseconds: Double? {
     lock.lock()
     defer { lock.unlock() }
-    return lag.firstSampleMilliseconds
+    return diagnostics.lag.firstSampleMilliseconds
   }
 
   func captureStatus(_ message: String) {

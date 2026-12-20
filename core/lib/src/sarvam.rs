@@ -5,7 +5,7 @@ use crate::audio::SAMPLE_RATE;
 use crate::config::{EngineConfig, Secret};
 use crate::context::Learned;
 use crate::gemini::{Sink, Ws, json_of};
-use crate::provider::{ProviderConnection, ProviderError, ProviderEvent, SpeechProvider, Timed};
+use crate::provider::{ProviderConnection, ProviderError, ProviderEvent, SendDelays, SpeechProvider, Timed};
 use crate::relay;
 use data_encoding::BASE64;
 use futures_util::{SinkExt, StreamExt};
@@ -40,6 +40,8 @@ const CAPTION_LAG: Duration = Duration::from_millis(1_500);
 const SILENCE_SAMPLES: usize = SAMPLE_RATE as usize * 8 / 10;
 /// Bound concurrent text requests if a service sends unusually many finals.
 const MAX_TRANSLATIONS: usize = 32;
+/// Bound queued immediate events before applying WebSocket read backpressure.
+const MAX_IMMEDIATE: usize = 64;
 const LANGUAGES: &[&str] = &["en", "hi", "bn", "gu", "kn", "ml", "mr", "or", "pa", "ta", "te", "as", "ur", "ne", "kok", "ks", "sd", "sa", "sat", "mni", "brx", "mai", "doi"];
 const MAYURA: &[&str] = &["en", "hi", "bn", "gu", "kn", "ml", "mr", "or", "pa", "ta", "te"];
 
@@ -90,6 +92,7 @@ pub struct SarvamRealtime {
     /// The word list for the next connection: the glossary at first, then learned names too.
     terms: Arc<Mutex<Vec<String>>>,
     sent: Arc<AtomicU64>,
+    delays: SendDelays,
     client: reqwest::Client,
     /// A permanent error (bad key, model, or setting) from a running session. Later
     /// connects return it as a rejection, so the engine stops instead of retrying.
@@ -117,6 +120,7 @@ impl SarvamRealtime {
             prompt: watch::channel(prompt).0,
             terms: Arc::new(Mutex::new(terms)),
             sent: Arc::default(),
+            delays: SendDelays::default(),
             client: crate::http::client(),
             rejected: Arc::default(),
         }
@@ -214,11 +218,13 @@ impl SarvamRealtime {
             source: self.source.clone(),
             route: self.route.clone(),
             sent: self.sent.clone(),
+            delays: self.delays.clone(),
             last_audio: None,
             turns: BTreeMap::new(),
             next_idx: 0,
             finalized: None,
-            pending: VecDeque::new(),
+            immediate: VecDeque::new(),
+            translations: VecDeque::new(),
             translator: self.translator(),
             rejected: self.rejected.clone(),
         };
@@ -243,6 +249,10 @@ impl SpeechProvider for SarvamRealtime {
     async fn connect(&self) -> Result<ProviderConnection, ProviderError> {
         self.open().await
     }
+    fn send_delays(&self) -> SendDelays {
+        self.delays.clone()
+    }
+
     fn sent_samples(&self) -> Arc<AtomicU64> {
         self.sent.clone()
     }
@@ -389,16 +399,13 @@ impl FinalText {
     }
 }
 
-enum Pending {
-    Event(ProviderEvent),
-    Translation(FinalText, JoinHandle<Result<String, String>>),
+struct PendingTranslation {
+    task: JoinHandle<Result<String, String>>,
 }
 
-impl Drop for Pending {
+impl Drop for PendingTranslation {
     fn drop(&mut self) {
-        if let Self::Translation(_, task) = self {
-            task.abort();
-        }
+        self.task.abort();
     }
 }
 
@@ -406,11 +413,13 @@ struct Session {
     source: String,
     route: Route,
     sent: Arc<AtomicU64>,
+    delays: SendDelays,
     last_audio: Option<Instant>,
     turns: BTreeMap<u64, Turn>,
     next_idx: u64,
     finalized: Option<u64>,
-    pending: VecDeque<Pending>,
+    immediate: VecDeque<ProviderEvent>,
+    translations: VecDeque<PendingTranslation>,
     translator: Translator,
     rejected: Arc<Mutex<Option<String>>>,
 }
@@ -426,7 +435,8 @@ impl Session {
         now.checked_sub(CAPTION_LAG).unwrap_or(now)
     }
 
-    /// Partials of later turns wait behind earlier translations, keeping segment IDs correct.
+    /// Emits live partials and `TranslationPending` immediately so slow HTTP translations
+    /// never block later speech. `TranslationReady` resolves pending lines in FIFO order.
     fn on_message(&mut self, message: &Value) {
         let kind = message["event"].as_str().unwrap_or_default();
         if !matches!(kind, "vad.speech_start" | "vad.speech_end" | "transcript.partial" | "transcript.final") {
@@ -437,7 +447,7 @@ impl Session {
             // ponytail: reported, not reordered; add a reorder buffer if real sessions show this
             if kind == "transcript.final" && self.finalized.is_some_and(|last| idx < last) {
                 tracing::warn!(idx, "Sarvam sent a final line after a later one");
-                self.pending.push_back(Pending::Event(ProviderEvent::Warning("Sarvam sent a line out of order; it was not shown".into())));
+                self.immediate.push_back(ProviderEvent::Warning("Sarvam sent a line out of order; it was not shown".into()));
             }
             return;
         }
@@ -449,7 +459,7 @@ impl Session {
                 let text = message["text"].as_str().unwrap_or_default().trim();
                 if !text.is_empty() && text != turn.text {
                     turn.text = text.into();
-                    self.pending.push_back(Pending::Event(ProviderEvent::Partial { source: text.into(), translation: String::new() }));
+                    self.immediate.push_back(ProviderEvent::Partial { source: text.into(), translation: String::new() });
                 }
             }
             "transcript.final" => {
@@ -468,16 +478,22 @@ impl Session {
                 };
                 let final_text = FinalText { source, translation: if matches!(self.route, Route::English) { text } else { String::new() }, start: turn.start, end };
                 if let Route::Cascade(target) = &self.route {
-                    if self.pending.iter().filter(|p| matches!(p, Pending::Translation(..))).count() >= MAX_TRANSLATIONS {
-                        self.pending.push_back(Pending::Event(final_text.event()));
-                        self.pending.push_back(Pending::Event(ProviderEvent::Warning("Sarvam translation backlog is full; showing original speech".into())));
+                    if self.translations.len() >= MAX_TRANSLATIONS {
+                        self.immediate.push_back(final_text.event());
+                        self.immediate.push_back(ProviderEvent::Warning("Sarvam translation backlog is full; showing original speech".into()));
                         return;
                     }
                     let src = if self.source == "auto" { message["language"].as_str().unwrap_or("auto").to_owned() } else { self.source.clone() };
+                    if src == "auto" || !translation_supports(&src, target) {
+                        self.immediate.push_back(final_text.event());
+                        self.immediate.push_back(ProviderEvent::Warning("Sarvam translation needs a supported detected source language".into()));
+                        return;
+                    }
                     let (translator, target, text) = (self.translator.clone(), target.clone(), final_text.source.clone());
-                    self.pending.push_back(Pending::Translation(final_text, tokio::spawn(async move { translator.translate(&text, &src, &target).await })));
+                    self.immediate.push_back(ProviderEvent::TranslationPending { source: final_text.source, start: final_text.start, end: final_text.end });
+                    self.translations.push_back(PendingTranslation { task: tokio::spawn(async move { translator.translate(&text, &src, &target).await }) });
                 } else {
-                    self.pending.push_back(Pending::Event(final_text.event()));
+                    self.immediate.push_back(final_text.event());
                 }
             }
             _ => {}
@@ -488,32 +504,25 @@ impl Session {
         let now = self.now();
         for (_, turn) in std::mem::take(&mut self.turns) {
             if !turn.text.is_empty() {
-                self.pending.push_back(Pending::Event(
+                self.immediate.push_back(
                     FinalText { source: turn.text, translation: String::new(), start: turn.start, end: turn.end.unwrap_or(now).max(turn.start) }.event(),
-                ));
+                );
             }
         }
     }
 }
 
-/// Only the oldest result is emitted; spawned requests still run concurrently.
-async fn next_output(pending: &mut VecDeque<Pending>) -> Vec<ProviderEvent> {
-    let result = match pending.front_mut() {
-        Some(Pending::Translation(_, task)) => Some(task.await.unwrap_or_else(|e| Err(format!("Sarvam translation task failed: {e}")))),
-        _ => None,
+/// Awaits the oldest pending translation so `TranslationReady` events stay in FIFO order;
+/// spawned requests still run concurrently.
+async fn next_translation(translations: &mut VecDeque<PendingTranslation>) -> Vec<ProviderEvent> {
+    let result = match translations.front_mut() {
+        Some(pending) => (&mut pending.task).await.unwrap_or_else(|e| Err(format!("Sarvam translation task failed: {e}"))),
+        None => return std::future::pending().await,
     };
-    let Some(mut item) = pending.pop_front() else { return Vec::new() };
-    match &mut item {
-        Pending::Event(event) => vec![event.clone()],
-        Pending::Translation(text, _) => {
-            let mut out = Vec::new();
-            match result.expect("translation was awaited") {
-                Ok(translation) => text.translation = translation,
-                Err(reason) => out.push(ProviderEvent::Warning(reason)),
-            }
-            out.insert(0, text.clone().event());
-            out
-        }
+    let _ = translations.pop_front();
+    match result {
+        Ok(translation) => vec![ProviderEvent::TranslationReady { translation }],
+        Err(reason) => vec![ProviderEvent::TranslationReady { translation: String::new() }, ProviderEvent::Warning(reason)],
     }
 }
 
@@ -548,7 +557,7 @@ async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sen
             Lifecycle::Ending(deadline) | Lifecycle::Draining(deadline) => Some(deadline),
         };
         let ended = matches!(lifecycle, Lifecycle::Draining(_));
-        if ended && session.pending.is_empty() {
+        if ended && session.immediate.is_empty() && session.translations.is_empty() {
             break;
         }
         let result: Result<(), String> = tokio::select! {
@@ -556,6 +565,7 @@ async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sen
                 Some((at, samples)) if !samples.is_empty() => {
                     let result = send_audio(&mut sink, &samples, &session.sent).await;
                     if result.is_ok() {
+                        session.delays.record(at);
                         let end = at + Duration::from_secs_f64(samples.len() as f64 / f64::from(SAMPLE_RATE));
                         session.last_audio = Some(session.last_audio.map_or(end, |last| last.max(end)));
                     }
@@ -568,7 +578,7 @@ async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sen
                     timeout(FLUSH_CAP, send(&mut sink, json!({"event": "end"}))).await.unwrap_or_else(|_| Err("Sarvam end timed out".into()))
                 }
             },
-            message = stream.next(), if !ended => match message {
+            message = stream.next(), if !ended && session.immediate.len() < MAX_IMMEDIATE => match message {
                 Some(Ok(Message::Close(frame))) => {
                     if let Some(problem) = relay::closed(session.translator.relay, frame.as_ref()) {
                         closed = Some(ProviderEvent::Failed(problem));
@@ -595,7 +605,7 @@ async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sen
                                 let reason = redact(&session.translator.key, error_text(&message));
                                 if rejected_error(&message) { session.reject(&reason); }
                                 if message["is_fatal"] == true { closed = Some(ProviderEvent::Closed(Some(reason))); break }
-                                session.pending.push_back(Pending::Event(ProviderEvent::Warning(reason)));
+                                session.immediate.push_back(ProviderEvent::Warning(reason));
                             }
                             _ => session.on_message(&message),
                         }
@@ -610,8 +620,15 @@ async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sen
                     Ok(())
                 }
             },
-            out = next_output(&mut session.pending), if !session.pending.is_empty() => {
-                for event in out { if events.send(event).await.is_err() { return } }
+            permit = events.reserve(), if !session.immediate.is_empty() => match permit {
+                Ok(permit) => {
+                    permit.send(session.immediate.pop_front().expect("guarded"));
+                    Ok(())
+                }
+                Err(_) => return,
+            },
+            out = next_translation(&mut session.translations), if session.immediate.is_empty() && !session.translations.is_empty() => {
+                session.immediate.extend(out);
                 Ok(())
             },
             changed = prompt.changed(), if prompt_open && deadline.is_none() => {
@@ -622,7 +639,7 @@ async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sen
             },
             _ = ping.tick(), if deadline.is_none() => send(&mut sink, json!({"event": "ping"})).await,
             _ = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => break,
-            _ = events.closed() => return,
+            _ = events.closed(), if session.immediate.is_empty() => return,
         };
         if let Err(reason) = result {
             closed = Some(ProviderEvent::Closed(Some(redact(&session.translator.key, reason))));
@@ -630,15 +647,20 @@ async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sen
         }
     }
     session.finish_open();
-    while let Some(item) = session.pending.pop_front() {
-        let out = match &item {
-            Pending::Event(event) => vec![event.clone()],
-            Pending::Translation(text, _) => vec![text.clone().event(), ProviderEvent::Warning("Sarvam translation did not finish before the connection closed".into())],
-        };
-        for event in out {
-            if events.send(event).await.is_err() {
-                return;
-            }
+    while let Some(event) = session.immediate.pop_front() {
+        if events.send(event).await.is_err() {
+            return;
+        }
+    }
+    let mut warned_unfinished = false;
+    while let Some(_pending) = session.translations.pop_front() {
+        if events.send(ProviderEvent::TranslationReady { translation: String::new() }).await.is_err() {
+            return;
+        }
+        if !std::mem::replace(&mut warned_unfinished, true)
+            && events.send(ProviderEvent::Warning("Sarvam translation did not finish before the connection closed".into())).await.is_err()
+        {
+            return;
         }
     }
     if let Some(end) = closed {
@@ -694,6 +716,16 @@ mod tests {
                 assert!(end >= start);
             }
             other => panic!("expected final, got {other:?}"),
+        }
+    }
+
+    fn assert_pending(event: ProviderEvent, source: &str) {
+        match event {
+            ProviderEvent::TranslationPending { source: actual, start, end } => {
+                assert_eq!(actual.as_str(), source);
+                assert!(end >= start);
+            }
+            other => panic!("expected translation pending, got {other:?}"),
         }
     }
 
@@ -824,28 +856,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cascade_runs_concurrently_but_emits_finals_and_next_partials_in_order() {
+    async fn cascade_runs_concurrently_without_blocking_later_partials_and_keeps_fifo() {
         let (http, mut calls) = http_service().await;
         let (endpoint, mut sockets) = fake_service().await;
         let sarvam = provider(endpoint, "hi", Some("ta"), http);
         let (mut session, mut server) = connect(sarvam, &mut sockets).await;
         say(&mut server, json!({"event": "transcript.final", "utterance_idx": 0, "text": "पहला"})).await;
+        assert_pending(event(&mut session.events).await, "पहला");
         let first = call(&mut calls).await;
         assert_eq!(first.auth, "secret-key");
         assert_eq!(first.body["model"], "mayura:v1");
         assert_eq!(first.body["mode"], "modern-colloquial");
         assert_eq!(first.body["output_script"], "fully-native");
+        // While the first translation is still pending, new partials and finals flow immediately.
         say(&mut server, json!({"event": "transcript.partial", "utterance_idx": 1, "text": "दूसरा"})).await;
+        assert_eq!(event(&mut session.events).await, ProviderEvent::Partial { source: "दूसरा".into(), translation: String::new() });
         say(&mut server, json!({"event": "transcript.final", "utterance_idx": 1, "text": "दूसरा"})).await;
+        assert_pending(event(&mut session.events).await, "दूसरा");
         let second = call(&mut calls).await;
         second.reply.send((200, json!({"translated_text": "இரண்டாவது"}))).unwrap();
         session.audio.send((Instant::now(), vec![0.5; 800])).await.unwrap();
         assert_eq!(next_json(&mut server).await["event"], "audio_input", "HTTP does not block audio");
-        assert!(session.events.try_recv().is_err(), "later text must wait");
+        assert!(session.events.try_recv().is_err(), "later translation must wait in FIFO order");
         first.reply.send((200, json!({"translated_text": "முதலாவது"}))).unwrap();
-        assert_final(event(&mut session.events).await, "पहला", "முதலாவது");
-        assert_eq!(event(&mut session.events).await, ProviderEvent::Partial { source: "दूसरा".into(), translation: String::new() });
-        assert_final(event(&mut session.events).await, "दूसरा", "இரண்டாவது");
+        assert_eq!(event(&mut session.events).await, ProviderEvent::TranslationReady { translation: "முதலாவது".into() });
+        assert_eq!(event(&mut session.events).await, ProviderEvent::TranslationReady { translation: "இரண்டாவது".into() });
     }
 
     #[tokio::test]
@@ -854,6 +889,7 @@ mod tests {
         let (endpoint, mut sockets) = fake_service().await;
         let (mut session, mut server) = connect(provider(endpoint, "auto", Some("ta"), http), &mut sockets).await;
         say(&mut server, json!({"event": "transcript.final", "utterance_idx": 0, "text": "ନମସ୍କାର", "language": "or-IN"})).await;
+        assert_pending(event(&mut session.events).await, "ନମସ୍କାର");
         let first = call(&mut calls).await;
         assert_eq!(first.body["source_language_code"], "od-IN");
         assert_eq!(first.body["target_language_code"], "ta-IN");
@@ -865,7 +901,7 @@ mod tests {
         assert!(fallback.body.get("output_script").is_none());
         assert_eq!(fallback.body["source_language_code"], "od-IN");
         fallback.reply.send((200, json!({"translated_text": "வணக்கம்"}))).unwrap();
-        assert_final(event(&mut session.events).await, "ନମସ୍କାର", "வணக்கம்");
+        assert_eq!(event(&mut session.events).await, ProviderEvent::TranslationReady { translation: "வணக்கம்".into() });
     }
 
     #[tokio::test]
@@ -875,12 +911,13 @@ mod tests {
         let (mut session, mut server) = connect(provider(endpoint, "hi", Some("ta"), http), &mut sockets).await;
         let line = format!("{} {}", "क".repeat(900), "ख".repeat(300));
         say(&mut server, json!({"event": "transcript.final", "utterance_idx": 0, "text": line})).await;
+        assert_pending(event(&mut session.events).await, &line);
         for (input, reply) in [("क".repeat(900), "one"), ("ख".repeat(300), "two")] {
             let part = call(&mut calls).await;
             assert_eq!(part.body["input"], input);
             part.reply.send((200, json!({"translated_text": reply}))).unwrap();
         }
-        assert_final(event(&mut session.events).await, &line, "one two");
+        assert_eq!(event(&mut session.events).await, ProviderEvent::TranslationReady { translation: "one two".into() });
     }
 
     #[tokio::test]
@@ -913,10 +950,11 @@ mod tests {
             let (endpoint, mut sockets) = fake_service().await;
             let (mut session, mut server) = connect(provider(endpoint, "as", Some("ta"), http), &mut sockets).await;
             say(&mut server, json!({"event": "transcript.final", "utterance_idx": 0, "text": "নমস্কাৰ"})).await;
+            assert_pending(event(&mut session.events).await, "নমস্কাৰ");
             let call = call(&mut calls).await;
             assert_eq!(call.body["model"], "sarvam-translate:v1");
             call.reply.send((status, json!({"error": {"message": "secret-key"}}))).unwrap();
-            assert_final(event(&mut session.events).await, "নমস্কাৰ", "");
+            assert_eq!(event(&mut session.events).await, ProviderEvent::TranslationReady { translation: String::new() });
             assert!(matches!(event(&mut session.events).await, ProviderEvent::Warning(reason) if reason.contains(&status.to_string()) && !reason.contains("secret-key")));
             say(&mut server, json!({"event": "session.end"})).await;
             assert_eq!(event(&mut session.events).await, ProviderEvent::Closed(None), "only one warning");
@@ -1032,10 +1070,11 @@ mod tests {
         let (endpoint, mut sockets) = fake_service().await;
         let (mut session, mut server) = connect(provider(endpoint, "hi", Some("ta"), http), &mut sockets).await;
         say(&mut server, json!({"event": "transcript.final", "text": "नमस्ते"})).await;
+        assert_pending(event(&mut session.events).await, "नमस्ते");
         let _held = call(&mut calls).await;
         tokio::time::pause();
         tokio::time::advance(TRANSLATE_TIMEOUT).await;
-        assert_final(event(&mut session.events).await, "नमस्ते", "");
+        assert_eq!(event(&mut session.events).await, ProviderEvent::TranslationReady { translation: String::new() });
         assert!(matches!(event(&mut session.events).await, ProviderEvent::Warning(reason) if reason.contains("timed out")));
         say(&mut server, json!({"event": "session.end"})).await;
         assert_eq!(event(&mut session.events).await, ProviderEvent::Closed(None));
@@ -1048,12 +1087,13 @@ mod tests {
         let (session, mut server) = connect(provider(endpoint, "hi", Some("ta"), http), &mut sockets).await;
         let ProviderConnection { audio, mut events } = session;
         say(&mut server, json!({"event": "transcript.final", "text": "नमस्ते"})).await;
+        assert_pending(event(&mut events).await, "नमस्ते");
         let _held = call(&mut calls).await;
         drop(audio);
         assert_eq!(next_json(&mut server).await, json!({"event": "end"}));
         tokio::time::pause();
         tokio::time::advance(FLUSH_CAP).await;
-        assert_final(event(&mut events).await, "नमस्ते", "");
+        assert_eq!(event(&mut events).await, ProviderEvent::TranslationReady { translation: String::new() });
         assert!(matches!(event(&mut events).await, ProviderEvent::Warning(_)));
         assert_eq!(events.recv().await, None);
     }
@@ -1067,10 +1107,27 @@ mod tests {
         drop(audio);
         assert_eq!(next_json(&mut server).await, json!({"event": "end"}));
         say(&mut server, json!({"event": "transcript.final", "text": "नमस्ते"})).await;
+        assert_pending(event(&mut events).await, "नमस्ते");
         say(&mut server, json!({"event": "session.end"})).await;
         let call = call(&mut calls).await;
         call.reply.send((200, json!({"translated_text": "வணக்கம்"}))).unwrap();
-        assert_final(event(&mut events).await, "नमस्ते", "வணக்கம்");
+        assert_eq!(event(&mut events).await, ProviderEvent::TranslationReady { translation: "வணக்கம்".into() });
         assert_eq!(events.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn cascade_flushes_pending_translations_before_closed() {
+        let (http, mut calls) = http_service().await;
+        let (endpoint, mut sockets) = fake_service().await;
+        let (mut session, mut server) = connect(provider(endpoint, "hi", Some("ta"), http), &mut sockets).await;
+        say(&mut server, json!({"event": "transcript.final", "utterance_idx": 0, "text": "नमस्ते"})).await;
+        assert_pending(event(&mut session.events).await, "नमस्ते");
+        let held = call(&mut calls).await;
+        say(&mut server, json!({"event": "session.end"})).await;
+        tokio::task::yield_now().await;
+        assert!(session.events.try_recv().is_err(), "Closed must wait for pending translation");
+        held.reply.send((200, json!({"translated_text": "வணக்கம்"}))).unwrap();
+        assert_eq!(event(&mut session.events).await, ProviderEvent::TranslationReady { translation: "வணக்கம்".into() });
+        assert_eq!(event(&mut session.events).await, ProviderEvent::Closed(None));
     }
 }

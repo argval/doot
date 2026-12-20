@@ -6,6 +6,8 @@ import os
 protocol CaptureConsumer: AnyObject, Sendable {
   func ready() throws -> Bool
   func push(_ samples: [Float], sampleRate: UInt32) throws
+  func pushCaptured(_ samples: [Float], sampleRate: UInt32, ageNs: UInt64) throws
+  func sendDelaysMs() -> [UInt64]
   func setPaused(_ paused: Bool)
   func sentSeconds() -> Double
   func addCue(_ text: String)
@@ -15,6 +17,10 @@ protocol CaptureConsumer: AnyObject, Sendable {
 }
 
 extension CaptureConsumer {
+  func pushCaptured(_ samples: [Float], sampleRate: UInt32, ageNs: UInt64) throws {
+    try push(samples, sampleRate: sampleRate)
+  }
+  func sendDelaysMs() -> [UInt64] { [] }
   /// Only the network engine labels lines with speakers.
   func addSpeaker(_ report: SpeakerReport) {}
 }
@@ -36,6 +42,10 @@ final class GeminiConsumer: CaptureConsumer, Sendable {
 
   func ready() throws -> Bool { journal.isConnected }
   func push(_ samples: [Float], sampleRate: UInt32) throws { try engine.pushAudio(samples: samples, sampleRate: sampleRate) }
+  func pushCaptured(_ samples: [Float], sampleRate: UInt32, ageNs: UInt64) throws {
+    try engine.pushCapturedAudio(samples: samples, sampleRate: sampleRate, ageNs: ageNs)
+  }
+  func sendDelaysMs() -> [UInt64] { engine.sendDelaysMs() }
   func setPaused(_ paused: Bool) { engine.setPaused(paused: paused) }
   func sentSeconds() -> Double { engine.sentAudioSeconds() }
   func addCue(_ text: String) { engine.addCue(text: text) }
@@ -100,10 +110,14 @@ final class CaptureDelivery: CaptureConsumer, @unchecked Sendable {
   func ready() throws -> Bool { try consumer.ready() }
 
   func push(_ samples: [Float], sampleRate: UInt32) throws { _ = try deliver(samples, sampleRate: sampleRate) }
+  func pushCaptured(_ samples: [Float], sampleRate: UInt32, ageNs: UInt64) throws {
+    _ = try deliver(samples, sampleRate: sampleRate, ageNs: ageNs)
+  }
+  func sendDelaysMs() -> [UInt64] { consumer.sendDelaysMs() }
 
   /// Only the worker creates and cancels detectors, and never under the lock: a classifier
   /// callback holds its own lock while it waits for this one. False = not running, nothing sent.
-  private func deliver(_ samples: [Float], sampleRate: UInt32) throws -> Bool {
+  private func deliver(_ samples: [Float], sampleRate: UInt32, ageNs: UInt64 = 0) throws -> Bool {
     let version: UInt64? = lock.withLock {
       guard state == .running, health == .enabled, makeCue != nil else { return nil }
       if detector?.rate == sampleRate, detector?.generation == generation { return nil }
@@ -126,7 +140,7 @@ final class CaptureDelivery: CaptureConsumer, @unchecked Sendable {
     }
     return try lock.withLock {
       guard state == .running else { return false }
-      try consumer.push(samples, sampleRate: sampleRate)
+      try consumer.pushCaptured(samples, sampleRate: sampleRate, ageNs: ageNs)
       if health == .enabled { detector?.input.push(samples) }
       speakers?.push(samples, sampleRate: sampleRate)
       return true
@@ -169,10 +183,11 @@ final class CaptureDelivery: CaptureConsumer, @unchecked Sendable {
     if report { journal.captureStatus("Sound cues stopped. Captions continue. \(error.localizedDescription)") }
   }
 
-  /// Turns for audio from before a pause can arrive after it; the engine places them by age.
+  /// Turns for audio from before a pause or stop can arrive until the engine closes.
+  /// Stop cancels the journal first, so reports drain through `finishing` and stop at `stopped`.
   private func speaker(_ report: SpeakerReport) {
     lock.withLock {
-      guard state != .stopped, !journal.isCancelled else { return }
+      guard speakers != nil, state != .stopped else { return }
       consumer.addSpeaker(report)
     }
   }
@@ -205,13 +220,17 @@ final class CaptureDelivery: CaptureConsumer, @unchecked Sendable {
     if let speakers = lock.withLock({ speakers }) {
       // The engine finishes the open caption next. Its last second of speaker turns arrives here.
       do {
-        if try LiveSession.blockingWait(1, { await speakers.finish() }) == nil { speakers.cancel() }
+        if try LiveSession.blockingWait(1, { await speakers.finish() }) == nil {
+          lock.withLock { state = .stopped; self.speakers = nil }
+          speakers.cancel()
+        }
       } catch {
+        lock.withLock { state = .stopped; self.speakers = nil }
         speakers.cancel()
         journal.captureStatus("Speaker cleanup failed. \(error.localizedDescription)")
       }
     }
-    lock.withLock { state = .stopped; generation = work.generation &+ 1 }
+    lock.withLock { state = .stopped; speakers = nil; generation = work.generation &+ 1 }
     consumer.stop()
   }
 }

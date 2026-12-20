@@ -6,11 +6,11 @@
 
 use crate::audio::SAMPLE_RATE;
 use crate::config::{EngineConfig, Secret};
-use crate::gemini::{Activity, Mark, Sink, Stream, Ws, json_of};
+use crate::gemini::{Activity, ActivityEnd, AudioSpan, Mark, SOFT_SPLIT_MIN, Sink, Stream, Ws, json_of};
 use crate::lag::{self, SentenceCount, TranslationLag};
-use crate::provider::{ProviderConnection, ProviderError, ProviderEvent, SpeechProvider, Timed};
+use crate::provider::{ProviderConnection, ProviderError, ProviderEvent, SendDelays, SpeechProvider, Timed};
 use crate::relay;
-use crate::text::{normalize, split_sentence};
+use crate::text::{append_committed, join_continuation, join_continuation_with_offset, normalize, snapshot_after_committed, split_finished_prefix, split_sentence};
 use data_encoding::BASE64;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -44,6 +44,8 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(8);
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longest wait after Stop for the last words.
 const FLUSH_CAP: Duration = Duration::from_secs(3);
+/// Bound both unacknowledged commits and items waiting for a missing transcript.
+const MAX_QUEUED_COMMITS: usize = 8;
 
 pub struct OpenAiRealtime {
     /// The OpenAI key, or the Doot session token in relay mode. Both go in a bearer header.
@@ -56,6 +58,7 @@ pub struct OpenAiRealtime {
     target: Option<String>,
     model: String,
     sent: Arc<AtomicU64>,
+    delays: SendDelays,
 }
 
 impl OpenAiRealtime {
@@ -69,6 +72,7 @@ impl OpenAiRealtime {
             target: config.dst_lang.clone(),
             model: config.model.clone().unwrap_or_else(|| default.into()),
             sent: Arc::default(),
+            delays: SendDelays::default(),
         }
     }
 
@@ -137,7 +141,7 @@ impl OpenAiRealtime {
         let (audio, audio_rx) = mpsc::channel(64);
         let (event_tx, events) = mpsc::channel(32);
         let captions = if self.target.is_some() { Captions::Lines(Lines::default()) } else { Captions::Items(Items::default()) };
-        let session = Session { captions, activity: Activity::default(), open: false, buffered: 0, upsample: Upsample::default(), last_audio: None, sent: self.sent.clone(), relay: self.relay };
+        let session = Session { captions, activity: Activity::default(), buffered: 0, upsample: Upsample::default(), last_audio: None, sent: self.sent.clone(), delays: self.delays.clone(), relay: self.relay };
         tokio::spawn(run_session(ws, audio_rx, event_tx, session));
         Ok(ProviderConnection { audio, events })
     }
@@ -163,6 +167,10 @@ impl SpeechProvider for OpenAiRealtime {
         self.open().await
     }
 
+    fn send_delays(&self) -> SendDelays {
+        self.delays.clone()
+    }
+
     fn sent_samples(&self) -> Arc<AtomicU64> {
         self.sent.clone()
     }
@@ -177,13 +185,12 @@ struct Session {
     captions: Captions,
     /// Transcription only: the core's speech marks.
     activity: Activity,
-    /// An activity is open, so audio goes into the input buffer.
-    open: bool,
     /// 24 kHz samples appended since the last commit.
     buffered: usize,
     upsample: Upsample,
     last_audio: Option<Instant>,
     sent: Arc<AtomicU64>,
+    delays: SendDelays,
     /// Relay close codes end the session with `Failed`.
     relay: bool,
 }
@@ -207,6 +214,12 @@ impl Session {
         match (&mut self.captions, message["type"].as_str().unwrap_or_default()) {
             (Captions::Lines(lines), "session.input_transcript.delta") => lines.on_source(text("delta"), now),
             (Captions::Lines(lines), "session.output_transcript.delta") => lines.on_output(text("delta"), now),
+            (Captions::Items(items), "input_audio_buffer.committed") => {
+                if !item.is_empty() {
+                    items.on_committed(item);
+                }
+                Vec::new()
+            }
             (Captions::Items(items), "conversation.item.input_audio_transcription.delta") => items.on_delta(item, text("delta"), now),
             (Captions::Items(items), "conversation.item.input_audio_transcription.completed") => items.on_completed(item, text("transcript"), now),
             (Captions::Items(items), "conversation.item.input_audio_transcription.failed") => items.on_completed(item, "", now),
@@ -226,7 +239,7 @@ impl Session {
     fn is_open(&self) -> bool {
         match &self.captions {
             Captions::Lines(lines) => !lines.source.trim().is_empty() || !lines.translated.trim().is_empty(),
-            Captions::Items(items) => !items.pending.is_empty(),
+            Captions::Items(items) => !items.pending.is_empty() || !items.queued_commits.is_empty(),
         }
     }
 }
@@ -252,14 +265,22 @@ async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sen
                 }
                 // Pause or silence gate. Translation keeps its stream; transcription commits.
                 Some((_, samples)) if samples.is_empty() => {
-                    if session.activity.close() && let Err(e) = commit(&mut sink, &mut session).await {
-                        break lost(e);
+                    let mut out = Vec::new();
+                    if let Some(span) = session.activity.close() {
+                        match commit(&mut sink, &mut session, ActivityEnd::Pause, span).await {
+                            Ok(events) => out.extend(events),
+                            Err(e) => break lost(e),
+                        }
+                    } else {
+                        let now = session.lagged_now();
+                        if let Captions::Items(items) = &mut session.captions {
+                            out.extend(items.on_pause_reached(now));
+                        }
                     }
-                    session.open = false;
-                    Vec::new()
+                    out
                 }
                 Some(frame) => match send_frame(&mut sink, &mut session, frame).await {
-                    Ok(()) => Vec::new(),
+                    Ok(out) => out,
                     Err(e) => break lost(e),
                 },
             },
@@ -276,6 +297,11 @@ async fn run_session(ws: Ws, mut audio: mpsc::Receiver<Timed>, events: mpsc::Sen
         };
         if !send_all(&events, out).await {
             return;
+        }
+        if matches!(&session.captions, Captions::Items(items) if items.pending.len() > MAX_QUEUED_COMMITS) {
+            // Flush received words in order. A new connection isolates late replies for the missing item.
+            warning = Some(ProviderEvent::Warning("OpenAI missed a transcript. Reconnecting to resume captions.".into()));
+            break Some(ProviderEvent::Reconnect);
         }
         if let Captions::Lines(lines) = &mut session.captions && let Some(behind) = lines.behind.take() {
             warning = Some(lag::skipped("OpenAI", behind));
@@ -309,43 +335,65 @@ async fn send_text(sink: &mut Sink, text: String) -> Result<(), String> {
 
 /// Translation streams every frame. Transcription sends only audio inside an activity
 /// and commits at its end; audio outside one is never transcribed, so it is not sent.
-async fn send_frame(sink: &mut Sink, session: &mut Session, frame: Timed) -> Result<(), String> {
+async fn send_frame(sink: &mut Sink, session: &mut Session, frame: Timed) -> Result<Vec<ProviderEvent>, String> {
     let marks = if session.translating() { vec![Mark::Audio(frame)] } else { session.activity.plan(frame) };
+    let mut out = Vec::new();
     for mark in marks {
         match mark {
-            Mark::Start => session.open = true,
-            Mark::End => {
-                commit(sink, session).await?;
-                session.open = false;
+            Mark::Start { at } => {
+                if let Captions::Items(items) = &mut session.captions {
+                    items.on_activity_start(at);
+                }
+            }
+            Mark::End { reason, span } => {
+                out.extend(commit(sink, session, reason, span).await?);
             }
             Mark::Audio((at, samples)) => {
-                if !session.translating() && !session.open {
+                if matches!(&session.captions, Captions::Items(items) if items.active_start.is_none()) {
                     continue;
                 }
                 let pcm = session.upsample.push(&samples);
                 let kind = if session.translating() { "session.input_audio_buffer.append" } else { "input_audio_buffer.append" };
                 send_text(sink, json!({"type": kind, "audio": BASE64.encode(&pcm16(&pcm))}).to_string()).await?;
-                session.buffered += pcm.len();
+                session.delays.record(at);
+                if !session.translating() {
+                    session.buffered += pcm.len();
+                }
                 session.sent.fetch_add(samples.len() as u64, Ordering::Relaxed);
                 let end = at + Duration::from_secs_f64(samples.len() as f64 / f64::from(SAMPLE_RATE));
                 session.last_audio = Some(session.last_audio.map_or(end, |last| last.max(end)));
+                let now = session.lagged_now();
+                if let Captions::Items(items) = &mut session.captions {
+                    out.extend(items.split_long(now));
+                }
+            }
+            Mark::PauseReached => {
+                let now = session.lagged_now();
+                if let Captions::Items(items) = &mut session.captions {
+                    out.extend(items.on_pause_reached(now));
+                }
             }
         }
     }
-    Ok(())
+    Ok(out)
 }
 
 /// Ends one transcription turn. A short turn is padded with silence to the minimum.
-async fn commit(sink: &mut Sink, session: &mut Session) -> Result<(), String> {
+async fn commit(sink: &mut Sink, session: &mut Session, reason: ActivityEnd, span: AudioSpan) -> Result<Vec<ProviderEvent>, String> {
     if session.buffered == 0 {
-        return Ok(());
+        return Ok(Vec::new());
     }
     if session.buffered < MIN_COMMIT {
         let pad = vec![0.0; MIN_COMMIT - session.buffered];
         send_text(sink, json!({"type": "input_audio_buffer.append", "audio": BASE64.encode(&pcm16(&pad))}).to_string()).await?;
     }
     session.buffered = 0;
-    send_text(sink, json!({"type": "input_audio_buffer.commit"}).to_string()).await
+    send_text(sink, json!({"type": "input_audio_buffer.commit"}).to_string()).await?;
+    let mut out = Vec::new();
+    if let Captions::Items(items) = &mut session.captions {
+        out.extend(items.on_commit(reason, span));
+    }
+    Ok(out)
 }
 
 /// On Stop: transcription commits the open turn and waits for its transcripts;
@@ -355,13 +403,20 @@ async fn flush(sink: &mut Sink, stream: &mut Stream, session: &mut Session) -> V
     let mut out = Vec::new();
     let _ = timeout(FLUSH_CAP, async {
         let sent = if session.translating() {
-            send_text(sink, json!({"type": "session.close"}).to_string()).await
-        } else if session.activity.close() {
-            commit(sink, session).await
+            send_text(sink, json!({"type": "session.close"}).to_string()).await.map(|()| Vec::new())
+        } else if let Some(span) = session.activity.close() {
+            commit(sink, session, ActivityEnd::Pause, span).await
         } else {
-            Ok(())
+            let now = session.lagged_now();
+            if let Captions::Items(items) = &mut session.captions {
+                Ok(items.on_pause_reached(now))
+            } else {
+                Ok(Vec::new())
+            }
         };
-        if sent.is_err() || (!session.translating() && !session.is_open()) {
+        let Ok(initial) = sent else { return };
+        out.extend(initial);
+        if !session.translating() && !session.is_open() {
             return;
         }
         while let Some(Ok(message)) = stream.next().await {
@@ -460,65 +515,240 @@ impl Lines {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CommittedTurn {
+    reason: ActivityEnd,
+    span: AudioSpan,
+}
+
+struct PendingItem {
+    id: String,
+    text: String,
+    /// Prefix of this item's deltas already emitted via soft sentence splitting.
+    committed: String,
+    completed: bool,
+    /// Real audio span and cut reason once the item's activity was committed.
+    turn: Option<CommittedTurn>,
+}
+
 /// Transcription captions, one per committed turn (an `item_id`). Completions can
 /// arrive out of order, so only the oldest open turn is shown; later ones wait.
+/// Incomplete sentences at forced length cuts carry into the next item until a
+/// sentence end or pause boundary arrives.
 #[derive(Default)]
 struct Items {
-    /// (item id, text, completed), oldest first.
-    pending: VecDeque<(String, String, bool)>,
+    pending: VecDeque<PendingItem>,
+    /// Commits whose `item_id` has not appeared yet, oldest first (bounded).
+    queued_commits: VecDeque<CommittedTurn>,
+    /// Incomplete sentence tail carried from a forced length cut.
+    carry: String,
+    /// Real speech end of the activity that left `carry`, used if silence flushes `carry`.
+    carry_end: Option<Instant>,
+    /// Real speech start of the currently streaming (not-yet-committed) activity.
+    active_start: Option<Instant>,
     emitted: String,
     start: Option<Instant>,
 }
 
 impl Items {
+    fn on_activity_start(&mut self, at: Instant) {
+        self.active_start = Some(at);
+    }
+
+    fn on_commit(&mut self, reason: ActivityEnd, span: AudioSpan) -> Vec<ProviderEvent> {
+        self.active_start = None;
+        let turn = CommittedTurn { reason, span };
+        if let Some(item) = self.pending.iter_mut().find(|item| item.turn.is_none()) {
+            item.turn = Some(turn);
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        while self.queued_commits.len() >= MAX_QUEUED_COMMITS {
+            if let Some(evicted) = self.queued_commits.pop_front()
+                && evicted.reason == ActivityEnd::Pause
+                && !self.carry.is_empty()
+                && self.pending.is_empty()
+            {
+                out.extend(self.flush_carry(evicted.span.end));
+            }
+        }
+        self.queued_commits.push_back(turn);
+        out
+    }
+
+    fn on_committed(&mut self, id: String) {
+        let _ = self.item(id);
+    }
+
+    /// Quiet after a forced length cut reached `SILENCE_MS` (or Pause/Stop): prevent resumed
+    /// speech from merging by upgrading an in-flight cut to `Pause` or flushing `carry`.
+    fn on_pause_reached(&mut self, now: Instant) -> Vec<ProviderEvent> {
+        if let Some(turn) = self.queued_commits.back_mut() {
+            turn.reason = ActivityEnd::Pause;
+            return Vec::new();
+        }
+        if let Some(item) = self.pending.back_mut()
+            && let Some(turn) = &mut item.turn
+        {
+            turn.reason = ActivityEnd::Pause;
+            return Vec::new();
+        }
+        if !self.carry.is_empty() && self.pending.is_empty() {
+            return self.flush_carry(now);
+        }
+        Vec::new()
+    }
+
     fn on_delta(&mut self, id: String, delta: &str, now: Instant) -> Vec<ProviderEvent> {
-        self.item(id).1.push_str(delta);
+        self.item(id).text.push_str(delta);
         self.show(now)
     }
 
     fn on_completed(&mut self, id: String, transcript: &str, now: Instant) -> Vec<ProviderEvent> {
         let item = self.item(id);
-        item.1 = transcript.to_owned();
-        item.2 = true;
+        item.text = transcript.to_owned();
+        item.completed = true;
         let mut out = Vec::new();
-        while self.pending.front().is_some_and(|front| front.2) {
-            let (_, text, _) = self.pending.pop_front().unwrap_or_default();
-            out.extend(self.close(normalize(&text), now));
+        while self.pending.front().is_some_and(|front| front.completed) {
+            let front = self.pending.pop_front().unwrap();
+            let relative = snapshot_after_committed(&front.text, &front.committed);
+            let combined = join_continuation(&self.carry, &relative);
+            self.carry.clear();
+            let reason = front.turn.map_or(ActivityEnd::Pause, |t| t.reason);
+            let end = front.turn.map_or(now, |t| t.span.end);
+            let start = self.start.take().or_else(|| front.turn.map(|t| t.span.start)).unwrap_or(end);
+            let end = end.max(start);
+            match reason {
+                ActivityEnd::Pause => {
+                    self.carry_end = None;
+                    self.emitted.clear();
+                    if !combined.is_empty() {
+                        out.push(ProviderEvent::Final { source: combined, translation: String::new(), start, end });
+                    }
+                }
+                ActivityEnd::Length => {
+                    let (finished, tail) = split_finished_prefix(&combined);
+                    if !finished.is_empty() {
+                        out.push(ProviderEvent::Final { source: finished, translation: String::new(), start, end });
+                        if !tail.is_empty() {
+                            self.carry = tail;
+                            self.start = Some(end);
+                            self.carry_end = Some(end);
+                        } else {
+                            self.carry_end = None;
+                        }
+                        self.emitted.clear();
+                    } else if !tail.is_empty() {
+                        self.carry = tail;
+                        self.start = Some(start);
+                        self.carry_end = Some(end);
+                    } else {
+                        self.carry_end = None;
+                        self.emitted.clear();
+                    }
+                }
+            }
         }
         out.extend(self.show(now));
         out
     }
 
-    fn item(&mut self, id: String) -> &mut (String, String, bool) {
-        let index = self.pending.iter().position(|item| item.0 == id).unwrap_or_else(|| {
-            self.pending.push_back((id, String::new(), false));
+    fn item(&mut self, id: String) -> &mut PendingItem {
+        let index = self.pending.iter().position(|item| item.id == id).unwrap_or_else(|| {
+            let turn = self.queued_commits.pop_front();
+            self.pending.push_back(PendingItem { id, text: String::new(), committed: String::new(), completed: false, turn });
             self.pending.len() - 1
         });
         &mut self.pending[index]
     }
 
     fn show(&mut self, now: Instant) -> Vec<ProviderEvent> {
-        let text = self.pending.front().map(|item| normalize(&item.1)).unwrap_or_default();
-        if text.is_empty() || text == self.emitted {
-            return Vec::new();
+        let mut out = Vec::new();
+        let relative = self
+            .pending
+            .front()
+            .map(|item| snapshot_after_committed(&item.text, &item.committed))
+            .unwrap_or_default();
+        let display = join_continuation(&self.carry, &relative);
+        if !display.is_empty() && display != self.emitted {
+            let start_time = self
+                .pending
+                .front()
+                .and_then(|item| item.turn.map(|t| t.span.start))
+                .or(self.active_start)
+                .unwrap_or(now);
+            self.start.get_or_insert(start_time);
+            self.emitted = display.clone();
+            out.push(ProviderEvent::Partial { source: display, translation: String::new() });
         }
-        self.start.get_or_insert(now);
-        self.emitted = text.clone();
-        vec![ProviderEvent::Partial { source: text, translation: String::new() }]
+        out.extend(self.split_long(now));
+        out
     }
 
-    fn close(&mut self, text: String, now: Instant) -> Vec<ProviderEvent> {
-        let start = self.start.take().unwrap_or(now);
+    /// Splits a finished sentence off a long open item during continuous speech.
+    fn split_long(&mut self, now: Instant) -> Vec<ProviderEvent> {
+        let Some(start) = self.start else { return Vec::new() };
+        let end = now.max(start);
+        if end - start < SOFT_SPLIT_MIN {
+            return Vec::new();
+        }
+        let relative = self
+            .pending
+            .front()
+            .map(|item| snapshot_after_committed(&item.text, &item.committed))
+            .unwrap_or_default();
+        let (display, next_offset) = join_continuation_with_offset(&self.carry, &relative);
+        let Some((done, rest)) = split_sentence(&display) else { return Vec::new() };
+        if done.len() > next_offset
+            && let Some(front) = self.pending.front_mut()
+        {
+            let item_done = done[next_offset..].trim();
+            if !item_done.is_empty() {
+                front.committed = append_committed(&front.committed, item_done);
+            }
+        }
+        self.carry.clear();
+        self.carry_end = None;
+        self.start = Some(end);
+        self.emitted = rest.clone();
+        vec![
+            ProviderEvent::Final { source: done, translation: String::new(), start, end },
+            ProviderEvent::Partial { source: rest, translation: String::new() },
+        ]
+    }
+
+    fn flush_carry(&mut self, fallback_end: Instant) -> Vec<ProviderEvent> {
+        let end = self.carry_end.take().unwrap_or(fallback_end);
+        let start = self.start.take().unwrap_or(end);
+        let source = take(&mut self.carry);
         self.emitted.clear();
-        if text.is_empty() {
+        if source.is_empty() {
             return Vec::new();
         }
-        vec![ProviderEvent::Final { source: text, translation: String::new(), start, end: now.max(start) }]
+        vec![ProviderEvent::Final { source, translation: String::new(), start, end: end.max(start) }]
     }
 
-    /// Stop or a lost socket: each open turn keeps the text that arrived.
+    /// Stop or a lost socket: each open turn keeps the text that arrived, plus any carried tail.
     fn finish(&mut self, now: Instant) -> Vec<ProviderEvent> {
-        take(&mut self.pending).into_iter().flat_map(|(_, text, _)| self.close(normalize(&text), now)).collect()
+        let mut out = Vec::new();
+        for item in take(&mut self.pending) {
+            let relative = snapshot_after_committed(&item.text, &item.committed);
+            let combined = join_continuation(&self.carry, &relative);
+            self.carry.clear();
+            self.carry_end = None;
+            let end = item.turn.map_or(now, |t| t.span.end);
+            let start = self.start.take().or_else(|| item.turn.map(|t| t.span.start)).unwrap_or(end);
+            self.emitted.clear();
+            if !combined.is_empty() {
+                out.push(ProviderEvent::Final { source: combined, translation: String::new(), start, end: end.max(start) });
+            }
+        }
+        if !self.carry.is_empty() {
+            out.extend(self.flush_carry(now));
+        }
+        self.queued_commits.clear();
+        self.active_start = None;
+        out
     }
 }
 
@@ -664,6 +894,28 @@ mod tests {
         assert_eq!(events.recv().await, None);
     }
 
+    #[tokio::test]
+    async fn missing_transcript_cannot_block_every_later_caption() {
+        let (endpoint, mut sockets) = fake_service().await;
+        let connecting = tokio::spawn(async move { provider(endpoint, None).connect().await });
+        let mut server = sockets.recv().await.unwrap();
+        say(&mut server, json!({"type": "session.created"})).await;
+        next_json(&mut server).await;
+        say(&mut server, json!({"type": "session.updated"})).await;
+        let ProviderConnection { audio: _audio, mut events } = connecting.await.unwrap().unwrap();
+        say(&mut server, json!({"type": "input_audio_buffer.committed", "item_id": "missing"})).await;
+        for i in 1..=MAX_QUEUED_COMMITS {
+            say(&mut server, json!({"type": "conversation.item.input_audio_transcription.completed",
+                "item_id": i.to_string(), "transcript": format!("Line {i}")})).await;
+        }
+        let mut out = Vec::new();
+        while let Ok(Some(event)) = timeout(Duration::from_secs(1), events.recv()).await {
+            out.push(event);
+        }
+        assert_eq!(finals(&out).len(), MAX_QUEUED_COMMITS, "keep every received line");
+        assert!(matches!(out.last(), Some(ProviderEvent::Reconnect)));
+    }
+
     /// Like Gemini, OpenAI speaks its translation, so fast speech can leave it far behind.
     #[tokio::test]
     async fn a_translation_far_behind_its_audio_asks_for_a_new_session() {
@@ -701,5 +953,131 @@ mod tests {
         let mut server = sockets.recv().await.unwrap();
         say(&mut server, json!({"type": "error", "error": {"message": "bad key secret-key"}})).await;
         assert!(matches!(connecting.await.unwrap(), Err(ProviderError::Rejected(m)) if m == "bad key ***"));
+    }
+
+    #[test]
+    fn transcription_carries_incomplete_sentence_across_forced_cut_including_out_of_order() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+
+        // In-order streaming: prompt partials across forced length cut + real span timing.
+        let mut items = Items::default();
+        items.on_activity_start(at(0));
+        assert_eq!(items.on_delta("a".into(), "First. He dribbles", at(1)), [ProviderEvent::Partial { source: "First. He dribbles".into(), translation: String::new() }]);
+        items.on_commit(ActivityEnd::Length, AudioSpan { start: at(0), end: at(30) });
+        let done_a = items.on_completed("a".into(), "First. He dribbles", at(31));
+        assert_eq!(finals(&done_a), [("First.", "")]);
+        assert_eq!(done_a.last(), Some(&ProviderEvent::Partial { source: "He dribbles".into(), translation: String::new() }));
+        let ProviderEvent::Final { start, end, .. } = done_a[0] else { panic!("{done_a:?}") };
+        assert_eq!((start, end), (at(0), at(30)));
+
+        items.on_activity_start(at(30));
+        assert_eq!(
+            items.on_delta("b".into(), "past two.", at(31)),
+            [ProviderEvent::Partial { source: "He dribbles past two.".into(), translation: String::new() }]
+        );
+        items.on_commit(ActivityEnd::Pause, AudioSpan { start: at(30), end: at(34) });
+        let done_b = items.on_completed("b".into(), "past two.", at(35));
+        assert_eq!(finals(&done_b), [("He dribbles past two.", "")]);
+        let ProviderEvent::Final { start, end, .. } = done_b[0] else { panic!("{done_b:?}") };
+        assert_eq!((start, end), (at(30), at(34)));
+
+        // Out-of-order completion: "b" finishes before "a", and "a" had no finished prefix.
+        let mut items = Items::default();
+        items.on_commit(ActivityEnd::Length, AudioSpan { start: at(0), end: at(30) });
+        items.on_committed("a".into());
+        items.on_commit(ActivityEnd::Pause, AudioSpan { start: at(30), end: at(33) });
+        items.on_committed("b".into());
+        assert!(items.on_completed("b".into(), "and scores!", at(34)).is_empty());
+        let out = items.on_completed("a".into(), "He shoots", at(35));
+        assert_eq!(finals(&out), [("He shoots and scores!", "")]);
+        let ProviderEvent::Final { start, end, .. } = out[0] else { panic!("{out:?}") };
+        assert_eq!((start, end), (at(0), at(33)));
+    }
+
+    #[test]
+    fn transcription_does_not_merge_after_pause_or_post_cut_silence_and_bounds_commits() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+
+        // 1. Natural pause without terminal punctuation never merges with resumed speech.
+        let mut items = Items::default();
+        items.on_commit(ActivityEnd::Pause, AudioSpan { start: at(1), end: at(3) });
+        let out = items.on_completed("a".into(), "Hello everyone", at(10));
+        assert_eq!(finals(&out), [("Hello everyone", "")]);
+        let ProviderEvent::Final { start, end, .. } = out[0] else { panic!("{out:?}") };
+        assert_eq!((start, end), (at(1), at(3)));
+        assert_eq!(items.on_delta("b".into(), "Next topic", at(12)), [ProviderEvent::Partial { source: "Next topic".into(), translation: String::new() }]);
+
+        // 2. Forced length cut followed by PauseReached BEFORE completion: upgrades to Pause.
+        let mut items = Items::default();
+        items.on_commit(ActivityEnd::Length, AudioSpan { start: at(0), end: at(30) });
+        assert!(items.on_pause_reached(at(31)).is_empty());
+        let out = items.on_completed("a".into(), "Trailing thought", at(32));
+        assert_eq!(finals(&out), [("Trailing thought", "")]);
+
+        // 3. Forced length cut followed by completion into carry, THEN PauseReached: flushes carry.
+        let mut items = Items::default();
+        items.on_commit(ActivityEnd::Length, AudioSpan { start: at(0), end: at(30) });
+        assert!(finals(&items.on_completed("a".into(), "Carried thought", at(30))).is_empty());
+        let flushed = items.on_pause_reached(at(31));
+        assert_eq!(finals(&flushed), [("Carried thought", "")]);
+        let ProviderEvent::Final { start, end, .. } = flushed[0] else { panic!("{flushed:?}") };
+        assert_eq!((start, end), (at(0), at(30)));
+
+        // 4. Queued commits remain bounded when the model sends no transcripts.
+        let mut items = Items::default();
+        for i in 0..(MAX_QUEUED_COMMITS + 4) as u64 {
+            items.on_commit(ActivityEnd::Pause, AudioSpan { start: at(i), end: at(i + 1) });
+        }
+        assert_eq!(items.queued_commits.len(), MAX_QUEUED_COMMITS);
+    }
+
+    #[tokio::test]
+    async fn transcription_loopback_uses_real_activity_timing_and_merges_length_cuts() {
+        timeout(Duration::from_secs(2), async {
+            let (endpoint, mut sockets) = fake_service().await;
+            let connecting = tokio::spawn(async move { provider(endpoint, None).connect().await });
+            let mut server = sockets.recv().await.unwrap();
+            say(&mut server, json!({"type": "session.created"})).await;
+            next_json(&mut server).await;
+            say(&mut server, json!({"type": "session.updated"})).await;
+            let ProviderConnection { audio, mut events } = connecting.await.unwrap().unwrap();
+
+            let t0 = Instant::now();
+            let ms = |n: u64| t0 + Duration::from_millis(n);
+            // Turn 1: 200 ms quiet preroll, 1 s loud speech, 700 ms silence -> Pause commit with [200ms, 1200ms].
+            audio.send((ms(0), vec![0.0; 200 * SAMPLE_RATE as usize / 1000])).await.unwrap();
+            audio.send((ms(200), vec![0.2; SAMPLE_RATE as usize])).await.unwrap();
+            audio.send((ms(1_200), vec![0.0; 700 * SAMPLE_RATE as usize / 1000])).await.unwrap();
+            while next_json(&mut server).await["type"] != "input_audio_buffer.commit" {}
+            say(&mut server, json!({"type": "input_audio_buffer.committed", "item_id": "i1"})).await;
+            say(&mut server, json!({"type": "conversation.item.input_audio_transcription.completed", "item_id": "i1", "transcript": "Paused utterance"})).await;
+            let turn1 = events.recv().await.unwrap();
+            assert_eq!(finals(std::slice::from_ref(&turn1)), [("Paused utterance", "")]);
+            let ProviderEvent::Final { start, end, .. } = turn1 else { panic!("{turn1:?}") };
+            assert_eq!((start, end), (ms(200), ms(1_200)), "uses real speech bounds without preroll or trailing silence");
+
+            // Turn 2 + 3: 30 s forced length cut ("He shoots") followed immediately by continuation ("and scores.") + Stop.
+            audio.send((ms(5_000), vec![0.2; 30 * SAMPLE_RATE as usize])).await.unwrap();
+            while next_json(&mut server).await["type"] != "input_audio_buffer.commit" {}
+            audio.send((ms(35_000), vec![0.2; SAMPLE_RATE as usize])).await.unwrap();
+            drop(audio);
+            while next_json(&mut server).await["type"] != "input_audio_buffer.commit" {}
+            say(&mut server, json!({"type": "input_audio_buffer.committed", "item_id": "i2"})).await;
+            say(&mut server, json!({"type": "input_audio_buffer.committed", "item_id": "i3"})).await;
+            say(&mut server, json!({"type": "conversation.item.input_audio_transcription.completed", "item_id": "i2", "transcript": "He shoots"})).await;
+            say(&mut server, json!({"type": "conversation.item.input_audio_transcription.completed", "item_id": "i3", "transcript": "and scores."})).await;
+
+            let mut seen = Vec::new();
+            while let Some(event) = events.recv().await {
+                seen.push(event);
+            }
+            assert_eq!(finals(&seen), [("He shoots and scores.", "")]);
+            let ProviderEvent::Final { start, end, .. } = seen.iter().find(|e| matches!(e, ProviderEvent::Final { .. })).unwrap() else { unreachable!() };
+            assert_eq!((*start, *end), (ms(5_000), ms(36_000)));
+        })
+        .await
+        .expect("OpenAI transcription loopback timed out");
     }
 }

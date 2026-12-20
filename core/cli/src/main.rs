@@ -219,7 +219,9 @@ impl CaptionListener for Printer {
                 format!("[{t:7.3}s] SourceFinal   #{segment}  {text}")
             }
             CaptionEvent::Translation { segment, committed, tentative, status, revision } => {
-                s.show(*segment, committed, tentative, *status == TranslationStatus::Final);
+                if *status != TranslationStatus::Unavailable {
+                    s.show(*segment, committed, tentative, *status == TranslationStatus::Final);
+                }
                 format!("[{t:7.3}s] Translation   #{segment} r{revision} {status:?}  {committed}{tentative}")
             }
             CaptionEvent::Speaker { segment, speaker } => format!("[{t:7.3}s] Speaker       #{segment}  {speaker}"),

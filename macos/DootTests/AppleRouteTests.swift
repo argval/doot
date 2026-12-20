@@ -214,6 +214,84 @@ final class AppleRouteTests: XCTestCase {
     XCTAssertEqual(sessions.first?.segmentCount, 2)
     XCTAssertFalse(journal.isConnected)
   }
+
+  func testSlowFinalTranslationDoesNotWithholdNextSpeechPartialAndPreservesProgressiveTiming() async throws {
+    let speech = SpeechHarness(), host = HostedProbe(), translator = QueueTranslator()
+    let route = route(speech, host, translator: { await translator.translate($0) }, timeout: 1)
+    try await route.begin()
+    speech.inputs[0].emit(.speechFinal("first", startMs: 0, endMs: 100))
+    try await until { host.pendingSources == ["first"] }
+    speech.inputs[0].emit(.speechPartial("next words", range: SpeechTimeRange(startMs: 120, endMs: 480)))
+    try await until { host.partials == ["next words"] }
+    XCTAssertEqual(host.pendingSources, ["first"])
+    await translator.resolve(0, with: "FIRST")
+    try await until { host.finals.count == 1 }
+    await translator.resolve(1, with: "NEXT WORDS")
+    route.stop()
+    XCTAssertEqual(host.finals.map(\.source), ["first", "next words"])
+    XCTAssertEqual(host.finals.map(\.translation), ["FIRST", "NEXT WORDS"])
+    XCTAssertEqual(host.finals[0].end - host.finals[0].start, 100)
+    XCTAssertEqual(host.finals[1].start - host.finals[0].start, 120)
+    XCTAssertEqual(host.finals[1].end - host.finals[1].start, 360)
+    XCTAssertTrue(host.pendingSources.isEmpty)
+    XCTAssertEqual(host.unexpectedReadyCount, 0)
+  }
+
+  func testUnfinishedPartialPreservesProgressiveAudioTimingOnPauseAndRestartOffset() async throws {
+    let speech = SpeechHarness(), host = HostedProbe(), route = route(speech, host)
+    try await route.begin()
+    speech.inputs[0].emit(.speechPartial("first draft", range: SpeechTimeRange(startMs: 250, endMs: 1_200)))
+    try await until { host.partials == ["first draft"] }
+    route.setPaused(true)
+    try await until { host.finals.count == 1 }
+    XCTAssertEqual(host.finals[0].source, "first draft")
+    XCTAssertEqual(host.finals[0].translation, "")
+    XCTAssertGreaterThanOrEqual(host.finals[0].start, 250)
+    XCTAssertEqual(host.finals[0].end - host.finals[0].start, 950)
+    route.setPaused(false)
+    try await until { speech.inputs.count == 2 && (try? route.ready()) == true }
+    speech.inputs[1].emit(.speechPartial("second draft", range: SpeechTimeRange(startMs: 100, endMs: 400)))
+    try await until { host.partials.count == 2 }
+    route.stop()
+    XCTAssertEqual(host.finals.count, 2)
+    XCTAssertEqual(host.finals[1].source, "second draft")
+    XCTAssertGreaterThanOrEqual(host.finals[1].start, host.finals[0].end + 100)
+    XCTAssertEqual(host.finals[1].end - host.finals[1].start, 300)
+  }
+
+  func testFileImportUnfinishedPartialKeepsProgressiveAudioRangeInsteadOfLaterChunkClock() async throws {
+    let speech = SpeechHarness(), host = HostedProbe()
+    let route = AppleRouteConsumer(rate: 16_000, hosted: host, translator: nil,
+      status: { host.status($0) }, stepTimeout: 0.1, file: true,
+      makeSpeech: { rate, event, error in speech.make(rate, event, error) })
+    try await route.begin()
+    try await route.feed(MediaFileReader.Chunk(samples: [0.1], positionMs: 23_000))
+    speech.inputs[0].emit(.speechPartial("file draft", range: SpeechTimeRange(startMs: 12_100, endMs: 13_400)))
+    try await until { host.partials == ["file draft"] }
+    route.stop()
+    XCTAssertEqual(host.finals.last, HostedProbe.Final(source: "file draft", translation: "", start: 12_100, end: 13_400))
+  }
+}
+
+private actor QueueTranslator {
+  private var calls: [String] = []
+  private var pending: [Int: CheckedContinuation<String, Never>] = [:]
+  private var ready: [Int: String] = [:]
+
+  func translate(_ text: String) async -> String {
+    let index = calls.count
+    calls.append(text)
+    if let result = ready.removeValue(forKey: index) { return result }
+    return await withCheckedContinuation { pending[index] = $0 }
+  }
+
+  func resolve(_ index: Int, with text: String) {
+    if let continuation = pending.removeValue(forKey: index) {
+      continuation.resume(returning: text)
+    } else {
+      ready[index] = text
+    }
+  }
 }
 
 private final class HeldTranslation: @unchecked Sendable {
@@ -275,20 +353,55 @@ private final class SpeechProbe: SpeechInput, @unchecked Sendable {
 }
 
 private final class HostedProbe: HostedCaptions, @unchecked Sendable {
-  struct Final { var source: String; var translation: String; var start: UInt64; var end: UInt64 }
+  struct Final: Equatable { var source: String; var translation: String; var start: UInt64; var end: UInt64 }
+  private enum Segment {
+    case pending(source: String, start: UInt64, end: UInt64)
+    case resolved(Final)
+  }
   private let lock = NSLock()
   private var drafts: [String] = []
-  private var saved: [Final] = []
+  private var segments: [Segment] = []
+  private var unexpectedReady = 0
   private var stopCount = 0
   private var statuses: [String] = []
   var partials: [String] { lock.withLock { drafts } }
-  var finals: [Final] { lock.withLock { saved } }
+  var finals: [Final] {
+    lock.withLock {
+      segments.compactMap { segment in
+        if case .resolved(let final) = segment { return final }
+        return nil
+      }
+    }
+  }
+  var pendingSources: [String] {
+    lock.withLock {
+      segments.compactMap { segment in
+        if case .pending(let source, _, _) = segment { return source }
+        return nil
+      }
+    }
+  }
+  var unexpectedReadyCount: Int { lock.withLock { unexpectedReady } }
   var stops: Int { lock.withLock { stopCount } }
   var messages: [String] { lock.withLock { statuses } }
   func status(_ message: String) { lock.withLock { statuses.append(message) } }
   func partial(source: String, translation: String) { lock.withLock { drafts.append(source) } }
   func finish(source: String, translation: String, startMs: UInt64, endMs: UInt64) {
-    lock.withLock { saved.append(Final(source: source, translation: translation, start: startMs, end: endMs)) }
+    lock.withLock { segments.append(.resolved(Final(source: source, translation: translation, start: startMs, end: endMs))) }
+  }
+  func translationPending(source: String, startMs: UInt64, endMs: UInt64) {
+    lock.withLock { segments.append(.pending(source: source, start: startMs, end: endMs)) }
+  }
+  func translationReady(translation: String) {
+    lock.withLock {
+      guard let index = segments.firstIndex(where: { if case .pending = $0 { return true }; return false }) else {
+        unexpectedReady += 1
+        return
+      }
+      if case .pending(let source, let start, let end) = segments[index] {
+        segments[index] = .resolved(Final(source: source, translation: translation, start: start, end: end))
+      }
+    }
   }
   func addCue(text: String, atMs: UInt64) {}
   func stop() { lock.withLock { stopCount += 1 } }

@@ -48,6 +48,14 @@ impl HostedEngine {
         self.run(|captions| captions.finish(normalize(source), normalize(translation), start_ms, end_ms.max(start_ms)));
     }
 
+    pub fn translation_pending(&self, source: &str, start_ms: u64, end_ms: u64) {
+        self.run(|captions| captions.translation_pending(normalize(source), start_ms, end_ms.max(start_ms)));
+    }
+
+    pub fn translation_ready(&self, translation: &str) {
+        self.run(|captions| captions.translation_ready(normalize(translation)));
+    }
+
     /// A sound cue such as "[applause]" at an audio position. The open caption continues.
     pub fn add_cue(&self, text: &str, at_ms: u64) {
         self.run(|captions| captions.cue(text, at_ms));
@@ -55,20 +63,21 @@ impl HostedEngine {
 
     /// Closes History. Later calls are ignored. Events made before it are still delivered.
     pub fn stop(&self) {
-        if let Ok(mut state) = self.state.lock() {
-            state.captions = None;
-        }
+        self.enqueue(|captions| captions.take().map(|mut c| c.finish_pending()).unwrap_or_default());
     }
 
     /// Makes events under the lock and queues them. One caller at a time gives the
     /// queue to the listener without the lock, so events keep call order and the
     /// listener may call back into the engine.
     fn run(&self, make: impl FnOnce(&mut Captions) -> Vec<CaptionEvent>) {
+        self.enqueue(|captions| captions.as_mut().map(make).unwrap_or_default());
+    }
+
+    fn enqueue(&self, make: impl FnOnce(&mut Option<Captions>) -> Vec<CaptionEvent>) {
         {
             let Ok(mut guard) = self.state.lock() else { return };
             let state = &mut *guard;
-            let Some(captions) = state.captions.as_mut() else { return };
-            state.queue.extend(make(captions));
+            state.queue.extend(make(&mut state.captions));
             if std::mem::replace(&mut state.delivering, true) {
                 return;
             }
@@ -136,6 +145,36 @@ mod tests {
             assert_eq!(*collected.0.lock().unwrap(), expected, "dst {dst:?}");
             assert!(expected.len() >= 4, "{expected:?}");
         }
+    }
+
+    #[test]
+    fn pending_sources_do_not_block_new_speech_and_stop_preserves_untranslated_lines() {
+        let dir = temp_dir("pending");
+        let collected = Arc::new(Collect::default());
+        let hosted = HostedEngine::new("es", Some("en".into()), Some(dir.clone()), collected.clone());
+        hosted.partial("Uno", "A");
+        hosted.translation_pending("Uno", 100, 700);
+        hosted.partial("Dos", "");
+        hosted.translation_pending("Dos", 800, 1200);
+        hosted.translation_ready("One");
+        hosted.stop();
+        hosted.translation_ready("Too late");
+        let events = collected.0.lock().unwrap();
+        use crate::TranslationStatus::{Final, Unavailable};
+        assert!(matches!(events.as_slice(), [
+            CaptionEvent::SourcePartial { segment: 1, .. },
+            CaptionEvent::Translation { segment: 1, revision: 1, .. },
+            CaptionEvent::SourceFinal { segment: 1, .. },
+            CaptionEvent::SourcePartial { segment: 2, .. },
+            CaptionEvent::SourceFinal { segment: 2, .. },
+            CaptionEvent::Translation { segment: 1, revision: 2, status: Final, .. },
+            CaptionEvent::Translation { segment: 2, revision: 1, status: Unavailable, .. },
+            CaptionEvent::Status { .. },
+        ]), "{events:?}");
+        let session = history::load(&dir, &history::list(&dir, "").unwrap()[0].id).unwrap();
+        let rows: Vec<_> = session.segments.iter().map(|s| (s.source.as_str(), s.text.as_str(), s.start_ms)).collect();
+        assert_eq!(rows, [("Uno", "One", 100), ("Dos", "", 800)]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
